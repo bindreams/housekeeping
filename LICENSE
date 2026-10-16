@@ -1,0 +1,10 @@
+The core of housekeeping is licensed under the GNU General Public License, version 3 only
+(LICENSES/GPL-3.0-only.txt). The core is these files:
+
+    src/housekeeping/chores.py
+    src/housekeeping/cli.py
+    src/housekeeping/pins.py
+    src/housekeeping/rotate.py
+    src/housekeeping/runner_state.py
+
+Everything else is licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
