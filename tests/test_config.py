@@ -1,0 +1,235 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+from housekeeping import config
+from housekeeping.config import Config, ConfigError, expand
+
+MIB = 1024 * 1024
+
+
+@pytest.fixture
+def home(isolated_env):
+    return isolated_env
+
+
+def write_config(home: Path, text: str) -> None:
+    path = home / ".config" / "housekeeping" / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_defaults_without_file(home):
+    cfg = config.load()
+    assert cfg == Config(
+        trash_dirs=(home / ".local/state/housekeeping/trash",),
+        log_path=home / ".local/state/housekeeping/housekeeping.log",
+        log_count=5,
+        log_age=None,
+        log_size=10 * MIB,
+    )
+    assert cfg.chore("anything") == {}
+
+
+def test_xdg_dirs(home, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "c"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / "s"))
+    assert config.config_dir() == home / "c" / "housekeeping"
+    assert config.state_dir() == home / "s" / "housekeeping"
+
+
+def test_trash_dirs_expanded(home):
+    write_config(home, "trash-dirs:\n  - ~/a\n  - ${HOME}/b\n")
+    assert config.load().trash_dirs == (home / "a", home / "b")
+
+
+def test_shell_style_expansion(home, monkeypatch):
+    monkeypatch.setenv("A", "val")
+    assert expand("${A}") == "val"
+    assert expand("${A:-x}") == "val"
+    monkeypatch.setenv("A", "")
+    assert expand("${A}") == ""
+    assert expand("${A:-x}") == "x"
+    monkeypatch.delenv("A")
+    assert expand("${A:-x}") == "x"
+    monkeypatch.setenv("A", "~/q")
+    assert expand("${A}") == str(home / "q")
+    assert expand("~/z") == str(home / "z")
+
+
+def test_chore_section_expanded_deeply(home):
+    write_config(
+        home,
+        "chores:\n  tool:\n    dir: ~/x\n    list: [~/y, {k: '${HOME}/z'}]\n    n: 3\n",
+    )
+    assert config.load().chore("tool") == {
+        "dir": str(home / "x"),
+        "list": [str(home / "y"), {"k": str(home / "z")}],
+        "n": 3,
+    }
+
+
+def test_yaml_12_no_is_a_string(home):
+    write_config(home, "chores:\n  tool:\n    flag: no\n    other: yes\n")
+    assert config.load().chore("tool") == {"flag": "no", "other": "yes"}
+
+
+def test_invalid_yaml_reports_line(home):
+    write_config(home, "log:\n  path: ok\ntrash-dirs: [a\nchores: 1\n")
+    with pytest.raises(ConfigError, match="line 4"):
+        config.load()
+
+
+def test_deeply_nested_yaml_is_a_config_error(home):
+    write_config(home, "a: " + "[" * 200000)
+    path = home / ".config" / "housekeeping" / "config.yaml"
+    with pytest.raises(ConfigError) as raised:
+        config.load()
+    assert str(raised.value) == f"{path} is not valid YAML: it is nested too deeply."
+
+
+@pytest.mark.parametrize("entry", ["''", "relative/dir", "${UNSET_VAR}", "~x_no_such_user/a"])
+def test_empty_or_relative_trash_dir_rejected(home, entry):
+    write_config(home, f"trash-dirs:\n  - {entry}\n")
+    with pytest.raises(ConfigError, match="trash-dirs"):
+        config.load()
+
+
+def test_log_defaults_and_units(home):
+    cfg = config.load()
+    assert (cfg.log_count, cfg.log_age, cfg.log_size) == (5, None, 10 * MIB)
+
+    write_config(home, "log:\n  rotate: {count: 3, age: 30d, size: 500K}\n")
+    cfg = config.load()
+    assert (cfg.log_count, cfg.log_age, cfg.log_size) == (3, 30 * 86400, 500 * 1024)
+
+
+def test_log_numbers_and_null(home):
+    write_config(home, "log:\n  rotate: {age: 90, size: 2048}\n")
+    cfg = config.load()
+    assert (cfg.log_age, cfg.log_size) == (90, 2048)
+
+    write_config(home, "log:\n  rotate: {age: 1w, size: null}\n")
+    cfg = config.load()
+    assert (cfg.log_age, cfg.log_size) == (7 * 86400, None)
+
+
+def test_log_invalid_unit_rejected(home):
+    write_config(home, "log:\n  rotate: {size: lots}\n")
+    with pytest.raises(ConfigError, match="size"):
+        config.load()
+
+
+def test_log_path_null(home):
+    write_config(home, "log:\n  path: null\n")
+    assert config.load().log_path is None
+
+
+def test_log_path_expanded(home):
+    write_config(home, "log:\n  path: ~/h.log\n")
+    assert config.load().log_path == home / "h.log"
+
+
+def test_cache_dir_per_platform(home, monkeypatch):
+    if sys.platform == "darwin":
+        assert config.cache_dir() == home / "Library" / "Caches"
+    else:
+        assert config.cache_dir() == home / ".cache"
+        monkeypatch.setenv("XDG_CACHE_HOME", str(home / "xc"))
+        assert config.cache_dir() == home / "xc"
+
+
+@pytest.mark.parametrize(
+    "value", ["''", "${UNSET_VAR}", "rel.log", "123", "[a, b]", "{a: b}", "true"]
+)
+def test_invalid_log_path_rejected(home, value):
+    write_config(home, f"log:\n  path: {value}\n")
+    with pytest.raises(ConfigError, match=r"log\.path"):
+        config.load()
+
+
+@pytest.mark.parametrize("bad", ["${A", "${A:?msg}", "${}"])
+def test_bad_expansion_in_trash_dirs_and_log_path(home, bad):
+    write_config(home, f"trash-dirs:\n  - '{bad}'\n")
+    with pytest.raises(ConfigError, match="trash-dirs"):
+        config.load()
+    write_config(home, f"log:\n  path: '{bad}'\n")
+    with pytest.raises(ConfigError, match=r"log\.path"):
+        config.load()
+
+
+@pytest.mark.parametrize("bad", ["${A", "${A:?msg}"])
+def test_bad_expansion_in_chore_section(home, bad):
+    write_config(home, f"chores:\n  tool:\n    dir: [fine, '{bad}']\n")
+    with pytest.raises(ConfigError, match=r"chores\.tool\.dir"):
+        config.load().chore("tool")
+
+
+@pytest.mark.parametrize("count", ["-1", "1.5", "'3'", "true", ".inf", ".nan"])
+def test_invalid_log_count_rejected(home, count):
+    write_config(home, f"log:\n  rotate: {{count: {count}}}\n")
+    with pytest.raises(ConfigError, match="count"):
+        config.load()
+
+
+def test_log_count_zero_allowed(home):
+    write_config(home, "log:\n  rotate: {count: 0}\n")
+    assert config.load().log_count == 0
+
+
+@pytest.mark.parametrize("key", ["size", "age"])
+@pytest.mark.parametrize(
+    "value", ["0", "-1", "-5", ".inf", "-.inf", ".nan", "'0'", "'-1K'", "true"]
+)
+def test_invalid_log_size_and_age_rejected(home, key, value):
+    write_config(home, f"log:\n  rotate: {{{key}: {value}}}\n")
+    with pytest.raises(ConfigError, match=key):
+        config.load()
+
+
+def test_log_size_below_one_byte_rejected(home):
+    write_config(home, "log:\n  rotate: {size: 0.5}\n")
+    with pytest.raises(ConfigError, match="size"):
+        config.load()
+
+
+@pytest.mark.parametrize("section", ["5", "[a]", "'text'", "false", "0"])
+def test_chore_section_must_be_a_mapping(home, section):
+    write_config(home, f"chores:\n  tool: {section}\n")
+    with pytest.raises(ConfigError, match=r"chores\.tool"):
+        config.load().chore("tool")
+
+
+def test_chore_section_null_is_empty(home):
+    write_config(home, "chores:\n  tool:\n")
+    assert config.load().chore("tool") == {}
+
+
+def test_config_file_read_as_utf8(home, monkeypatch):
+    write_config(home, "chores:\n  tool:\n    name: caf\u00e9\n")
+    original = Path.read_text
+    seen = []
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("encoding"))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    assert config.load().chore("tool") == {"name": "caf\u00e9"}
+    assert seen == ["utf-8"]
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_huge_log_age_rejected(home, as_text):
+    digits = "9" * 400
+    write_config(home, f"log:\n  rotate: {{age: {f"'{digits} w'" if as_text else digits}}}\n")
+    with pytest.raises(ConfigError, match="age"):
+        config.load()
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_huge_log_size_is_a_plain_int(home, as_text):
+    digits = "9" * 400
+    write_config(home, f"log:\n  rotate: {{size: {f"'{digits}'" if as_text else digits}}}\n")
+    assert config.load().log_size == int(digits)

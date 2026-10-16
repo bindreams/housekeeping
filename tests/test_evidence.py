@@ -1,0 +1,457 @@
+import errno
+import os
+import stat
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from housekeeping import evidence
+from housekeeping.evidence import Seen, look, set_atime
+
+NOW = 1_000_100.0  # far in the past: the real ctime of every test dir is "in the future"
+
+
+def touch(path: Path, *, atime: float, mtime: float, text: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    os.utime(path, (atime, mtime), follow_symlinks=False)
+    return path
+
+
+def test_newest_timestamp_wins(tmp_path):
+    unit = tmp_path / "unit"
+    touch(unit / "a", atime=1_000_050, mtime=1_000_020, text="12")
+    touch(unit / "sub" / "b", atime=1_000_010, mtime=1_000_080, text="345")
+    seen = look(unit, now=NOW, reset=False)
+    assert seen.last_used == 1_000_080
+    assert seen.size == 5
+    assert seen.atime_tracked
+    assert not seen.unresettable
+
+
+def test_dir_uses_mtime_and_ctime_not_atime(tmp_path):
+    unit = tmp_path / "unit"
+    unit.mkdir()
+    atime = time.time() + 50
+    os.utime(unit, (atime, 1_000_010))
+    seen = look(unit, now=time.time() + 100, reset=False)
+    info = os.lstat(unit)
+    assert seen.last_used == max(info.st_mtime, info.st_ctime)
+    assert seen.last_used < atime
+
+
+def test_dir_ctime_counts(tmp_path):
+    unit = tmp_path / "unit"
+    unit.mkdir()
+    os.utime(unit, (1_000_000, 1_000_000))
+    before = time.time()
+    unit.chmod(0o700)  # ctime changes, mtime does not
+    seen = look(unit, now=time.time() + 100, reset=False)
+    assert seen.last_used is not None and seen.last_used >= before - 1
+
+
+def test_future_timestamps_ignored(tmp_path):
+    unit = tmp_path / "unit"
+    touch(unit / "old", atime=1_000_030, mtime=1_000_030)
+    touch(unit / "new", atime=1_000_200, mtime=1_000_300)
+    assert look(unit, now=NOW, reset=False).last_used == 1_000_030
+    only_future = tmp_path / "future"
+    touch(only_future / "f", atime=1_000_200, mtime=1_000_300)
+    assert look(only_future, now=NOW, reset=False).last_used is None
+
+
+def test_symlinks_not_followed(tmp_path):
+    outside = tmp_path / "outside"
+    touch(outside / "file", atime=1_000_090, mtime=1_000_090, text="big file")
+    unit = tmp_path / "unit"
+    touch(unit / "inside", atime=1_000_030, mtime=1_000_030)
+    (unit / "link_file").symlink_to(outside / "file")
+    (unit / "link_dir").symlink_to(outside)
+    (unit / "loop").symlink_to(unit)
+    os.utime(unit / "link_file", (1_000_095, 1_000_095), follow_symlinks=False)
+    seen = look(unit, now=NOW, reset=False)
+    assert seen.last_used == 1_000_030
+    assert seen.size == 1
+
+
+def test_symlink_unit_uses_its_own_mtime(tmp_path):
+    target = touch(tmp_path / "target", atime=1_000_090, mtime=1_000_090)
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    os.utime(link, (1_000_040, 1_000_040), follow_symlinks=False)
+    seen = look(link, now=NOW, reset=True)
+    assert seen.last_used == 1_000_040
+    assert seen.size == 0
+    assert os.stat(target).st_atime == 1_000_090
+
+
+def test_reset_never_touches_symlink_targets(tmp_path):
+    outside = tmp_path / "outside"
+    victim = touch(outside / "victim", atime=1_000_050, mtime=1_000_050)
+    unit = tmp_path / "unit"
+    touch(unit / "inside", atime=1_000_030, mtime=1_000_030)
+    (unit / "link_file").symlink_to(victim)
+    (unit / "link_dir").symlink_to(outside)
+    look(unit, now=NOW, reset=True)
+    assert os.lstat(victim).st_atime_ns == 1_000_050 * 1_000_000_000
+
+
+def test_directory_swapped_for_symlink_is_not_entered(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    victim = touch(outside / "victim", atime=1_000_050, mtime=1_000_050)
+    unit = tmp_path / "unit"
+    touch(unit / "sub" / "inside", atime=1_000_030, mtime=1_000_030)
+    resets = []
+    monkeypatch.setattr(evidence, "_resets_atime", lambda: True)
+    monkeypatch.setattr(
+        evidence, "set_atime", lambda name, ns, dir_fd=None: resets.append(Path(name).name)
+    )
+    real_open, real_scandir = os.open, os.scandir
+    swapped = []
+
+    def swap():  # after the walk checked "sub", before it lists or opens it
+        if not swapped:
+            swapped.append(True)
+            (unit / "sub").rename(unit / "moved")
+            (unit / "sub").symlink_to(outside)
+
+    def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "sub" and dir_fd is not None:
+            swap()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def swapping_scandir(path=None):
+        if isinstance(path, str | Path) and Path(path).name == "sub":
+            swap()
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    monkeypatch.setattr(os, "scandir", swapping_scandir)
+    look(unit, now=NOW, reset=True)
+    assert swapped
+    assert "victim" not in resets
+    assert os.lstat(victim).st_atime_ns == 1_000_050 * 1_000_000_000
+
+
+def test_symlink_unit_checks_noatime_of_parent(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(evidence, "noatime", lambda path: asked.append(path) or False)
+    link = tmp_path / "loop"
+    link.symlink_to(link)  # a loop: noatime(link) itself would raise ELOOP
+    assert look(link, now=time.time() + 60, reset=True).atime_tracked
+    assert asked == [tmp_path]
+
+
+def test_vanished_unit_is_ignored(tmp_path):
+    seen = look(tmp_path / "gone", now=NOW, reset=True)
+    assert seen.last_used is None
+    assert seen.size == 0
+
+
+def test_file_vanishing_mid_walk_is_ignored(tmp_path, monkeypatch):
+    unit = tmp_path / "unit"
+    touch(unit / "keep", atime=1_000_030, mtime=1_000_030)
+    touch(unit / "gone", atime=1_000_070, mtime=1_000_070)
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if Path(path).name == "gone":
+            raise FileNotFoundError(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert look(unit, now=NOW, reset=False).last_used == 1_000_030
+
+
+@pytest.mark.macos
+def test_reset_on_macos_lowers_atime_and_keeps_mtime(tmp_path):
+    unit = tmp_path / "unit"
+    file = touch(unit / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    seen = look(unit, now=NOW, reset=True)
+    after = os.lstat(file)
+    assert seen.last_used == 1_000_050
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert after.st_ctime_ns == before.st_ctime_ns
+    assert after.st_atime_ns == before.st_mtime_ns - 1_000_000_000
+
+
+@pytest.mark.macos
+def test_reset_skips_file_with_atime_below_mtime(tmp_path):
+    file = touch(tmp_path / "unit" / "f", atime=1_000_010, mtime=1_000_050)
+    before = os.lstat(file)
+    assert look(file.parent, now=NOW, reset=True).last_used == 1_000_050
+    assert os.lstat(file).st_atime_ns == before.st_atime_ns
+
+
+@pytest.mark.macos
+def test_read_after_reset_is_seen(tmp_path):
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    now = time.time() + 60
+    assert look(file, now=now, reset=True).last_used == 1_000_050
+    assert look(file, now=now, reset=False).last_used == 1_000_050  # no read yet
+    file.read_bytes()
+    seen = look(file, now=now, reset=False)
+    assert seen.last_used is not None and seen.last_used > time.time() - 60
+
+
+@pytest.mark.macos
+def test_reset_of_subsecond_mtime_targets_epoch(tmp_path):
+    file = tmp_path / "f"
+    file.write_text("x")
+    os.utime(file, ns=(500_000_000, 500_000_000))
+    seen = look(file, now=NOW, reset=True)
+    assert not seen.unresettable
+    assert os.lstat(file).st_atime_ns == 0
+    file.read_bytes()
+    assert os.lstat(file).st_atime > 1_000_000_000  # APFS saw the read
+
+
+@pytest.mark.macos
+def test_mtime_at_epoch_cannot_be_reset(tmp_path):
+    file = tmp_path / "f"
+    file.write_text("x")
+    os.utime(file, ns=(0, 0))
+    seen = look(file, now=NOW, reset=True)
+    assert seen.unresettable
+    assert os.lstat(file).st_atime_ns == 0
+
+
+@pytest.mark.macos
+def test_set_atime_relative_to_dir_fd(tmp_path):
+    touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        set_atime("f", 1_000_010 * 1_000_000_000, dir_fd=fd)
+    finally:
+        os.close(fd)
+    assert os.lstat(tmp_path / "f").st_atime_ns == 1_000_010 * 1_000_000_000
+
+
+@pytest.mark.macos
+def test_set_atime_leaves_mtime_and_ctime(tmp_path):
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    set_atime(file, 1_000_010 * 1_000_000_000 + 7)
+    after = os.lstat(file)
+    assert after.st_atime_ns == 1_000_010 * 1_000_000_000 + 7
+    assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
+
+
+@pytest.mark.linux
+def test_no_reset_on_linux(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence, "set_atime", lambda *a, **k: pytest.fail("reset on Linux"))
+    file = touch(tmp_path / "unit" / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    assert look(file.parent, now=NOW, reset=True).last_used == 1_000_050
+    assert os.lstat(file).st_atime_ns == before.st_atime_ns
+
+
+def test_no_writes_without_reset(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence, "_resets_atime", lambda: True)
+    monkeypatch.setattr(evidence, "set_atime", lambda *a, **k: pytest.fail("write without reset"))
+    file = touch(tmp_path / "unit" / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    look(file.parent, now=NOW, reset=False)
+    after = os.lstat(file)
+    assert (after.st_atime_ns, after.st_mtime_ns) == (before.st_atime_ns, before.st_mtime_ns)
+
+
+def test_reset_target_is_one_second_before_mtime(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(evidence, "_resets_atime", lambda: True)
+    monkeypatch.setattr(
+        evidence, "set_atime", lambda path, ns, dir_fd=None: calls.append((path, ns))
+    )
+    file = touch(tmp_path / "unit" / "f", atime=1_000_060, mtime=1_000_050)
+    touch(tmp_path / "unit" / "low", atime=1_000_010, mtime=1_000_050)
+    mtime_ns = os.lstat(file).st_mtime_ns
+    look(file.parent, now=NOW, reset=True)
+    assert calls == [("f", mtime_ns - 1_000_000_000)]
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.EROFS])
+def test_unresettable_file_marks_unit(tmp_path, monkeypatch, code):
+    def refuse(path, ns, dir_fd=None):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(evidence, "_resets_atime", lambda: True)
+    monkeypatch.setattr(evidence, "set_atime", refuse)
+    unit = tmp_path / "unit"
+    touch(unit / "f", atime=1_000_050, mtime=1_000_050)
+    seen = look(unit, now=NOW, reset=True)
+    assert seen.unresettable
+    assert seen.last_used == 1_000_050
+
+
+def test_other_reset_errors_propagate(tmp_path, monkeypatch):
+    def fail(path, ns, dir_fd=None):
+        raise OSError(errno.EIO, "io")
+
+    monkeypatch.setattr(evidence, "_resets_atime", lambda: True)
+    monkeypatch.setattr(evidence, "set_atime", fail)
+    touch(tmp_path / "unit" / "f", atime=1_000_050, mtime=1_000_050)
+    with pytest.raises(OSError):
+        look(tmp_path / "unit", now=NOW, reset=True)
+
+
+def test_seen_is_frozen():
+    seen = Seen(last_used=None, size=0, atime_tracked=True, unresettable=False)
+    with pytest.raises(AttributeError):
+        seen.size = 1  # type: ignore[misc]
+
+
+# noatime ----------------------------------------------------------------------------------------
+
+
+def test_noatime_detected(monkeypatch, tmp_path):
+    monkeypatch.setattr(evidence, "_statfs_flags", lambda path: evidence.MNT_NOATIME | 1)
+    assert evidence._noatime_macos(tmp_path)
+    monkeypatch.setattr(evidence, "_statfs_flags", lambda path: 0x4000)
+    assert not evidence._noatime_macos(tmp_path)
+    monkeypatch.setattr(os, "ST_NOATIME", 1024, raising=False)
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=1024 | 1))
+    assert evidence._noatime_linux(tmp_path)
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=1))
+    assert not evidence._noatime_linux(tmp_path)
+
+
+def test_look_reports_untracked_atime(tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence, "noatime", lambda path: True)
+    unit = tmp_path / "unit"
+    touch(unit / "f", atime=1_000_050, mtime=1_000_050)
+    assert not look(unit, now=NOW, reset=False).atime_tracked
+
+
+@pytest.mark.macos
+def test_statfs_layout_is_sane(tmp_path):
+    flags = evidence._statfs_flags(tmp_path)
+    assert flags & 0x1000  # MNT_LOCAL: the temp dir is on a local volume
+    assert not evidence.noatime(tmp_path)
+
+
+@pytest.mark.linux
+def test_noatime_runs_on_linux(tmp_path):
+    assert evidence.noatime(tmp_path) is False
+
+
+def test_unreadable_subdirectory_counts_by_its_own_times(tmp_path):
+    unit = tmp_path / "unit"
+    locked = unit / "locked"
+    locked.mkdir(parents=True)
+    (locked / "f").write_text("xyz")
+    locked.chmod(0)
+    try:
+        stamp = locked.lstat().st_ctime  # the chmod made this the newest time
+        seen = look(unit, now=stamp, reset=False)
+    finally:
+        locked.chmod(0o755)
+    assert seen.last_used == stamp and seen.size == 0
+
+
+def test_unreadable_subdirectory_after_readable_siblings_counts(tmp_path):
+    unit = tmp_path / "unit"
+    names = ["a", "b", "c"]
+    for name in names:
+        touch(unit / name / "sub" / "f", atime=1_000_030, mtime=1_000_030)
+    for name in names:  # in some run, the locked one comes after a walked sibling
+        locked = unit / name
+        locked.chmod(0)
+        try:
+            stamp = locked.lstat().st_ctime  # the chmod made this the newest time
+            seen = look(unit, now=stamp, reset=False)
+        finally:
+            locked.chmod(0o755)
+        assert seen.last_used == stamp and seen.size == len(names) - 1
+
+
+class _Untyped:
+    """A scandir entry on a file system without d_type: each type check stats the entry."""
+
+    def __init__(self, name, dir_fd):
+        self.name = name
+        self.dir_fd = dir_fd
+
+    def is_dir(self, *, follow_symlinks=True):
+        info = os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=follow_symlinks)
+        return stat.S_ISDIR(info.st_mode)
+
+    def is_symlink(self):
+        return stat.S_ISLNK(os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=False).st_mode)
+
+
+class _Listing:
+    def __init__(self, entries):
+        self.entries = iter(entries)
+
+    def __iter__(self):
+        return self.entries
+
+    def __enter__(self):
+        return self.entries
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture(params=["d_type", "no d_type"])
+def file_system(request, monkeypatch):
+    """Run the test with and without d_type in the listings that fwalk reads by fd."""
+    if request.param == "no d_type":
+        real = os.scandir
+
+        def untyped(path=None):
+            if not isinstance(path, int):
+                return real(path)
+            with real(path) as entries:
+                return _Listing([_Untyped(entry.name, path) for entry in entries])
+
+        monkeypatch.setattr(os, "scandir", untyped)
+    return request.param
+
+
+def test_subdirectory_without_search_permission_counts_by_its_own_times(
+    tmp_path, file_system, capsys
+):
+    unit = tmp_path / "unit"
+    touch(unit / "a", atime=1_000_030, mtime=1_000_030, text="12")
+    hidden = unit / "hidden"
+    later = time.time() + 1000
+    touch(hidden / "f", atime=later, mtime=later, text="345")
+    (hidden / "deeper").mkdir()
+    hidden.chmod(0o444)
+    try:
+        stamp = hidden.lstat().st_ctime
+        seen = look(unit, now=later + 10, reset=False)
+    finally:
+        hidden.chmod(0o755)
+    assert seen.last_used == stamp and seen.size == 2
+    assert "hidden cannot be searched, so its contents are skipped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", [0, 0o444])
+def test_unreadable_top_directory_still_raises(tmp_path, mode, file_system):
+    unit = tmp_path / "unit"
+    unit.mkdir()
+    (unit / "f").write_text("x")
+    unit.chmod(mode)
+    try:
+        with pytest.raises(PermissionError):
+            look(unit, now=time.time() + 10, reset=False)
+    finally:
+        unit.chmod(0o755)
+
+
+# last_used -----
+
+
+def test_last_used_merges_looks():
+    from housekeeping.evidence import last_used
+
+    looks = [Seen(10.0, 1, True, False), Seen(None, 1, True, False), Seen(30.0, 1, True, False)]
+    assert last_used(looks, now=100.0) == (30.0, True)
+    assert last_used([], now=100.0) == (None, True)
+    assert last_used([*looks, Seen(None, 0, True, True)], now=100.0) == (100.0, True)
+    assert last_used([*looks, Seen(None, 0, False, False)], now=100.0) == (None, False)

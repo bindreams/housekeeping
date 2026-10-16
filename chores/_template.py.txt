@@ -1,0 +1,9 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["housekeeping"]
+#
+# [tool.uv.sources]
+# housekeeping = { git = "https://github.com/bindreams/housekeeping", branch = "main" }
+# ///
+"""One chore: copy this file to chores/<software>.py and fill in the units."""

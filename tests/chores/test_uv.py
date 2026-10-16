@@ -1,0 +1,908 @@
+import fcntl
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from conftest import CHORES, run_chore, simulate_now, stamp
+from uvfixtures import make_git_package, make_sdist, make_wheel
+
+from housekeeping import config
+
+DAY = 86400
+
+
+@pytest.fixture
+def home(isolated_env):
+    return isolated_env
+
+
+@pytest.fixture
+def now():
+    """A time just after every file that the test creates."""
+    return time.time() + 60
+
+
+def fake_uv(tmp_path, version="uv 0.13.1 (abc123 2026-10-14 aarch64-apple-darwin)", code=0):
+    script = tmp_path / "bin" / "uv"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(
+        textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then echo '{version}'; fi
+        exit {code}
+        """)
+    )
+    script.chmod(0o755)
+    return script
+
+
+def chore_env(home, at, env=None):
+    """A blank system uv.toml hides the real /etc/xdg and /etc/uv from uv and the chore."""
+    system = home.parent / "system-config"
+    write_toml(system / "uv" / "uv.toml", "")
+    return {"XDG_CONFIG_DIRS": str(system), **simulate_now(at), **(env or {})}
+
+
+def chore(home, cache, at, *, uv_exe=None, env=None, **keys):
+    section = {"root": str(cache), **keys}
+    if uv_exe is not None:
+        section["executable"] = str(uv_exe)
+    return run_chore("uv", home, {"chores": {"uv": section}}, chore_env(home, at, env))
+
+
+# Fake cache trees -----
+
+
+def link_archive(cache, group, link, archive_id="a1", version=0):
+    """environments-v2/<group>/<link> -> archive-v<version>/<id>. Return (link, archive)."""
+    archive = cache / f"archive-v{version}" / archive_id
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "pyvenv.cfg").write_text("home = x\n")
+    directory = cache / "environments-v2" / group
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / link
+    path.symlink_to(f"../../archive-v{version}/{archive_id}")
+    return path, archive
+
+
+def make_dir(path, name="data"):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / name).write_text("x")
+    return path
+
+
+def stamp_tree(path, at):
+    for top, dirs, files in os.walk(path, followlinks=False):
+        for name in [*dirs, *files]:
+            stamp(os.path.join(top, name), at)
+    stamp(path, at)
+
+
+def snapshot(root):
+    found = {}
+    for top, dirs, files in os.walk(root, followlinks=False):
+        for name in [*dirs, *files]:
+            path = os.path.join(top, name)
+            info = os.lstat(path)
+            atime = (
+                None if stat.S_ISDIR(info.st_mode) else info.st_atime_ns
+            )  # a listing reads a dir
+            found[path] = (info.st_mode, info.st_size, info.st_mtime_ns, atime)
+    return found
+
+
+def state_units(home):
+    path = config.state_dir() / "uv.json"
+    return json.loads(path.read_text())["units"] if path.exists() else None
+
+
+# Real uv -----
+
+
+@pytest.fixture
+def find_links(tmp_path):
+    directory = tmp_path / "find-links"
+    make_wheel(directory, "foo")
+    make_sdist(directory, "bar")
+    return directory
+
+
+def uv(cache, *args, cwd):
+    command = ["uv", "--no-config", "--cache-dir", str(cache), "--offline", "--no-python-downloads"]
+    command += args
+    return subprocess.run(command, check=True, capture_output=True, text=True, cwd=cwd)
+
+
+def make_env(cache, find_links, cwd, *packages):
+    withs = [part for package in packages for part in ("--with", package)]
+    args = ["run", "--no-project", "--python", sys.executable, "--no-index"]
+    uv(cache, *args, "--find-links", str(find_links), *withs, "python", "-c", "pass", cwd=cwd)
+
+
+def make_venv(cache, find_links, venv, *packages, cwd):
+    uv(cache, "venv", "--python", sys.executable, str(venv), cwd=cwd)
+    python = str(venv / "bin" / "python")
+    args = ["pip", "install", "--python", python, "--no-index", "--find-links", str(find_links)]
+    uv(cache, *args, *packages, cwd=cwd)
+
+
+def imports(venv, module):
+    command = [str(venv / "bin" / "python"), "-c", f"import {module}; print({module}.VALUE)"]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def names(path):
+    return sorted(p.name for p in path.iterdir()) if path.exists() else []
+
+
+@pytest.fixture
+def cache(tmp_path):
+    return tmp_path / "cache"
+
+
+@pytest.fixture
+def work(tmp_path):
+    directory = tmp_path / "work"
+    directory.mkdir()
+    return directory
+
+
+@pytest.mark.uv
+def test_aged_cache_reaped_and_uv_recovers(home, cache, work, find_links, now):
+    make_env(cache, find_links, work, "foo", "bar")
+    make_venv(cache, find_links, work / "old", "foo", "bar", cwd=work)
+    assert chore(home, cache, now).returncode == 0
+    assert names(cache / "environments-v2") != []
+    result = chore(home, cache, now + 15 * DAY)
+    assert result.returncode == 0, result.stderr
+    assert names(cache / "environments-v2") == []
+    assert list((cache / "wheels-v7").glob("*/*")) == []
+    make_venv(cache, find_links, work / "new", "foo", "bar", cwd=work)
+    assert imports(work / "new", "foo") == "1"
+    assert imports(work / "old", "bar") == "1"
+
+
+@pytest.mark.uv
+def test_cached_environment_used_today_kept(home, cache, work, find_links, now):
+    make_env(cache, find_links, work, "foo")
+    assert chore(home, cache, now).returncode == 0
+    (group,) = (cache / "environments-v2").iterdir()
+    (link,) = group.iterdir()
+    archive = cache / "archive-v0" / os.readlink(link).rsplit("/", 1)[1]
+    stamp_tree(archive, now + 15 * DAY - 3600)
+    stamp(link, now + 15 * DAY - 3600)
+    assert chore(home, cache, now + 15 * DAY).returncode == 0
+    assert link.is_symlink() and archive.is_dir()
+    make_env(cache, find_links, work, "foo")
+
+
+@pytest.mark.uv
+def test_archive_behind_fresh_wheel_pointer_kept(home, cache, work, find_links, now):
+    make_venv(cache, find_links, work / "v", "foo", cwd=work)
+    assert chore(home, cache, now).returncode == 0
+    pointers = [p for p in (cache / "wheels-v7").rglob("*") if p.is_symlink()]
+    assert len(pointers) == 1
+    pointer = pointers[0]
+    archive = cache / "archive-v0" / os.readlink(pointer).rsplit("/", 1)[1]
+    for parent in pointer.parents:
+        if parent == cache / "wheels-v7":
+            break
+        stamp(parent, now + 14 * DAY)
+    stamp(pointer, now + 14 * DAY)
+    result = chore(home, cache, now + 15 * DAY)
+    assert result.returncode == 0, result.stderr
+    assert pointer.is_symlink() and archive.is_dir()
+    make_venv(cache, find_links, work / "v2", "foo", cwd=work)
+    assert imports(work / "v2", "foo") == "1"
+
+
+@pytest.mark.uv
+def test_git_and_sdist_caches_reaped_and_uv_recovers(home, cache, work, find_links, now):
+    requirement = make_git_package(work / "git", "baz")
+    uv(cache, "venv", "--python", sys.executable, str(work / "v"), cwd=work)
+    python = str(work / "v" / "bin" / "python")
+    args = ["pip", "install", "--python", python, "--no-index", "--find-links", str(find_links)]
+    uv(cache, *args, "bar", requirement, cwd=work)
+    assert names(cache / "git-v1" / "checkouts") and names(cache / "git-v1" / "db")
+    assert chore(home, cache, now).returncode == 0
+    result = chore(home, cache, now + 15 * DAY)
+    assert result.returncode == 0, result.stderr
+    assert names(cache / "git-v1" / "checkouts") == [] and names(cache / "git-v1" / "db") == []
+    assert list((cache / "sdists-v10").glob("*/*")) == []
+    make_venv(cache, find_links, work / "new", "bar", cwd=work)
+    assert imports(work / "new", "bar") == "1"
+
+
+@pytest.mark.uv
+def test_default_root_ignores_private_uv_cache_dir(home, tmp_path, now):
+    default = Path(
+        subprocess.run(
+            ["uv", "--no-config", "cache", "dir"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    )
+    private = tmp_path / "private"
+    stale = make_dir(default / "builds-v0" / "x")
+    other = make_dir(private / "builds-v0" / "y")
+    env = {"UV_CACHE_DIR": str(private)}
+    for at in (now, now + 3 * DAY):
+        result = run_chore("uv", home, None, chore_env(home, at, env))
+        assert result.returncode == 0, result.stderr
+    assert not stale.exists() and other.exists()
+
+
+# Fake trees: no uv needed -----
+
+
+def test_unknown_entry_logged(home, cache, tmp_path, now):
+    (cache / "mystery").mkdir(parents=True)
+    result = chore(home, cache, now, uv_exe=fake_uv(tmp_path))
+    assert result.returncode == 0
+    assert "unknown uv cache entry mystery" in result.stderr
+    assert (cache / "mystery").exists()
+
+
+def test_busy_lock_skips(home, cache, tmp_path, now):
+    unit = make_dir(cache / "builds-v0" / "x")
+    stamp_tree(unit, now - 5 * DAY)
+    state = config.state_dir() / "uv.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"version": 1, "units": {str(unit): now - 5 * DAY}, "extras": {}}))
+    exe = fake_uv(tmp_path)
+    (cache / ".lock").write_text("")
+    with (cache / ".lock").open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = chore(home, cache, now, uv_exe=exe)
+    assert result.returncode == 0
+    assert "kept: uv is in use" in result.stderr
+    assert unit.exists() and state_units(home) == {}
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    assert result.returncode == 0 and unit.exists()
+
+
+def test_env_group_deleted_together(home, cache, tmp_path, now):
+    link, archive = link_archive(cache, "g", "l")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    assert link.is_symlink() and archive.exists()
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert not link.is_symlink() and not archive.exists()
+
+
+def test_emptied_env_group_dir_removed(home, cache, tmp_path, now):
+    stale, stale_archive = link_archive(cache, "g1", "l", "a1")
+    fresh, fresh_archive = link_archive(cache, "g2", "l", "a2")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp_tree(fresh_archive, now + 3 * DAY)
+    stamp(fresh, now + 3 * DAY)
+    result = chore(home, cache, now + 3 * DAY + 1, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert not stale.parent.exists() and not stale_archive.exists()
+    assert fresh.parent.exists() and fresh_archive.exists()
+
+
+def test_orphan_archive_ages_out_after_pointer_gone(home, cache, tmp_path, now):
+    archive = make_dir(cache / "archive-v0" / "a1")
+    stamp(archive, now)
+    pointer_dir = make_dir(cache / "wheels-v7" / "index" / "h")
+    pointer = pointer_dir / "foo-1.0"
+    pointer.symlink_to("../../../archive-v0/a1")
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 3 * DAY):
+        assert chore(home, cache, at, uv_exe=exe).returncode == 0
+    assert not pointer_dir.exists() and archive.exists()
+    assert chore(home, cache, now + 13 * DAY, uv_exe=exe).returncode == 0
+    assert archive.exists()
+    assert chore(home, cache, now + 15 * DAY, uv_exe=exe).returncode == 0
+    assert not archive.exists()
+
+
+def test_known_root_entries_skipped(home, cache, tmp_path, now):
+    cache.mkdir()
+    for name in (".lock", ".gitignore", "CACHEDIR.TAG"):
+        (cache / name).write_text("")
+    lock = make_dir(cache / "git-v1" / "locks", "h")
+    checkout = make_dir(cache / "git-v1" / "checkouts" / "h")
+    database = make_dir(cache / "git-v1" / "db" / "h")
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 3 * DAY):
+        result = chore(home, cache, at, uv_exe=exe)
+        assert result.returncode == 0 and "unknown" not in result.stderr
+    assert lock.exists() and (cache / "CACHEDIR.TAG").exists() and (cache / ".gitignore").exists()
+    assert not checkout.exists() and not database.exists()
+
+
+def test_tmp_entries_are_idle_units(home, cache, tmp_path, now):
+    root_tmp = make_dir(cache / ".tmpABC")
+    build_tmp = make_dir(cache / "builds-v0" / ".tmpXYZ")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    chore(home, cache, now + 1 * DAY, uv_exe=exe)
+    assert root_tmp.exists() and build_tmp.exists()
+    assert chore(home, cache, now + 3 * DAY, uv_exe=exe).returncode == 0
+    assert not root_tmp.exists() and not build_tmp.exists()
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "uv 0.12.22",
+        "uv 0.12.22 (abc 2026-01-01)",
+        "uv banana",
+        "",
+        "uv 0.13.1garbage",
+        "uv 0.13.1 x",
+    ],
+)
+def test_old_uv_version_refused(home, cache, tmp_path, now, version):
+    unit = make_dir(cache / "builds-v0" / "x")
+    exe = fake_uv(tmp_path, version)
+    for at in (now, now + 3 * DAY):
+        result = chore(home, cache, at, uv_exe=exe)
+        assert result.returncode == 1
+    assert unit.exists()
+
+
+def test_missing_and_failing_uv_are_errors(home, cache, tmp_path, now):
+    unit = make_dir(cache / "builds-v0" / "x")
+    for exe in (tmp_path / "nope", fake_uv(tmp_path, code=3)):
+        for at in (now, now + 3 * DAY):
+            assert chore(home, cache, at, uv_exe=exe).returncode == 1
+    assert unit.exists()
+
+
+def symlink_mode_env(mode, home):
+    if mode == "env":
+        return {"UV_LINK_MODE": "symlink"}
+    toml = home / ".config" / "uv" / "uv.toml"
+    toml.parent.mkdir(parents=True)
+    toml.write_text('link-mode = "symlink"\n')
+    return {}
+
+
+@pytest.mark.parametrize("mode", ["env", "uv.toml"])
+def test_symlink_link_mode_keeps_all_archives(home, cache, tmp_path, now, mode):
+    link, group_archive = link_archive(cache, "g", "l", "a1")
+    orphan = make_dir(cache / "archive-v0" / "a2")
+    stamp(orphan, now - 30 * DAY)
+    build = make_dir(cache / "builds-v0" / "x")
+    env = symlink_mode_env(mode, home)
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 20 * DAY):
+        result = chore(home, cache, at, uv_exe=exe, env=env)
+        assert result.returncode == 0, result.stderr
+    assert "kept every archive" in result.stderr
+    assert link.is_symlink() and group_archive.exists() and orphan.exists()
+    assert not build.exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["link-mode = = =", "[[[\n", "a = " + "[" * 200000, "a = " + "9" * 5000],
+    ids=["garbage", "bad-table", "deeply-nested", "5000-digit-integer"],
+)
+def test_unparsable_uv_toml_means_symlink_mode(home, cache, tmp_path, now, text):
+    orphan = make_dir(cache / "archive-v0" / "a2")
+    toml = home / ".config" / "uv" / "uv.toml"
+    write_toml(toml, text)
+    exe = fake_uv(tmp_path)
+    assert chore(home, cache, now, uv_exe=exe).returncode == 0
+    result = chore(home, cache, now + 20 * DAY, uv_exe=exe)
+    assert result.returncode == 0
+    assert orphan.exists()
+    assert result.stderr.count("WARNING") == 1 and str(toml) in result.stderr
+
+
+def test_bom_uv_toml_parses(home, uvchore):
+    toml = home / ".config" / "uv" / "uv.toml"
+    toml.parent.mkdir(parents=True)
+    toml.write_bytes(b'\xef\xbb\xbflink-mode = "copy"\n')
+    assert uvchore.symlink_link_mode() is False
+    toml.write_bytes(b'\xef\xbb\xbf[pip]\nlink-mode = "symlink"\n')
+    assert uvchore.symlink_link_mode() is True
+
+
+@pytest.mark.parametrize("variable", ["UV_CONFIG_FILE", "XDG_CONFIG_DIRS"])
+def test_unreadable_uv_toml_means_symlink_mode(
+    home, tmp_path, monkeypatch, uvchore, capsys, variable
+):
+    toml = tmp_path / "conf" / "uv" / "uv.toml"
+    write_toml(toml, 'link-mode = "copy"\n')
+    value = str(toml) if variable == "UV_CONFIG_FILE" else str(tmp_path / "conf")
+    monkeypatch.setenv(variable, value)
+    toml.chmod(0)
+    try:
+        assert uvchore.symlink_link_mode() is True
+    finally:
+        toml.chmod(0o644)
+    assert str(toml) in capsys.readouterr().err
+
+
+def test_uv_toml_that_is_a_directory_means_symlink_mode(home, uvchore):
+    (home / ".config" / "uv" / "uv.toml").mkdir(parents=True)
+    assert uvchore.symlink_link_mode() is True
+
+
+@pytest.mark.parametrize(
+    "variable, value",
+    [
+        ("XDG_CONFIG_DIRS", "rel"),
+        ("XDG_CONFIG_DIRS", "/nonexistent-a:rel/dir"),
+        ("UV_CONFIG_FILE", "rel.toml"),
+    ],
+)
+def test_relative_config_path_means_symlink_mode(
+    home, monkeypatch, uvchore, capsys, variable, value
+):
+    monkeypatch.setenv(variable, value)
+    assert uvchore.symlink_link_mode() is True
+    assert capsys.readouterr().err.count("WARNING") == 1
+
+
+def test_archive_shared_by_two_links_is_not_in_a_group(home, cache, tmp_path, now):
+    _, archive = link_archive(cache, "g", "l", "a1")
+    other = cache / "wheels-v7" / "index" / "h"
+    other.mkdir(parents=True)
+    (other / "p").symlink_to("../../../archive-v0/a1")
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 3 * DAY):
+        assert chore(home, cache, at, uv_exe=exe).returncode == 0
+    assert archive.exists() and not other.exists()
+
+
+def test_uv_dry_run_changes_nothing(home, cache, tmp_path, now):
+    link, _ = link_archive(cache, "g", "l", "a1")
+    orphan = make_dir(cache / "archive-v0" / "a2")
+    stamp(orphan, now - 30 * DAY)
+    build = make_dir(cache / "builds-v0" / "x")
+    pointer = make_dir(cache / "wheels-v7" / "index" / "h", "p.whl")
+    (pointer / "ptr").symlink_to("../../../archive-v0/a2")
+    for path in (cache / "archive-v0" / "a1", pointer, build):
+        stamp_tree(path, now - 1 * DAY)  # atime >= mtime: a reset would show
+    state = config.state_dir() / "uv.json"
+    state.parent.mkdir(parents=True)
+    old = {str(p): now - 5 * DAY for p in (link, build, pointer)}
+    state.write_text(json.dumps({"version": 1, "units": old, "extras": {}}))
+    before, state_before = snapshot(cache), state.read_text()
+    result = chore(
+        home, cache, now + 20 * DAY, uv_exe=fake_uv(tmp_path), env={"HOUSEKEEPING_DRY_RUN": "1"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert str(pointer) in result.stderr and "would delete" in result.stderr
+    assert snapshot(cache) == before and state.read_text() == state_before
+    assert not (cache / ".lock").exists()
+
+
+# Link mode sources -----
+
+
+@pytest.fixture
+def uvchore(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("uv_chore", CHORES / "uv.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "SYSTEM_CONFIG_DIR", tmp_path / "no-etc")
+    monkeypatch.setattr(module, "DEFAULT_XDG_CONFIG_DIRS", str(tmp_path / "no-etc-xdg"))
+    return module
+
+
+def write_toml(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+SYMLINK = 'link-mode = "symlink"\n'
+PIP_SYMLINK = '[pip]\nlink-mode = "symlink"\n'
+
+
+def test_link_mode_unset(home, uvchore):
+    assert uvchore.symlink_link_mode() is False
+
+
+@pytest.mark.parametrize("text", [SYMLINK, PIP_SYMLINK], ids=["top", "pip"])
+@pytest.mark.parametrize("source", ["user", "xdg-home", "xdg-dirs", "default-etc", "etc", "file"])
+def test_link_mode_from_each_config_file(home, tmp_path, monkeypatch, uvchore, source, text):
+    if source == "user":
+        write_toml(home / ".config" / "uv" / "uv.toml", text)
+    elif source == "xdg-home":
+        write_toml(tmp_path / "xdg" / "uv" / "uv.toml", text)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    elif source == "xdg-dirs":
+        write_toml(tmp_path / "d2" / "uv" / "uv.toml", text)
+        dirs = f"{tmp_path / 'd1'}:{tmp_path / 'd2'}"
+        monkeypatch.setenv("XDG_CONFIG_DIRS", dirs)
+    elif source == "default-etc":
+        write_toml(tmp_path / "etc-xdg" / "uv" / "uv.toml", text)
+        monkeypatch.setattr(uvchore, "DEFAULT_XDG_CONFIG_DIRS", str(tmp_path / "etc-xdg"))
+    elif source == "etc":
+        write_toml(tmp_path / "etc" / "uv" / "uv.toml", text)
+        monkeypatch.setattr(uvchore, "SYSTEM_CONFIG_DIR", tmp_path / "etc")
+    else:
+        write_toml(tmp_path / "x.toml", text)
+        monkeypatch.setenv("UV_CONFIG_FILE", str(tmp_path / "x.toml"))
+    assert uvchore.symlink_link_mode() is True
+
+
+def test_link_mode_ignores_relative_xdg_home_and_copy_value(home, tmp_path, monkeypatch, uvchore):
+    monkeypatch.chdir(tmp_path)
+    write_toml(tmp_path / "rel" / "uv" / "uv.toml", SYMLINK)
+    monkeypatch.setenv("XDG_CONFIG_HOME", "rel")
+    assert uvchore.symlink_link_mode() is False
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    write_toml(
+        home / ".config" / "uv" / "uv.toml", 'link-mode = "copy"\n[pip]\nlink-mode = "copy"\n'
+    )
+    assert uvchore.symlink_link_mode() is False
+
+
+def test_pip_link_mode_keeps_all_archives(home, cache, tmp_path, now):
+    orphan = make_dir(cache / "archive-v0" / "a2")
+    write_toml(home / ".config" / "uv" / "uv.toml", PIP_SYMLINK)
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 20 * DAY):
+        assert chore(home, cache, at, uv_exe=exe).returncode == 0
+    assert orphan.exists()
+
+
+# Unknown references -----
+
+
+def run_twice(home, cache, tmp_path, now, later=20 * DAY):
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    return chore(home, cache, now + later, uv_exe=exe)
+
+
+def test_symlinked_bucket_means_references_unknown(home, cache, tmp_path, now):
+    orphan = make_dir(cache / "archive-v0" / "a1")
+    elsewhere = tmp_path / "elsewhere"
+    ptr = make_dir(elsewhere / "index" / "h")
+    (ptr / "p").symlink_to(f"{cache}/archive-v0/a1")
+    (cache / "wheels-v7").symlink_to(elsewhere)
+    run_twice(home, cache, tmp_path, now)
+    assert orphan.exists()
+
+
+def test_bucket_that_is_a_file_means_references_unknown(home, cache, tmp_path, now):
+    orphan = make_dir(cache / "archive-v0" / "a1")
+    (cache / "sdists-v10").write_text("")
+    run_twice(home, cache, tmp_path, now)
+    assert orphan.exists()
+
+
+def test_symlinked_directory_in_bucket_means_references_unknown(home, cache, tmp_path, now):
+    orphan = make_dir(cache / "archive-v0" / "a1")
+    elsewhere = make_dir(tmp_path / "elsewhere" / "g")
+    (elsewhere / "l").symlink_to(f"{cache}/archive-v0/a1")
+    (cache / "environments-v2").mkdir()
+    (cache / "environments-v2" / "g").symlink_to(elsewhere)
+    run_twice(home, cache, tmp_path, now)
+    assert orphan.exists()
+
+
+def test_unreadable_directory_in_bucket_means_references_unknown(home, cache, tmp_path, now):
+    orphan = make_dir(cache / "archive-v0" / "a1")
+    hidden = make_dir(cache / "wheels-v7" / "index" / "h")
+    hidden.chmod(0)
+    try:
+        result = run_twice(home, cache, tmp_path, now)
+    finally:
+        hidden.chmod(0o755)
+    assert orphan.exists() and result.returncode == 1
+
+
+def test_unknown_references_build_no_env_link_units(home, cache, tmp_path, now):
+    link, archive = link_archive(cache, "g", "l", "a1")
+    (cache / "sdists-v10").write_text("")
+    run_twice(home, cache, tmp_path, now)
+    assert link.is_symlink() and archive.exists()
+
+
+def test_symlink_to_an_archive_name_that_is_not_on_disk_exactly_is_a_doubt(
+    home, cache, tmp_path, monkeypatch, uvchore, now
+):
+    """A file system can find `A1` for the archive `a1`. The chore must not call `a1` an orphan."""
+    make_dir(cache / "archive-v0" / "a1")
+    pointer = make_dir(cache / "wheels-v7" / "index" / "h")
+    (pointer / "p").symlink_to("../../../archive-v0/A1")
+    monkeypatch.setattr(uvchore, "canonical", os.path.realpath)  # the volume spells `A1` as given
+    ctx = SimpleNamespace(now=now, errors=[])
+    c = uvchore.Cache(ctx, cache)
+    c.scan_root()
+    real = os.path.lexists
+    monkeypatch.setattr(os.path, "lexists", lambda p: not str(p).endswith("/A1") and real(p))
+    assert c.references() is not None  # a dangling pointer is no doubt
+    monkeypatch.setattr(os.path, "lexists", lambda p: str(p).endswith("/A1") or real(p))
+    assert c.references() is None
+
+
+# Path resolution -----
+
+
+def test_root_through_dotdot_and_symlink_resolves_references(home, tmp_path, now):
+    real = tmp_path / "real" / "cache"
+    (tmp_path / "other").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    root = tmp_path / "other" / ".." / "alias" / "cache"
+    orphan = make_dir(real / "archive-v0" / "a1")
+    stamp(orphan, now - 30 * DAY)
+    absolute = make_dir(real / "archive-v0" / "a2")
+    stamp(absolute, now - 30 * DAY)
+    pointer = make_dir(real / "wheels-v7" / "index" / "h")
+    (pointer / "rel").symlink_to("../../../archive-v0/a1")
+    (pointer / "abs").symlink_to(tmp_path / "alias" / "cache" / "archive-v0" / "a2")
+    stale = make_dir(real / "archive-v0" / "a3")
+    stamp(stale, now - 30 * DAY)
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 20 * DAY):
+        result = chore(home, root, at, uv_exe=exe)
+        assert result.returncode == 0
+        assert not pointer.exists() or at == now
+    assert orphan.exists() and absolute.exists()  # the pointer went only on the last run
+    assert not stale.exists() and "references are unknown" not in result.stderr
+
+
+@pytest.mark.macos
+def test_root_spelled_in_another_case_resolves_references(home, tmp_path, now):
+    """uv writes links in the on-disk case. The config `root` may spell the cache differently."""
+    real = tmp_path / "CaseCache"
+    spelled = tmp_path / "casecache"
+    held = make_dir(real / "archive-v0" / "a1")
+    stale = make_dir(real / "archive-v0" / "a2")
+    stamp(held, now - 30 * DAY)
+    stamp(stale, now - 30 * DAY)
+    pointer = make_dir(real / "wheels-v7" / "index" / "h")
+    (pointer / "abs").symlink_to(real / "archive-v0" / "a1")
+    assert spelled.exists(), "the test volume must ignore case"
+    exe = fake_uv(tmp_path)
+    for at in (now, now + 20 * DAY):
+        result = chore(home, spelled, at, uv_exe=exe)
+        assert result.returncode == 0, result.stderr
+    assert held.exists() and not stale.exists()
+    assert "references are unknown" not in result.stderr
+
+
+# Evidence of shared archives -----
+
+
+def test_env_link_with_recently_read_shared_archive_kept(home, cache, tmp_path, now):
+    link, archive = link_archive(cache, "g", "l", "a1")
+    pointer = make_dir(cache / "wheels-v7" / "index" / "h")
+    (pointer / "p").symlink_to("../../../archive-v0/a1")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp_tree(archive, now + 2 * DAY)
+    assert chore(home, cache, now + 3 * DAY, uv_exe=exe).returncode == 0
+    assert link.is_symlink() and pointer.exists() and archive.exists()
+    assert chore(home, cache, now + 6 * DAY, uv_exe=exe).returncode == 0
+    assert not link.is_symlink() and not pointer.exists()
+
+
+def test_pointer_kept_only_by_recent_archive_read(home, cache, tmp_path, now):
+    archive = make_dir(cache / "archive-v0" / "a1")
+    pointer = make_dir(cache / "wheels-v7" / "index" / "h")
+    (pointer / "p").symlink_to("../../../archive-v0/a1")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp_tree(archive, now + 2 * DAY)
+    assert chore(home, cache, now + 3 * DAY, uv_exe=exe).returncode == 0
+    assert pointer.exists()
+
+
+def test_shared_archive_is_looked_at_once(home, tmp_path, monkeypatch, uvchore, now):
+    cache = tmp_path / "cache"
+    make_dir(cache / "archive-v0" / "a1")
+    for name in ("h1", "h2"):
+        pointer = make_dir(cache / "wheels-v7" / "index" / name)
+        (pointer / "p").symlink_to("../../../archive-v0/a1")
+    looked = []
+    real = uvchore.look
+    monkeypatch.setattr(uvchore, "look", lambda p, **kw: looked.append(p) or real(p, **kw))
+    ctx = SimpleNamespace(now=now, errors=[])
+    c = uvchore.Cache(ctx, cache)
+    c.scan_root()
+    evidence = c.linked_evidence()
+    for unit in c.deep(("wheels-v*",)):
+        evidence(unit)
+    assert looked.count(cache / "archive-v0" / "a1") == 1
+
+
+# Removing an emptied group directory -----
+
+
+def test_failure_to_remove_emptied_group_dir_is_reported(home, cache, tmp_path, now):
+    link, _ = link_archive(cache, "g", "l", "a1")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    bucket = cache / "environments-v2"
+    bucket.chmod(0o555)
+    try:
+        result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    finally:
+        bucket.chmod(0o755)
+    assert result.returncode == 1 and "environments-v2/g" in result.stderr
+    assert not link.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "version", ["uv 0.12.23", "uv 0.12.23 (abc 2026-01-01 x86_64-unknown-linux-gnu)"]
+)
+def test_min_uv_version_accepted(home, cache, tmp_path, now, version):
+    unit = make_dir(cache / "builds-v0" / "x")
+    exe = fake_uv(tmp_path, version)
+    for at in (now, now + 3 * DAY):
+        assert chore(home, cache, at, uv_exe=exe).returncode == 0
+    assert not unit.exists()
+
+
+@pytest.mark.parametrize(
+    "value", ["/nonexistent-a::/nonexistent-b", ":/nonexistent-a", "/nonexistent-a:", ":", ""]
+)
+def test_empty_xdg_config_dirs_entry_is_skipped(home, monkeypatch, uvchore, capsys, value):
+    monkeypatch.setenv("XDG_CONFIG_DIRS", value)
+    assert uvchore.symlink_link_mode() is False
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['pip = {\n  link-mode = "symlink",\n}\n', 'pip = { link-mode = "symlink", }\n'],
+    ids=["multiline", "trailing-comma"],
+)
+def test_toml_11_pip_table_means_symlink_mode(home, uvchore, text):
+    write_toml(home / ".config" / "uv" / "uv.toml", text)
+    assert uvchore.symlink_link_mode() is True  # by parse or by fail safe, on any Python
+
+
+BOGUS = "link-mode = = ="
+
+
+def test_explicit_config_file_is_the_only_file(home, tmp_path, monkeypatch, uvchore):
+    write_toml(home / ".config" / "uv" / "uv.toml", BOGUS)
+    write_toml(tmp_path / "dirs" / "uv" / "uv.toml", BOGUS)
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "dirs"))
+    write_toml(tmp_path / "x.toml", 'link-mode = "copy"\n')
+    monkeypatch.setenv("UV_CONFIG_FILE", str(tmp_path / "x.toml"))
+    assert uvchore.symlink_link_mode() is False
+
+
+def test_first_existing_xdg_dirs_file_wins(home, tmp_path, monkeypatch, uvchore):
+    write_toml(tmp_path / "d1" / "uv" / "uv.toml", 'link-mode = "copy"\n')
+    write_toml(tmp_path / "d2" / "uv" / "uv.toml", BOGUS)
+    monkeypatch.setenv("XDG_CONFIG_DIRS", f"{tmp_path / 'd1'}:{tmp_path / 'd2'}")
+    assert uvchore.symlink_link_mode() is False
+
+
+def test_xdg_dirs_file_hides_etc_uv(home, tmp_path, monkeypatch, uvchore):
+    write_toml(tmp_path / "d1" / "uv" / "uv.toml", 'link-mode = "copy"\n')
+    write_toml(tmp_path / "etc" / "uv" / "uv.toml", BOGUS)
+    monkeypatch.setattr(uvchore, "SYSTEM_CONFIG_DIR", tmp_path / "etc")
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "d1"))
+    assert uvchore.symlink_link_mode() is False
+
+
+def test_relative_entry_after_an_existing_file_is_not_reached(
+    home, tmp_path, monkeypatch, uvchore, capsys
+):
+    write_toml(tmp_path / "d1" / "uv" / "uv.toml", 'link-mode = "copy"\n')
+    monkeypatch.setenv("XDG_CONFIG_DIRS", f"{tmp_path / 'd1'}:rel")
+    assert uvchore.symlink_link_mode() is False
+    assert capsys.readouterr().err == ""
+
+
+# Files that are not regular -----
+
+PROBE = """\
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("uv_chore", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.SYSTEM_CONFIG_DIR = Path(sys.argv[2])
+module.DEFAULT_XDG_CONFIG_DIRS = sys.argv[3]
+{prelude}
+print(module.symlink_link_mode())
+"""
+
+
+def link_mode_in_child(tmp_path, prelude=""):
+    """symlink_link_mode() in a child process, so that a blocked read fails the test, not hangs it."""
+    args = [str(CHORES / "uv.py"), str(tmp_path / "no-etc"), str(tmp_path / "no-etc-xdg")]
+    return subprocess.run(
+        [sys.executable, "-c", PROBE.format(prelude=prelude), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,  # failure bound: a read of a FIFO blocks forever
+    )
+
+
+def not_regular(path, kind):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "dangling":
+        path.symlink_to(path.parent / "missing")
+    elif kind == "devnull":
+        path.symlink_to(os.devnull)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:  # "unsearchable": a regular file below a directory that no one may search
+        path.write_text(BOGUS)
+        path.parent.chmod(0)
+
+
+@pytest.mark.parametrize("kind", ["dangling", "devnull", "directory", "fifo", "unsearchable"])
+def test_system_file_that_is_not_regular_is_skipped(home, tmp_path, monkeypatch, kind):
+    first = tmp_path / "d1" / "uv" / "uv.toml"
+    write_toml(tmp_path / "d2" / "uv" / "uv.toml", SYMLINK)
+    monkeypatch.setenv("XDG_CONFIG_DIRS", f"{tmp_path / 'd1'}:{tmp_path / 'd2'}")
+    not_regular(first, kind)
+    try:
+        result = link_mode_in_child(tmp_path)
+    finally:
+        first.parent.chmod(0o755)
+    assert result.stdout == "True\n" and result.stderr == ""
+
+
+@pytest.mark.parametrize("kind", ["dangling", "devnull", "directory", "fifo"])
+def test_etc_uv_file_that_is_not_regular_is_skipped(home, tmp_path, monkeypatch, kind):
+    not_regular(tmp_path / "no-etc" / "uv" / "uv.toml", kind)
+    result = link_mode_in_child(tmp_path)
+    assert result.stdout == "False\n" and result.stderr == ""
+
+
+@pytest.mark.parametrize("variable", ["user", "UV_CONFIG_FILE"])
+@pytest.mark.parametrize("kind", ["fifo", "devnull"])
+def test_config_file_that_is_a_device_or_fifo_means_symlink_mode(
+    home, tmp_path, monkeypatch, variable, kind
+):
+    path = home / ".config" / "uv" / "uv.toml"
+    if variable == "UV_CONFIG_FILE":
+        path = tmp_path / "explicit.toml"
+        monkeypatch.setenv("UV_CONFIG_FILE", str(path))
+    not_regular(path, kind)
+    result = link_mode_in_child(tmp_path)
+    assert result.stdout == "True\n"
+    assert result.stderr.count("WARNING") == 1 and str(path) in result.stderr
+
+
+def test_fifo_swapped_in_after_the_check_is_not_read(home, tmp_path):
+    fifo = home / ".config" / "uv" / "uv.toml"
+    not_regular(fifo, "fifo")
+    prelude = (
+        f"real = os.stat\nos.stat = lambda p, *a, **k: real(sys.argv[1]) if str(p) == {str(fifo)!r}"
+        " else real(p, *a, **k)"
+    )
+    result = link_mode_in_child(tmp_path, prelude)
+    assert result.stdout == "True\n" and result.stderr.count("WARNING") == 1
+
+
+@pytest.mark.parametrize("system, expected", [(SYMLINK, True), ('link-mode = "copy"\n', False)])
+@pytest.mark.parametrize("kind", ["dangling", "unreadable"])
+def test_user_file_that_uv_treats_as_absent_is_skipped(
+    home, tmp_path, monkeypatch, uvchore, capsys, kind, system, expected
+):
+    user = home / ".config" / "uv" / "uv.toml"
+    if kind == "dangling":
+        not_regular(user, kind)
+    else:
+        write_toml(user, BOGUS)
+        user.chmod(0)
+    write_toml(tmp_path / "d1" / "uv" / "uv.toml", system)
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "d1"))
+    try:
+        assert uvchore.symlink_link_mode() is expected
+    finally:
+        if kind == "unreadable":
+            user.chmod(0o644)
+    assert capsys.readouterr().err == ""

@@ -1,0 +1,67 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded runs on PRs; let main runs finish. The release checks the run of main's tip.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            markers: not linux
+          - runner: ubuntu-latest
+            markers: not macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+
+      # The tests run npm, cargo and rustup for real. A test with a missing tool fails.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install prek and pre-commit
+        shell: bash
+        run: |
+          set -euxo pipefail
+          uv tool install prek
+          uv tool install pre-commit
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      # ruff is not a dev dependency of the project.
+      - name: Lint
+        shell: bash
+        run: |
+          set -euxo pipefail
+          uvx ruff check
+          uvx ruff format --check
+
+      # The runner user is not root. The Ubuntu run is the only run of the Linux-only code.
+      - name: Test
+        shell: bash
+        env:
+          MARKERS: ${{ matrix.markers }}
+        run: |
+          set -euxo pipefail
+          HOUSEKEEPING_TEST_CARGO="$(rustup which cargo)"
+          export HOUSEKEEPING_TEST_CARGO
+          uv run --locked pytest -m "$MARKERS"

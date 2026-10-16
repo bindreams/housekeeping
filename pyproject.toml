@@ -1,0 +1,41 @@
+[project]
+name = "housekeeping"
+version = "0.1.0"
+description = "Nightly cleanup of stale recoverable caches."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ruamel.yaml",
+    "psutil",
+    "humanfriendly",
+    "expandvars",
+    "platformdirs",
+]
+
+[project.scripts]
+housekeeping = "housekeeping.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "uv: needs the real uv",
+    "npm: needs the real npm",
+    "prek: needs the real prek",
+    "precommit: needs the real pre-commit",
+    "cargo: needs the real cargo",
+    "rustup: needs the real rustup",
+    "macos: needs macOS",
+    "linux: needs Linux",
+]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = [".tmp"]

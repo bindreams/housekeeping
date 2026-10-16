@@ -1,0 +1,447 @@
+import contextlib
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+from conftest import run_chore, simulate_now, stamp
+from hookfixtures import (
+    hold_flock,
+    make_hook_repo,
+    make_project,
+    put,
+    run,
+    seed_state,
+    snapshot,
+    tool_env,
+    tool_waits_for_lock,
+    without,
+)
+
+DAY = 86400
+SCHEMA = (
+    "CREATE TABLE repos (repo TEXT NOT NULL, ref TEXT NOT NULL, path TEXT NOT NULL,"
+    " PRIMARY KEY (repo, ref));"
+    "CREATE TABLE configs (path TEXT NOT NULL, PRIMARY KEY (path));"
+)
+
+
+@pytest.fixture
+def home(isolated_env):
+    return isolated_env
+
+
+@pytest.fixture
+def now():
+    """A time just after every file that the test creates."""
+    return time.time() + 60
+
+
+# Helpers -----
+
+
+def chore(home, at, *, root=None, env=None):
+    section = {} if root is None else {"root": str(root)}
+    child_env = {**simulate_now(at), **(env or {})}
+    return run_chore("pre-commit", home, {"chores": {"pre-commit": section}}, child_env)
+
+
+def nights(home, now, **kw):
+    """Two nights, 3 days apart. The second one may delete. Return the second result."""
+    first = chore(home, now, **kw)
+    assert first.returncode == 0, first.stderr
+    return chore(home, now + 3 * DAY, **kw)
+
+
+def unit(root, name="repoabc"):
+    """A repository directory of the cache."""
+    return put(root, name, "file").parent
+
+
+def make_db(root, *rows):
+    """A `db.db` with the pre-commit tables. Each row is (repo, ref, path)."""
+    root.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        db.executescript(SCHEMA)
+        db.executemany("INSERT INTO repos VALUES (?, ?, ?)", rows)
+        db.commit()
+
+
+def paths_in(root):
+    """The `path` column of the repos table and the configs table, read-only."""
+    uri = (root / "db.db").as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        repos = sorted(r[0] for r in db.execute("SELECT path FROM repos"))
+        configs = sorted(r[0] for r in db.execute("SELECT path FROM configs"))
+    return repos, configs
+
+
+@pytest.fixture
+def project(home, tmp_path):
+    """A project with a hook from a local repository, and the environment that runs pre-commit."""
+    env = tool_env(tmp_path, home)
+    hooks = tmp_path / "hooks-src"
+    rev = make_hook_repo(env, hooks)
+    return env, make_project(env, tmp_path / "project", hooks, rev)
+
+
+def pre_commit(env, cwd, *args):
+    return run(["pre-commit", *args], env, cwd)
+
+
+# Real pre-commit -----
+
+
+@pytest.mark.precommit
+def test_pre_commit_repo_reaped_with_db_rows(home, tmp_path, project, now):
+    env, work = project
+    root = Path(env["PRE_COMMIT_HOME"])
+    pre_commit(env, work, "run", "--all-files")
+    (cloned,) = [p for p in root.iterdir() if p.name.startswith("repo")]
+    repos, configs = paths_in(root)
+    assert repos == [str(cloned)] and configs
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        db.execute("INSERT INTO repos VALUES ('other', 'ref', '/elsewhere')")
+        db.commit()
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not cloned.exists()
+    assert paths_in(root) == (["/elsewhere"], configs)
+    again = pre_commit(env, work, "run", "--all-files")
+    assert "Passed" in again.stdout, again.stdout
+    assert len(paths_in(root)[0]) == 2
+
+
+@pytest.mark.precommit
+def test_pre_commit_lock_kind(home, tmp_path, project):
+    """pre-commit waits on a held flock of `<cache>/.lock`, so the chore takes the same kind.
+
+    An empty cache has no db.db, so the first command takes the lock to create it.
+    """
+    env, work = project
+    root = Path(env["PRE_COMMIT_HOME"])
+    output = tool_waits_for_lock(
+        ["pre-commit", "run", "--all-files"],
+        env,
+        work,
+        root / ".lock",
+        "Locking pre-commit directory",
+    )
+    assert "Passed" in output, output
+
+
+@pytest.mark.precommit
+def test_pre_commit_rows_deleted_through_symlinked_home(home, tmp_path, now):
+    """pre-commit stores real paths. The chore reaches the cache through a symlink."""
+    real = tmp_path / "real-home"
+    real.mkdir()
+    link = tmp_path / "link-home"
+    link.symlink_to(real)
+    root = link / ".cache" / "pre-commit"
+    env = tool_env(tmp_path, link, pre_commit_home=root)
+    hooks = tmp_path / "hooks-src"
+    rev = make_hook_repo(env, hooks)
+    work = make_project(env, tmp_path / "project", hooks, rev)
+    pre_commit(env, work, "run", "--all-files")
+    (cloned,) = [p for p in root.iterdir() if p.name.startswith("repo")]
+    assert paths_in(root)[0] == [str(real / ".cache" / "pre-commit" / cloned.name)]
+    # No PRE_COMMIT_HOME and no XDG_CACHE_HOME: the chore finds the cache below HOME.
+    result = nights(link, now)
+    assert result.returncode == 0, result.stderr
+    assert not cloned.exists()
+    assert paths_in(root)[0] == []
+
+
+@pytest.mark.precommit
+def test_pre_commit_dry_run_changes_nothing(home, tmp_path, project, now):
+    """No file below the cache, the fake home or the tool directories changes in a dry run.
+
+    The snapshot comes before any chore run. The state file that makes the repository idle
+    is written by hand, so the dry run is the only chore run.
+    """
+    env, work = project
+    root = Path(env["PRE_COMMIT_HOME"])
+    pre_commit(env, work, "run", "--all-files")
+    stamp(put(root, "patch1"), now - 100 * DAY)
+    cloned = [p for p in root.iterdir() if p.name.startswith("repo")]
+    assert cloned
+    seed_state(home, "pre-commit", cloned, now - 30 * DAY)
+    watched = (home, root, tmp_path / "xdg-cache", tmp_path / "xdg-data", tmp_path / "xdg-config")
+    before = without(home, snapshot(*watched), ".config", ".local")
+    db_before = (root / "db.db").read_bytes()
+    result = chore(home, now + 3 * DAY, root=root, env={"HOUSEKEEPING_DRY_RUN": "1"})
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("would delete") >= 2, result.stderr
+    assert without(home, snapshot(*watched), ".config", ".local") == before
+    assert (root / "db.db").read_bytes() == db_before
+
+
+# Fake trees: no pre-commit needed -----
+
+
+def test_units_are_the_repo_directories_and_the_patch_files(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    gone = [unit(root, "repoa"), unit(root, "repob")]
+    kept = [
+        put(root, "README"),
+        put(root, "other", "x"),
+        put(root, "patchdir", "x"),  # a patch is a file
+        put(root, "db.db"),
+    ]
+    stamp(put(root, "patchdir", "x"), now - 100 * DAY)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not any(p.exists() for p in gone)
+    assert all(p.exists() for p in kept)
+
+
+def test_patches_kept_for_ninety_days(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    young = put(root, "patch1")
+    older = put(root, "patch2")
+    stamp(young, now - 89 * DAY)
+    stamp(older, now - 91 * DAY)
+    result = chore(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert young.exists() and not older.exists()
+
+
+def test_busy_lock_finishes_without_deletions(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("repo", "ref", str(folder)))
+    patch = put(root, "patch1")
+    stamp(patch, now - 100 * DAY)
+    with hold_flock(root / ".lock"):
+        result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert folder.exists() and patch.exists()
+    assert paths_in(root)[0] == [str(folder)]
+    assert "pre-commit holds the cache lock" in result.stderr
+    assert "deleted" not in result.stderr
+    after = nights(home, now + 10 * DAY, root=root)
+    assert after.returncode == 0, after.stderr
+    assert not folder.exists() and not patch.exists()
+    assert paths_in(root)[0] == []
+
+
+def test_pre_commit_missing_db_never_created(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not folder.exists()
+    assert not (root / "db.db").exists()
+    assert result.stderr.count("db.db is missing") == 1
+
+
+@pytest.mark.parametrize("content", ["garbage that is no database", ""])
+def test_pre_commit_unusable_db_counts_as_no_rows(home, tmp_path, now, content):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    (root / "db.db").write_text(content)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not folder.exists()
+    assert (root / "db.db").read_text() == content
+
+
+def test_pre_commit_db_without_repos_table_counts_as_no_rows(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        db.execute("CREATE TABLE other (x)")
+        db.commit()
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not folder.exists()
+    assert result.stderr.count("db.db has no repos table") == 1
+
+
+def test_pre_commit_busy_db_keeps_unit(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("repo", "ref", str(folder)))
+    first = chore(home, now, root=root)
+    assert first.returncode == 0, first.stderr
+    blocker = sqlite3.connect(root / "db.db", isolation_level=None)
+    try:
+        blocker.execute("BEGIN EXCLUSIVE")
+        result = chore(home, now + 3 * DAY, root=root)
+    finally:
+        blocker.close()
+    assert result.returncode == 0, result.stderr
+    assert folder.exists()
+    assert "db busy" in result.stderr
+    assert paths_in(root)[0] == [str(folder)]
+    later = chore(home, now + 4 * DAY, root=root)
+    assert later.returncode == 0, later.stderr
+    assert not folder.exists() and paths_in(root)[0] == []
+
+
+def test_pre_commit_other_db_error_keeps_unit_and_fails(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        db.execute("CREATE TABLE repos (other)")  # DELETE ... WHERE path fails: no such column
+        db.commit()
+    result = nights(home, now, root=root)
+    assert result.returncode == 1
+    assert folder.exists()
+    assert "db.db" in result.stderr and "ERROR" in result.stderr
+
+
+def make_fifo(path):
+    os.mkfifo(path)
+
+
+def make_directory(path):
+    path.mkdir()
+
+
+def make_symlink(path):
+    real = path.parent.parent / "real.db"
+    with contextlib.closing(sqlite3.connect(real)) as db:
+        db.executescript(SCHEMA)
+        db.commit()
+    path.symlink_to(real)
+
+
+@pytest.mark.parametrize("make", [make_fifo, make_directory, make_symlink])
+def test_pre_commit_db_that_is_no_regular_file_keeps_every_repo(home, tmp_path, now, make):
+    """A FIFO could hang the job, and a symlink would be written through. Nothing is opened."""
+    root = tmp_path / "pre-commit"
+    folders = [unit(root, "repoa"), unit(root, "repob")]
+    make(root / "db.db")
+    watched = [root / "db.db", *tmp_path.glob("real.db")]  # the symlink and what it points to
+
+    def state():
+        return [(i.st_mode, i.st_size, i.st_mtime_ns) for i in map(os.lstat, watched)]
+
+    before = state()
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert all(f.exists() for f in folders)
+    assert state() == before
+    assert result.stderr.count("db.db is not a regular file") == 1, result.stderr
+
+
+def test_pre_commit_uri_with_percent_and_hash(home, tmp_path, now):
+    root = tmp_path / "100%25 a#b ?c" / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("repo", "ref", os.path.realpath(folder)), ("keep", "ref", "/elsewhere"))
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not folder.exists()
+    assert paths_in(root)[0] == ["/elsewhere"]
+
+
+def test_pre_commit_deletes_only_the_rows_of_the_unit(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folder = unit(root, "repoa")
+    near = unit(root, "repoab")
+    make_db(
+        root,
+        ("a", "1", os.path.realpath(folder)),
+        ("b", "1", os.path.realpath(near) + "x"),
+        ("c", "1", "/elsewhere/repoa"),
+    )
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert paths_in(root)[0] == sorted([os.path.realpath(near) + "x", "/elsewhere/repoa"])
+
+
+@pytest.mark.parametrize("where", ["config-root", "pre-commit-home", "xdg", "default"])
+def test_cache_root_resolution(home, tmp_path, now, where):
+    chosen = {
+        "config-root": tmp_path / "chosen",
+        "pre-commit-home": tmp_path / "chosen",
+        "xdg": tmp_path / "xdg" / "pre-commit",
+        "default": home / ".cache" / "pre-commit",
+    }[where]
+    env = {
+        "config-root": {"PRE_COMMIT_HOME": str(tmp_path / "decoy-home")},
+        "pre-commit-home": {
+            "PRE_COMMIT_HOME": str(chosen),
+            "XDG_CACHE_HOME": str(tmp_path / "decoy-xdg"),
+        },
+        "xdg": {"XDG_CACHE_HOME": str(tmp_path / "xdg")},
+        "default": {},
+    }[where]
+    decoys = [unit(tmp_path / "decoy-home"), unit(home / ".cache" / "pre-commit")]
+    if where == "default":
+        decoys.pop()
+    stale = unit(chosen)
+    root = chosen if where == "config-root" else None
+    result = nights(home, now, root=root, env=env)
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+    assert all(p.exists() for p in decoys)
+
+
+@pytest.mark.parametrize("variable", ["PRE_COMMIT_HOME", "XDG_CACHE_HOME", "root"])
+def test_relative_root_is_an_error(home, tmp_path, now, variable):
+    folder = unit(tmp_path / "relative" / "pre-commit")
+    if variable == "root":
+        result = chore(home, now, root="relative")
+    else:
+        result = chore(home, now, env={variable: "relative"})
+    assert result.returncode == 1
+    assert folder.exists()
+
+
+def test_empty_pre_commit_home_and_xdg_cache_home_count_as_unset(home, tmp_path, now):
+    stale = unit(home / ".cache" / "pre-commit")
+    result = nights(home, now, env={"PRE_COMMIT_HOME": "", "XDG_CACHE_HOME": ""})
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+
+
+def test_missing_root_is_no_error(home, tmp_path, now):
+    assert nights(home, now, root=tmp_path / "nope").returncode == 0
+    assert not (tmp_path / "nope").exists()
+
+
+def test_symlinked_root_skipped(home, tmp_path, now):
+    target = tmp_path / "elsewhere"
+    folder = unit(target)
+    root = tmp_path / "pre-commit"
+    root.symlink_to(target)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert folder.exists()
+    assert f"{root} is a symlink" in result.stderr
+
+
+def test_symlink_unit_is_never_followed(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    root.mkdir()
+    target = unit(tmp_path / "elsewhere")
+    (root / "repolink").symlink_to(target)
+    (root / "patchlink").symlink_to(target / "file")
+    stamp(root / "patchlink", now - 100 * DAY)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert os.path.lexists(root / "repolink") and os.path.lexists(root / "patchlink")
+    assert target.exists()
+    for name in ("repolink", "patchlink"):
+        assert result.stderr.count(f"{root / name} is a symlink") == 1, result.stderr
+
+
+def test_the_chore_never_runs_pre_commit(home, tmp_path, now):
+    """A `pre-commit` on PATH that records a call would show it."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "called"
+    script = bin_dir / "pre-commit"
+    script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    script.chmod(0o755)
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("repo", "ref", str(folder)))
+    result = nights(
+        home, now, root=root, env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists() and not folder.exists()

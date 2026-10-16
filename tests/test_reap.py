@@ -1,0 +1,832 @@
+import os
+import shutil
+import subprocess
+import sys
+from datetime import timedelta
+
+import pytest
+
+from housekeeping import RESCUE, TRACKED, UNTRACKED, evidence, inuse, trash
+from housekeeping import reap as reap_module
+from housekeeping.evidence import Seen
+from housekeeping.inuse import InUseUnknown
+from housekeeping.reap import Context, dry_run, finish, reap
+from housekeeping.trash import Leftover, MountInUnit
+from housekeeping.units import Group
+
+NOW = 1_700_000_000.0
+DAY = 86400.0
+
+
+@pytest.fixture(autouse=True)
+def used(monkeypatch):
+    """The in-use snapshot. A test changes `paths`, or sets an exception to raise."""
+    box = {"paths": frozenset(), "calls": 0}
+
+    def fake():
+        box["calls"] += 1
+        if isinstance(box["paths"], Exception):
+            raise box["paths"]
+        return box["paths"]
+
+    monkeypatch.setattr(reap_module, "used_paths", fake)
+    return box
+
+
+@pytest.fixture
+def begin(monkeypatch, request):
+    def start(now, chore="demo"):
+        monkeypatch.setenv("HOUSEKEEPING_NOW", str(now))
+        ctx = Context.start(chore)
+        request.addfinalizer(ctx.close)
+        return ctx
+
+    return start
+
+
+@pytest.fixture
+def cycle(begin):
+    """One whole run: start, reap, save, release the lock."""
+
+    def run(now, units, **options):
+        if "age" not in options:
+            options.setdefault("idle", TRACKED)
+        ctx = begin(now)
+        result = reap(ctx, units, **options)
+        ctx.state.save()
+        ctx.close()
+        return ctx, result
+
+    return run
+
+
+def make_unit(root, name="u1"):
+    unit = root / "cache" / name
+    unit.mkdir(parents=True)
+    (unit / "data").write_text("x")
+    return unit
+
+
+def busy(*units):
+    return frozenset(inuse.canonical(str(unit)) for unit in units)
+
+
+def seen(last_used=None, *, tracked=True, unresettable=False):
+    return lambda path, *, now, reset: Seen(last_used, 0, tracked, unresettable)
+
+
+# Idle mode =====
+
+
+def test_idle_unit_deleted_after_first_sighting(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    _, result = cycle(NOW, [unit])
+    assert result == [] and unit.exists()
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [unit] and not unit.exists()
+    assert ctx.deleted == 1 and ctx.errors == []
+
+
+def test_recent_unit_kept(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 1 * DAY, [unit])
+    assert result == [] and unit.exists() and ctx.deleted == 0
+
+
+def test_in_use_unit_kept_and_recorded(tmp_path, cycle, used, begin):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    used["paths"] = busy(unit)
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [] and unit.exists()
+    assert ctx.state.last_used(unit) == NOW + 3 * DAY
+
+
+def test_group_deleted_together(tmp_path, cycle):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    cycle(NOW, [group])
+    _, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [group] and not first.exists() and not second.exists()
+
+
+def test_group_kept_when_any_member_in_use(tmp_path, cycle, used):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    cycle(NOW, [group])
+    used["paths"] = busy(second)
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [] and first.exists() and second.exists()
+    assert ctx.state.last_used(group) == NOW + 3 * DAY
+
+
+@pytest.mark.parametrize("window", [TRACKED, UNTRACKED, RESCUE])
+def test_boundaries_exactly_2_14_90_days_kept(tmp_path, cycle, window):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit], idle=window)
+    _, result = cycle(NOW + window.total_seconds(), [unit], idle=window)
+    assert result == [] and unit.exists()
+    _, result = cycle(NOW + window.total_seconds() + 1, [unit], idle=window)
+    assert result == [unit]
+
+
+def test_idle_none_evidence_is_first_sighting_or_state(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    ctx, _ = cycle(NOW, [unit], evidence=lambda unit: None)
+    assert ctx.state.last_used(unit) == NOW
+    ctx, result = cycle(NOW + 1 * DAY, [unit], evidence=lambda unit: None)
+    assert ctx.state.last_used(unit) == NOW and result == []
+    _, result = cycle(NOW + 3 * DAY, [unit], evidence=lambda unit: None)
+    assert result == [unit]
+
+
+def test_evidence_newer_than_state_wins(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 3 * DAY, [unit], evidence=lambda unit: NOW + 2.5 * DAY)
+    assert result == [] and ctx.state.last_used(unit) == NOW + 2.5 * DAY
+
+
+def test_unresettable_unit_counts_as_used_now(tmp_path, cycle, monkeypatch):
+    unit = make_unit(tmp_path)
+    monkeypatch.setattr(reap_module, "look", seen(None, unresettable=True))
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [] and unit.exists()
+    assert ctx.state.last_used(unit) == NOW + 3 * DAY
+
+
+def test_noatime_skips_idle_rule(tmp_path, cycle, monkeypatch, capsys):
+    unit = make_unit(tmp_path)
+    monkeypatch.setattr(reap_module, "look", seen(None, tracked=False))
+    cycle(NOW, [unit])
+    _, result = cycle(NOW + 30 * DAY, [unit])
+    assert result == [] and unit.exists()
+    assert capsys.readouterr().err.count("not tracked") == 2
+    # an evidence callback replaces the atime rule, so the rule applies again
+    cycle(NOW, [unit], evidence=lambda unit: None)
+    _, result = cycle(NOW + 3 * DAY, [unit], evidence=lambda unit: None)
+    assert result == [unit]
+
+
+def test_evidence_callback_skips_look_and_reset(tmp_path, cycle, monkeypatch):
+    unit = make_unit(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("look must not run")
+
+    monkeypatch.setattr(reap_module, "look", forbidden)
+    options = {"evidence": lambda unit: NOW, "size": lambda unit: 1}
+    cycle(NOW, [unit], **options)
+    _, result = cycle(NOW + 3 * DAY, [unit], **options)
+    assert result == [unit]
+
+
+def test_fresh_snapshot_before_delete(tmp_path, cycle, used, begin):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx = begin(NOW + 3 * DAY)  # the start snapshot shows the unit as free
+    used["paths"] = busy(unit)  # the unit is opened after that
+    assert reap(ctx, [unit], idle=TRACKED) == []
+    assert unit.exists() and ctx.state.last_used(unit) == NOW + 3 * DAY
+
+
+# Age mode =====
+
+
+def test_age_mode(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    os.utime(unit, (NOW - 3 * DAY, NOW - 3 * DAY))
+    _, result = cycle(NOW, [unit], age=TRACKED)
+    assert result == [unit] and not unit.exists()
+    fresh = make_unit(tmp_path, "u2")
+    os.utime(fresh, (NOW - 1 * DAY, NOW - 1 * DAY))
+    _, result = cycle(NOW, [fresh], age=TRACKED)
+    assert result == [] and fresh.exists()
+    _, result = cycle(NOW, [fresh], age=TRACKED, evidence=lambda unit: NOW - 3 * DAY)
+    assert result == [fresh]
+
+
+def test_age_mode_state_time_survives_three_runs(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    for offset in (0, 1 * DAY, 2 * DAY):
+        _, result = cycle(NOW + offset, [unit], age=TRACKED, evidence=lambda unit: None)
+        assert result == []
+    ctx, result = cycle(NOW + 3 * DAY, [unit], age=TRACKED, evidence=lambda unit: None)
+    assert result == [unit]
+    assert ctx.state.last_used(unit) == NOW
+
+
+def test_age_mode_in_use_does_not_reset_age(tmp_path, cycle, used):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit], age=TRACKED, evidence=lambda unit: None)
+    used["paths"] = busy(unit)
+    ctx, result = cycle(NOW + 1 * DAY, [unit], age=TRACKED, evidence=lambda unit: None)
+    assert result == [] and ctx.state.last_used(unit) == NOW
+    used["paths"] = frozenset()
+    _, result = cycle(NOW + 3 * DAY, [unit], age=TRACKED, evidence=lambda unit: None)
+    assert result == [unit]
+
+
+# Deletion and errors =====
+
+
+def test_custom_delete_reason_logged_and_not_counted(tmp_path, cycle, capsys):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 3 * DAY, [unit], delete=lambda unit: "tool is busy")
+    assert result == [] and ctx.deleted == 0 and unit.exists()
+    assert f"kept {unit}: tool is busy" in capsys.readouterr().err
+
+
+def test_custom_delete_true_counts(tmp_path, cycle, capsys):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 3 * DAY, [unit], delete=lambda unit: True)
+    assert result == [unit] and ctx.deleted == 1
+    assert f"deleted {unit}" in capsys.readouterr().err
+
+
+def test_preconditions_raise(tmp_path, begin):
+    unit = make_unit(tmp_path)
+    ctx = begin(NOW)
+    with pytest.raises(ValueError):
+        reap(ctx, [unit])
+    with pytest.raises(ValueError):
+        reap(ctx, [unit], idle=TRACKED, age=TRACKED)
+    with pytest.raises(ValueError):
+        reap(ctx, ["key"], idle=TRACKED)
+    with pytest.raises(ValueError):
+        reap(ctx, ["key"], idle=TRACKED, evidence=lambda unit: None)
+    with pytest.raises(ValueError):
+        reap(ctx, ["key"], age=TRACKED, delete=lambda unit: True)
+
+
+def test_opaque_unit_needs_callbacks(tmp_path, cycle, monkeypatch, used, capsys):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("an opaque unit gets no look and no in-use check")
+
+    monkeypatch.setattr(reap_module, "look", forbidden)
+    monkeypatch.setattr(reap_module, "in_use", forbidden)
+    deleted = []
+    options = {
+        "evidence": lambda unit: NOW - 3 * DAY,
+        "delete": lambda unit: deleted.append(unit) or True,
+        "age": TRACKED,
+    }
+    ctx, result = cycle(NOW, ["db-row-1"], **options)
+    assert result == ["db-row-1"] and deleted == ["db-row-1"] and ctx.deleted == 1
+    assert "deleted db-row-1\n" in capsys.readouterr().err
+    cycle(NOW, ["db-row-2"], size=lambda unit: 2048, **options)
+    assert "deleted db-row-2 (2 KiB)" in capsys.readouterr().err
+
+
+def test_size_callback_and_summary_line(tmp_path, cycle, capsys):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    cycle(NOW, [first, second])
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [first, second], size=lambda unit: 1024)
+    err = capsys.readouterr().err
+    assert f"deleted {first} (1 KiB)" in err and ctx.freed == 2048
+    third, fourth = make_unit(tmp_path, "c"), make_unit(tmp_path, "d")
+    cycle(NOW, [third, fourth])
+    capsys.readouterr()
+    _, result = cycle(NOW + 3 * DAY, [third, fourth], size=lambda unit: 1024, log_units=False)
+    lines = capsys.readouterr().err.splitlines()
+    assert len(result) == 2 and len(lines) == 1
+    assert "2 units" in lines[0] and "2 KiB" in lines[0]
+
+
+def test_vanished_unit_is_not_an_error(tmp_path, cycle, capsys):
+    gone = tmp_path / "cache" / "gone"
+    ctx, result = cycle(NOW, [gone], age=TRACKED)
+    assert result == [] and ctx.errors == []
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+
+    def vanish(unit):
+        raise FileNotFoundError(unit)
+
+    ctx, result = cycle(NOW + 3 * DAY, [unit], size=vanish)
+    assert result == [] and ctx.errors == [] and unit.exists()
+    assert "ERROR" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_vanished_idle_unit_is_skipped(tmp_path, cycle, monkeypatch, capsys, dry):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    shutil.rmtree(unit)
+    if dry:
+        monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    err = capsys.readouterr().err
+    assert result == [] and ctx.errors == [] and ctx.deleted == 0
+    assert "deleted" not in err and "would delete" not in err
+
+
+def test_leftover_counts_as_deleted_with_error(tmp_path, cycle, monkeypatch):
+    unit = make_unit(tmp_path)
+
+    def leftover(path, config, **kwargs):
+        raise Leftover("part of the trash entry stays")
+
+    monkeypatch.setattr(trash, "remove", leftover)
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [unit] and ctx.deleted == 1 and len(ctx.errors) == 1
+
+
+def test_leftover_in_a_group_still_removes_the_other_members(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    real = trash.remove
+
+    def first_leaves_a_rest(path, config, **kwargs):
+        real(path, config, **kwargs)
+        if path == first:
+            raise Leftover("a rest stays")
+
+    monkeypatch.setattr(trash, "remove", first_leaves_a_rest)
+    cycle(NOW, [group])
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [group] and not second.exists() and len(ctx.errors) == 1
+
+
+def test_delete_error_recorded_and_others_continue(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    real = trash.remove
+
+    def refuse_first(path, config, **kwargs):
+        if path == first:
+            raise MountInUnit("holds a mount point")
+        return real(path, config, **kwargs)
+
+    monkeypatch.setattr(trash, "remove", refuse_first)
+    cycle(NOW, [first, second])
+    ctx, result = cycle(NOW + 3 * DAY, [first, second])
+    assert result == [second] and first.exists() and not second.exists()
+    assert ctx.deleted == 1 and len(ctx.errors) == 1 and str(first) in ctx.errors[0]
+
+
+def test_scan_error_recorded_and_others_continue(tmp_path, cycle):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    cycle(NOW, [first, second])
+
+    def size(unit):
+        if unit == first:
+            raise PermissionError("denied")
+        return 1
+
+    ctx, result = cycle(NOW + 3 * DAY, [first, second], size=size)
+    assert result == [second] and first.exists() and len(ctx.errors) == 1
+
+
+# Keep callback and dry run =====
+
+
+def test_keep_callback_applies_in_dry_run(tmp_path, cycle, monkeypatch, capsys):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    cycle(NOW, [first, second])
+    monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    capsys.readouterr()
+    keep = lambda unit: "pinned" if unit == first else None
+    _, result = cycle(NOW + 3 * DAY, [first, second], keep=keep)
+    err = capsys.readouterr().err
+    assert result == [second]
+    assert f"kept {first}: pinned" in err and f"would delete {second}" in err
+
+
+def test_keep_callback_in_a_real_run(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx, result = cycle(NOW + 3 * DAY, [unit], keep=lambda unit: "pinned")
+    assert result == [] and unit.exists() and ctx.deleted == 0
+
+
+def test_dry_run_changes_nothing(tmp_path, cycle, monkeypatch, capsys):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    state_file = tmp_path / "home" / ".local" / "state" / "housekeeping" / "demo.json"
+    before = state_file.read_bytes()
+    monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    assert dry_run()
+    resets = []
+    real = reap_module.look
+
+    def spy(path, *, now, reset):
+        resets.append(reset)
+        return real(path, now=now, reset=reset)
+
+    monkeypatch.setattr(reap_module, "look", spy)
+    called = []
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [unit], delete=lambda unit: called.append(unit))
+    assert result == [unit] and unit.exists() and called == [] and ctx.deleted == 0
+    assert resets and not any(resets)
+    assert state_file.read_bytes() == before
+    assert f"would delete {unit}" in capsys.readouterr().err
+
+
+def test_dry_run_creates_no_lock_or_state(tmp_path, begin, monkeypatch):
+    monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    ctx = begin(NOW)
+    ctx.state.record("u", NOW)
+    ctx.state.save()
+    assert not (tmp_path / "home" / ".local" / "state").exists()
+
+
+# In-use check unknown =====
+
+
+def test_unknown_in_use_at_start_deletes_nothing(tmp_path, cycle, used, capsys):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    used["paths"] = InUseUnknown("lsof gave nothing")
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [] and unit.exists() and ctx.deleted == 0
+    assert len(ctx.errors) == 1
+    assert f"kept {unit}: in-use check unknown" in capsys.readouterr().err
+    assert ctx.state.last_used(unit) == NOW  # evidence and state are recorded as usual
+
+
+def test_unknown_in_use_at_the_fresh_snapshot_deletes_nothing(tmp_path, cycle, used, begin):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    ctx = begin(NOW + 3 * DAY)
+    used["paths"] = InUseUnknown("lsof gave nothing")
+    assert reap(ctx, [unit], idle=TRACKED) == []
+    assert unit.exists() and len(ctx.errors) == 1
+
+
+# Context =====
+
+
+def test_start_reads_the_clock_from_the_environment(begin):
+    assert begin(NOW + 0.5).now == NOW + 0.5
+
+
+def test_start_without_the_variable_uses_the_real_clock(monkeypatch, request):
+    ctx = Context.start("demo")
+    request.addfinalizer(ctx.close)
+    assert ctx.now > NOW
+
+
+def test_second_chore_instance_exits_without_saving(tmp_path, begin, capsys):
+    first = begin(NOW)
+    first.state.record("u", NOW)
+    first.state.save()
+    state_file = tmp_path / "home" / ".local" / "state" / "housekeeping" / "demo.json"
+    before = state_file.read_bytes()
+    with pytest.raises(SystemExit) as stop:
+        begin(NOW + DAY)
+    assert stop.value.code == 0
+    assert state_file.read_bytes() == before
+    assert "another" in capsys.readouterr().err
+    first.close()
+    begin(NOW).close()  # the lock is free after close
+
+
+def test_a_different_chore_does_not_wait(begin):
+    begin(NOW, "one")
+    begin(NOW, "two")
+
+
+def test_path_key_rejects_empty_and_relative(tmp_path, begin, monkeypatch):
+    config = tmp_path / "home" / ".config" / "housekeeping"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text(
+        "chores:\n  demo:\n    good: ${HOME}/x\n    empty: ''\n    relative: a/b\n    number: 3\n"
+    )
+    ctx = begin(NOW)
+    default = tmp_path / "default"
+    assert ctx.path("good", default) == tmp_path / "home" / "x"
+    assert ctx.path("absent", default) == default
+    assert ctx.path("absent", None) is None
+    assert ctx.errors == []
+    for name in ("empty", "relative", "number"):
+        assert ctx.path(name, default) is None
+    assert len(ctx.errors) == 3 and "relative" in ctx.errors[1]
+
+
+def test_unknown_key_warns_and_wrong_type_errors(tmp_path, begin, capsys):
+    config = tmp_path / "home" / ".config" / "housekeeping"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text(
+        "chores:\n  demo:\n    ok: 1\n    typo: 1\n    wrong: text\n    flag: 1\n    ratio: 1\n"
+    )
+    ctx = begin(NOW)
+    ctx.keys({"ok": int, "wrong": int, "flag": bool, "ratio": float})
+    err = capsys.readouterr().err
+    assert "typo" in err and "WARNING" in err
+    assert [e for e in ctx.errors if "wrong" in e] and [e for e in ctx.errors if "flag" in e]
+    assert len(ctx.errors) == 2  # an int is a valid float; a bool is not an int
+    assert ctx.section() == {"ok": 1, "typo": 1, "wrong": "text", "flag": 1, "ratio": 1}
+
+
+# Finish =====
+
+
+def test_finish_exit_codes(tmp_path, begin, capsys):
+    ctx = begin(NOW)
+    ctx.deleted, ctx.freed = 2, 2048
+    ctx.state.record("u", NOW)
+    with pytest.raises(SystemExit) as stop:
+        finish(ctx)
+    assert stop.value.code == 0
+    assert "freed 2 KiB in 2 units, 0 errors" in capsys.readouterr().err
+    assert (tmp_path / "home" / ".local" / "state" / "housekeeping" / "demo.json").exists()
+    ctx = begin(NOW)
+    ctx.errors.append("boom")
+    with pytest.raises(SystemExit) as stop:
+        finish(ctx)
+    assert stop.value.code == 1
+    assert "1 errors" in capsys.readouterr().err
+
+
+def test_unknown_in_use_with_nothing_due_still_fails_the_run(begin, used, capsys):
+    used["paths"] = InUseUnknown("lsof gave nothing")
+    ctx = begin(NOW)
+    assert ctx.used is None and len(ctx.errors) == 1
+    with pytest.raises(SystemExit) as stop:
+        finish(ctx)
+    assert stop.value.code == 1
+
+
+def test_dry_run_finish_reports_planned_totals(tmp_path, cycle, begin, monkeypatch, capsys):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    capsys.readouterr()
+    ctx = begin(NOW + 3 * DAY)
+    reap(ctx, [unit], idle=TRACKED, size=lambda unit: 2048)
+    assert (ctx.deleted, ctx.freed) == (0, 0)
+    with pytest.raises(SystemExit):
+        finish(ctx)
+    assert "would free 2 KiB in 1 units, 0 errors" in capsys.readouterr().err
+
+
+def test_zero_idle_is_a_valid_rule(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit], idle=timedelta(0))
+    _, result = cycle(NOW + 1, [unit], idle=timedelta(0))
+    assert result == [unit]
+    other = make_unit(tmp_path, "u2")
+    os.utime(other, (NOW - 1, NOW - 1))
+    _, result = cycle(NOW, [other], age=timedelta(0))
+    assert result == [other]
+
+
+def test_noatime_line_survives_log_units_false(tmp_path, cycle, monkeypatch, capsys):
+    unit = make_unit(tmp_path)
+    monkeypatch.setattr(reap_module, "look", seen(None, tracked=False))
+    capsys.readouterr()
+    cycle(NOW, [unit], log_units=False)
+    assert "not tracked" in capsys.readouterr().err
+
+
+def test_idle_size_comes_from_the_evidence_look(tmp_path, cycle, monkeypatch):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    calls = []
+    real = reap_module.look
+
+    def count(path, *, now, reset):
+        calls.append(path)
+        return real(path, now=now, reset=reset)
+
+    monkeypatch.setattr(reap_module, "look", count)
+    ctx, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [unit] and len(calls) == 1 and ctx.freed > 0
+
+
+# Half-deleted groups =====
+
+
+def test_group_member_removed_then_mount_error_still_counts(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    real = trash.remove
+
+    def mount_in_second(path, config, **kwargs):
+        if path == second:
+            raise MountInUnit("holds a mount point")
+        return real(path, config, **kwargs)
+
+    monkeypatch.setattr(trash, "remove", mount_in_second)
+    cycle(NOW, [group])
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [group] and not first.exists() and second.exists()
+    assert ctx.deleted == 1 and len(ctx.errors) == 1 and str(group.members[0]) in ctx.errors[0]
+
+
+def test_group_leftover_then_oserror_reports_both(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    real = trash.remove
+
+    def faulty(path, config, **kwargs):
+        if path == second:
+            raise PermissionError("denied")
+        real(path, config, **kwargs)
+        raise Leftover("a rest stays")
+
+    monkeypatch.setattr(trash, "remove", faulty)
+    cycle(NOW, [group])
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [group] and ctx.deleted == 1 and len(ctx.errors) == 2
+
+
+def test_group_with_no_member_gone_reports_every_error(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+
+    def denied(path, config, **kwargs):
+        raise PermissionError(f"denied {path.name}")
+
+    monkeypatch.setattr(trash, "remove", denied)
+    cycle(NOW, [group])
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [] and ctx.deleted == 0 and len(ctx.errors) == 2
+
+
+def test_mount_in_a_later_member_deletes_no_member(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    real = trash.check_mounts
+
+    def mount_in_second(path):
+        if path == second:
+            raise MountInUnit("holds a mount point")
+        real(path)
+
+    monkeypatch.setattr(trash, "check_mounts", mount_in_second)
+    cycle(NOW, [group])
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [] and first.exists() and second.exists() and len(ctx.errors) == 1
+
+
+# Vanishing and partial units =====
+
+
+def test_unreadable_parent_is_an_error_not_a_vanish(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    (tmp_path / "cache").chmod(0)
+    try:
+        ctx, result = cycle(NOW, [unit])
+    finally:
+        (tmp_path / "cache").chmod(0o755)
+    assert result == [] and len(ctx.errors) == 1
+
+
+def test_unit_vanishing_after_the_decision_is_not_counted(tmp_path, cycle, capsys):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+
+    def size(unit):
+        shutil.rmtree(unit)
+        return 5
+
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [unit], size=size)
+    assert result == [] and ctx.deleted == 0 and ctx.freed == 0 and ctx.errors == []
+    assert "deleted" not in capsys.readouterr().err
+
+
+def test_group_member_vanishing_after_the_decision_is_skipped(tmp_path, cycle):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    cycle(NOW, [group])
+    measured = reap_module.look(second, now=NOW, reset=False).size
+
+    def vanish_first(unit):
+        shutil.rmtree(first)
+
+    ctx, result = cycle(NOW + 3 * DAY, [group], keep=vanish_first)
+    assert result == [group] and not second.exists() and ctx.errors == []
+    assert ctx.deleted == 1 and ctx.freed == measured
+
+
+def test_age_of_a_group_uses_the_first_member_that_exists(tmp_path, cycle):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    os.utime(second, (NOW - 3 * DAY, NOW - 3 * DAY))
+    shutil.rmtree(first)
+    _, result = cycle(NOW, [group], age=TRACKED)
+    assert result == [group] and not second.exists()
+    other = Group((tmp_path / "cache" / "x", tmp_path / "cache" / "y"))
+    ctx, result = cycle(NOW, [other], age=TRACKED)
+    assert result == [] and ctx.errors == []
+
+
+def test_half_deleted_group_frees_only_the_removed_members(tmp_path, cycle, monkeypatch):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    real = trash.remove
+
+    def mount_in_second(path, config, **kwargs):
+        if path == second:
+            raise MountInUnit("holds a mount point")
+        return real(path, config, **kwargs)
+
+    monkeypatch.setattr(trash, "remove", mount_in_second)
+    measured = reap_module.look(first, now=NOW, reset=False).size
+    cycle(NOW, [group])
+    ctx, result = cycle(NOW + 3 * DAY, [group])
+    assert result == [group] and ctx.freed == measured
+
+
+def test_half_deleted_group_with_a_whole_unit_size_logs_partial(
+    tmp_path, cycle, monkeypatch, capsys
+):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    real = trash.remove
+
+    def mount_in_second(path, config, **kwargs):
+        if path == second:
+            raise MountInUnit("holds a mount point")
+        return real(path, config, **kwargs)
+
+    monkeypatch.setattr(trash, "remove", mount_in_second)
+    cycle(NOW, [group])
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [group], size=lambda unit: 1000)
+    assert result == [group] and ctx.freed == 0 and ctx.deleted == 1
+    assert f"deleted {first} (partial)" in capsys.readouterr().err
+
+
+def test_member_with_an_unreadable_subdirectory_is_removed_without_a_walk(
+    tmp_path, cycle, monkeypatch
+):
+    unit = Group((make_unit(tmp_path), make_unit(tmp_path, "other")))
+    locked = unit.members[0] / "locked"
+    locked.mkdir()
+    (locked / "f").write_text("x")
+    locked.chmod(0)
+
+    def walk(path, *, now, reset):
+        pytest.fail(f"walked {path}")
+
+    monkeypatch.setattr(reap_module, "look", walk)
+    monkeypatch.setattr(evidence, "look", walk)
+    options = {"evidence": lambda unit: NOW - 3 * DAY, "size": lambda unit: 1, "age": TRACKED}
+    try:
+        ctx, result = cycle(NOW, [unit], **options)
+    finally:
+        if locked.exists():
+            locked.chmod(0o755)
+    assert result == [unit] and ctx.errors == [] and not unit.members[0].exists()
+
+
+def test_unit_with_an_unreadable_subdirectory_is_deleted_when_idle(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    for name in ("a", "b", "c"):
+        (unit / name / "sub").mkdir(parents=True)
+        (unit / name / "sub" / "f").write_text("x")
+    # The walk follows the listing order, so readable subtrees come before the locked one.
+    last = [name for name in os.listdir(unit) if (unit / name).is_dir()][-1]
+    locked = unit / last
+    locked.chmod(0)
+    try:
+        cycle(NOW, [unit])
+        ctx, result = cycle(NOW + 3 * DAY, [unit])
+    finally:
+        if locked.exists():
+            locked.chmod(0o755)
+    assert result == [unit] and ctx.errors == [] and not unit.exists()
+
+
+# A real process =====
+
+HOLD = (
+    "import os, sys; f = open(os.environ['HK_PATH']); print('ready', flush=True); sys.stdin.read()"
+)
+
+
+def test_held_open_unread_unit_kept_through_reap(tmp_path, cycle, monkeypatch):
+    monkeypatch.setattr(reap_module, "used_paths", inuse.used_paths)
+    unit = make_unit(tmp_path)
+    os.utime(unit / "data", (1.0, 1.0))  # unread: the atime is old
+    cycle(NOW, [unit])
+    env = {**os.environ, "HK_PATH": str(unit / "data")}
+    child = subprocess.Popen(
+        [sys.executable, "-c", HOLD],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        ctx, result = cycle(NOW + 3 * DAY, [unit])
+        assert result == [] and unit.exists()
+        assert ctx.state.last_used(unit) == NOW + 3 * DAY
+    finally:
+        child.stdin.close()
+        child.wait()
+    _, result = cycle(NOW + 6 * DAY + 1, [unit])
+    assert result == [unit]

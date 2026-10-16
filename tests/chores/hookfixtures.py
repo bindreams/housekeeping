@@ -1,0 +1,200 @@
+"""Fixtures for the prek and pre-commit chore tests: private tool environments and offline hooks."""
+
+import fcntl
+import json
+import os
+import select
+import stat
+import subprocess
+from contextlib import contextmanager
+from pathlib import Path
+
+HOOKS_YAML = """\
+- id: say
+  name: say
+  entry: echo
+  language: system
+  pass_filenames: false
+"""
+
+FAILURE_BOUND = 60  # seconds; the failure bound on an external child process
+
+
+def tool_env(tmp_path: Path, home: Path, *, prek_home=None, pre_commit_home=None) -> dict[str, str]:
+    """The environment of every prek, pre-commit and git call: all of it below tmp_path."""
+    return {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "PREK_HOME": str(prek_home or tmp_path / "prek-home"),
+        "PRE_COMMIT_HOME": str(pre_commit_home or tmp_path / "pre-commit-home"),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg-cache"),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+        "XDG_DATA_HOME": str(tmp_path / "xdg-data"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
+def run(argv, env, cwd, *, check=True):
+    return subprocess.run(
+        argv,
+        env=env,
+        cwd=cwd,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=300,  # failure bound: a hung tool fails the test
+    )
+
+
+def git(env, cwd, *args):
+    return run(["git", *args], env, cwd).stdout.strip()
+
+
+def make_repo(env, directory: Path) -> Path:
+    """A git repository with its identity in the local config."""
+    directory.mkdir(parents=True, exist_ok=True)
+    git(env, directory, "init", "-q")
+    git(env, directory, "config", "user.name", "Test")
+    git(env, directory, "config", "user.email", "test@example.com")
+    return directory
+
+
+def make_hook_repo(env, directory: Path) -> str:
+    """A local repository that holds one `language: system` hook. Return its revision."""
+    make_repo(env, directory)
+    (directory / ".pre-commit-hooks.yaml").write_text(HOOKS_YAML)
+    git(env, directory, "add", ".")
+    git(env, directory, "commit", "-q", "-m", "hooks")
+    return git(env, directory, "rev-parse", "HEAD")
+
+
+def make_project(env, directory: Path, hook_repo: Path, rev: str) -> Path:
+    """A project that uses the hook repository. No network is needed."""
+    make_repo(env, directory)
+    config = f"repos:\n  - repo: {hook_repo}\n    rev: {rev}\n    hooks:\n      - id: say\n"
+    (directory / ".pre-commit-config.yaml").write_text(config)
+    (directory / "file.txt").write_text("x\n")
+    git(env, directory, "add", ".")
+    git(env, directory, "commit", "-q", "-m", "init")
+    return directory
+
+
+def make_python_project(env, directory: Path, wheel: Path) -> Path:
+    """A project with a local `language: python` hook that installs a local wheel. No network."""
+    make_repo(env, directory)
+    config = f"""\
+repos:
+  - repo: local
+    hooks:
+      - id: say
+        name: say
+        entry: python -c 'import foo'
+        language: python
+        additional_dependencies: ["{wheel}"]
+        pass_filenames: false
+        always_run: true
+"""
+    (directory / ".pre-commit-config.yaml").write_text(config)
+    git(env, directory, "add", ".")
+    git(env, directory, "commit", "-q", "-m", "init")
+    return directory
+
+
+def seed_state(home: Path, chore: str, units, at: float) -> None:
+    """Write the chore state as if a night had seen each unit in use at `at`."""
+    path = home / ".local" / "state" / "housekeeping" / f"{chore}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {"version": 1, "units": {str(unit): at for unit in units}, "extras": {}}
+    path.write_text(json.dumps(state))
+
+
+@contextmanager
+def hold_flock(path: Path):
+    """Hold an exclusive flock on `path` until the block ends."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
+    """Hold `lock` with flock, start the tool, and wait until its output has `message`.
+
+    The tool prints the message only when it waits on the lock. The 60 s bound fails the test
+    when the tool prints nothing more. Return the output, after the tool ran to the end
+    once the lock was free.
+    """
+    output = b""
+    with hold_flock(lock):
+        child = subprocess.Popen(
+            argv,
+            env=env,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            fd = child.stdout.fileno()
+            while message.encode() not in output:
+                ready, _, _ = select.select([fd], [], [], FAILURE_BOUND)
+                assert ready, f"no {message!r} in {FAILURE_BOUND} s: {output!r}"
+                chunk = os.read(fd, 4096)
+                assert chunk, f"the tool ended without {message!r}: {output!r}"
+                output += chunk
+        except BaseException:
+            child.kill()
+            raise
+    try:
+        rest, _ = child.communicate(timeout=FAILURE_BOUND)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        raise
+    finally:
+        child.stdout.close()
+    assert child.returncode == 0, (output + rest).decode(errors="replace")
+    return (output + rest).decode(errors="replace")
+
+
+# Trees -----
+
+
+def put(root: Path, *parts: str) -> Path:
+    path = root.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x")
+    return path
+
+
+def snapshot(*roots: Path) -> dict[str, tuple]:
+    """Every path below the roots with its mode, size and mtime, and the atime of each file.
+
+    The runner reads its own state file, so that atime is left out.
+    """
+    found = {}
+    for root in roots:
+        for top, dirs, files in os.walk(root, followlinks=False):
+            for name in [*dirs, *files]:
+                path = os.path.join(top, name)
+                info = os.lstat(path)
+                own = "/housekeeping/" in path
+                atime = None if own or stat.S_ISDIR(info.st_mode) else info.st_atime_ns
+                found[path] = (info.st_mode, info.st_size, info.st_mtime_ns, atime)
+    return found
+
+
+def without(home: Path, found: dict, *names: str) -> dict:
+    """Drop the paths that the test setup or the runner own, such as `.config` and `.local`."""
+    skip = tuple(str(home / name) for name in names)
+    return {
+        path: value
+        for path, value in found.items()
+        if not any(path == top or path.startswith(top + os.sep) for top in skip)
+    }
+
+
+def files_below(root: Path) -> list[Path]:
+    return sorted(p.relative_to(root) for p in root.rglob("*") if p.is_file())
