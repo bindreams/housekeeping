@@ -1,0 +1,284 @@
+import errno
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from housekeeping.errors import Errors
+from housekeeping.references import Archives, Doubt, unless_in_doubt
+
+
+def make_ctx():
+    errors = Errors()
+    return SimpleNamespace(errors=errors, fail=errors.add)
+
+
+@pytest.fixture
+def uv(tmp_path):
+    root = tmp_path / "uv"
+    (root / "archive-v0" / "a1" / "inner").mkdir(parents=True)
+    (root / "archive-v0" / "a2").mkdir()
+    (root / "wheels-v7" / "x").mkdir(parents=True)
+    return root
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    return path
+
+
+# archive_of -----
+
+
+def test_archive_of_names_the_archive_for_an_absolute_or_a_relative_link(uv):
+    archives = Archives(uv)
+    absolute = link(uv / "wheels-v7" / "x" / "abs", uv / "archive-v0" / "a1")
+    relative = link(uv / "wheels-v7" / "x" / "rel", "../../archive-v0/a2")
+    assert archives.archive_of(absolute) == uv / "archive-v0" / "a1"
+    assert archives.archive_of(relative) == uv / "archive-v0" / "a2"
+
+
+def test_archive_of_a_link_to_a_path_inside_an_archive_is_that_archive(uv):
+    deep = link(uv / "wheels-v7" / "x" / "deep", uv / "archive-v0" / "a1" / "inner")
+    assert Archives(uv).archive_of(deep) == uv / "archive-v0" / "a1"
+
+
+def test_archive_of_a_link_with_a_trailing_slash(uv):
+    slash = link(uv / "wheels-v7" / "x" / "s", f"{uv}/archive-v0/a1/")
+    assert Archives(uv).archive_of(slash) == uv / "archive-v0" / "a1"
+
+
+def test_archive_of_a_link_to_a_dot_or_dotdot_name_resolves_it(uv):
+    up = link(uv / "wheels-v7" / "x" / "up", uv / "archive-v0" / "a1" / "inner" / "..")
+    dot = link(uv / "wheels-v7" / "x" / "dot", uv / "archive-v0" / "a1" / ".")
+    bucket = link(uv / "wheels-v7" / "x" / "bucket", uv / "archive-v0" / "a1" / "..")
+    archives = Archives(uv)
+    assert archives.archive_of(up) == uv / "archive-v0" / "a1"
+    assert archives.archive_of(dot) == uv / "archive-v0" / "a1"
+    assert archives.archive_of(bucket) is None
+
+
+@pytest.mark.parametrize("target", ["archive-v0", "archive-v0/../wheels-v7", "elsewhere", "."])
+def test_archive_of_a_link_that_names_no_archive_is_none(uv, target):
+    path = link(uv / "wheels-v7" / "x" / "p", uv / target)
+    assert Archives(uv).archive_of(path) is None
+
+
+def test_archive_of_a_bucket_that_is_not_an_archive_bucket_is_none(uv):
+    (uv / "wheels-v7" / "x" / "f").mkdir()
+    path = link(uv / "wheels-v7" / "x" / "p", uv / "wheels-v7" / "x" / "f")
+    assert Archives(uv).archive_of(path) is None
+
+
+def test_archive_of_a_dangling_link_still_names_its_archive(uv):
+    path = link(uv / "wheels-v7" / "x" / "p", uv / "archive-v0" / "gone" / "data")
+    assert Archives(uv).archive_of(path) == uv / "archive-v0" / "gone"
+
+
+def test_archive_of_a_path_that_is_no_symlink_is_none(uv):
+    assert Archives(uv).archive_of(uv / "archive-v0" / "a1") is None
+
+
+def test_archive_of_a_readlink_error_is_raised(uv, monkeypatch):
+    path = link(uv / "wheels-v7" / "x" / "p", uv / "archive-v0" / "a1")
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "boom")
+
+    monkeypatch.setattr(os, "readlink", fail)
+    with pytest.raises(OSError, match="boom"):
+        Archives(uv).archive_of(path)
+
+
+def test_archive_of_resolves_the_real_path_of_the_target_and_of_the_root(tmp_path):
+    real = tmp_path / "real" / "uv"
+    (real / "archive-v0" / "a1").mkdir(parents=True)
+    (real / "wheels-v7" / "x").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "real")
+    through_alias = link(real / "wheels-v7" / "x" / "p", alias / "uv" / "archive-v0" / "a1")
+    assert Archives(real).archive_of(through_alias) == real / "archive-v0" / "a1"
+    assert Archives(alias / "uv").archive_of(through_alias) == alias / "uv" / "archive-v0" / "a1"
+
+
+# walk -----
+
+
+def test_walk_records_each_archive_with_its_links(uv):
+    one = link(uv / "wheels-v7" / "x" / "one", uv / "archive-v0" / "a1")
+    two = link(uv / "wheels-v7" / "x" / "sub" / "two", uv / "archive-v0" / "a1")
+    three = link(uv / "wheels-v7" / "x" / "three", uv / "archive-v0" / "a2")
+    found = Archives(uv).walk([uv / "wheels-v7"])
+    assert {k: sorted(v) for k, v in found.items()} == {
+        uv / "archive-v0" / "a1": sorted([one, two]),
+        uv / "archive-v0" / "a2": [three],
+    }
+
+
+def test_walk_covers_every_bucket_and_adds_to_into(uv):
+    (uv / "sdists-v9" / "y").mkdir(parents=True)
+    link(uv / "wheels-v7" / "x" / "one", uv / "archive-v0" / "a1")
+    link(uv / "sdists-v9" / "y" / "two", uv / "archive-v0" / "a2")
+    archives = Archives(uv)
+    into = {}
+    assert archives.walk([uv / "wheels-v7", uv / "sdists-v9"], into=into) is into
+    assert set(into) == {uv / "archive-v0" / "a1", uv / "archive-v0" / "a2"}
+    link(uv / "wheels-v7" / "x" / "three", uv / "archive-v0" / "a1")
+    archives.walk([uv / "wheels-v7"], into=into)
+    assert len(into[uv / "archive-v0" / "a1"]) == 3  # added, not replaced
+
+
+def test_walk_never_enters_a_directory_symlink(uv, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    link(elsewhere / "p", uv / "archive-v0" / "a1")
+    link(uv / "wheels-v7" / "x" / "dir", elsewhere)
+    entered = []
+    with pytest.raises(Doubt, match="dir is a symlink that points outside the archives"):
+        Archives(uv).walk([uv / "wheels-v7"])
+    found = Archives(uv).walk([uv / "wheels-v7"], other=entered.append)
+    assert found == {} and entered == [uv / "wheels-v7" / "x" / "dir"]
+
+
+def test_walk_hands_a_link_that_names_no_archive_to_other(uv, tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text("x")
+    skipped = link(uv / "wheels-v7" / "x" / "p", outside)
+    got = []
+    assert Archives(uv).walk([uv / "wheels-v7"], other=got.append) == {}
+    assert got == [skipped]
+
+
+def test_walk_without_other_makes_a_link_outside_the_archives_a_doubt(uv, tmp_path):
+    link(uv / "wheels-v7" / "x" / "p", tmp_path / "outside")
+    with pytest.raises(Doubt, match="is a symlink that points outside the archives"):
+        Archives(uv).walk([uv / "wheels-v7"])
+
+
+def test_walk_lets_other_raise(uv, tmp_path):
+    link(uv / "wheels-v7" / "x" / "p", tmp_path / "outside")
+
+    def other(path):
+        raise Doubt(f"my doubt about {path.name}")
+
+    with pytest.raises(Doubt, match="my doubt about p"):
+        Archives(uv).walk([uv / "wheels-v7"], other=other)
+
+
+def test_walk_skips_what_has_gone(uv):
+    gone = uv / "wheels-v7" / "x"
+    link(gone / "p", uv / "archive-v0" / "a1")
+    kept = link(uv / "wheels-v7" / "y" / "p", uv / "archive-v0" / "a2")
+    assert Archives(uv).walk([uv / "wheels-v7"], gone={gone}) == {uv / "archive-v0" / "a2": [kept]}
+
+
+def test_walk_does_not_follow_a_link_to_an_archive_into_it(uv):
+    (uv / "archive-v0" / "a1" / "inner" / "p").symlink_to("/nowhere")  # would be a doubt inside
+    link(uv / "wheels-v7" / "x" / "p", uv / "archive-v0" / "a1")
+    assert set(Archives(uv).walk([uv / "wheels-v7"])) == {uv / "archive-v0" / "a1"}
+
+
+def test_walk_raises_the_os_error_of_a_directory_it_cannot_read(uv):
+    hidden = uv / "wheels-v7" / "x" / "hidden"
+    hidden.mkdir()
+    hidden.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            Archives(uv).walk([uv / "wheels-v7"])
+    finally:
+        hidden.chmod(0o755)
+
+
+def test_walk_of_a_missing_top_raises_the_os_error(uv):
+    with pytest.raises(FileNotFoundError):
+        Archives(uv).walk([uv / "nope"])
+
+
+def test_walk_of_a_deep_tree_does_not_recurse(uv):
+    deep = uv / "wheels-v7"
+    for _ in range(40):
+        deep = deep / "d"
+    deep.mkdir(parents=True)
+    link(deep / "p", uv / "archive-v0" / "a1")
+    assert set(Archives(uv).walk([uv / "wheels-v7"])) == {uv / "archive-v0" / "a1"}
+
+
+# check_names -----
+
+
+def test_check_names_accepts_a_listed_archive_and_a_dangling_link(uv):
+    archives = Archives(uv)
+    found = {uv / "archive-v0" / "a1": [], uv / "archive-v0" / "gone": []}
+    archives.check_names(found, [uv / "archive-v0" / "a1", uv / "archive-v0" / "a2"])
+
+
+def test_check_names_makes_an_archive_that_exists_under_another_name_a_doubt(uv, monkeypatch):
+    real = os.path.lexists
+    monkeypatch.setattr(os.path, "lexists", lambda p: str(p).endswith("/A1") or real(p))
+    found = {uv / "archive-v0" / "A1": []}
+    with pytest.raises(Doubt, match="A1 exists, but no archive directory has exactly that name"):
+        Archives(uv).check_names(found, [uv / "archive-v0" / "a1"])
+
+
+# unless_in_doubt -----
+
+
+def test_unless_in_doubt_returns_the_value(capsys):
+    ctx = make_ctx()
+    assert unless_in_doubt(ctx, "uv", lambda: {"a"}) == {"a"}
+    assert capsys.readouterr().err == "" and ctx.errors == []
+
+
+def test_a_doubt_is_one_warning_and_none(capsys):
+    def scan():
+        raise Doubt("because")
+
+    ctx = make_ctx()
+    assert unless_in_doubt(ctx, "uv", scan) is None
+    err = capsys.readouterr().err
+    assert err.count("the archive references are unknown") == 1
+    assert "WARNING: uv: the archive references are unknown, so no archive goes: because" in err
+    assert ctx.errors == []
+
+
+def test_an_os_error_is_one_error_and_none(capsys):
+    def scan():
+        raise OSError(errno.EIO, "boom")
+
+    ctx = make_ctx()
+    assert unless_in_doubt(ctx, "prek", scan) is None
+    assert len(ctx.errors) == 1
+    assert ctx.errors[0].startswith(
+        "prek: the archive references are unknown, so no archive goes: "
+    )
+    assert "boom" in ctx.errors[0] and capsys.readouterr().err == ""
+
+
+def test_another_error_is_not_swallowed():
+    def scan():
+        raise RuntimeError("bug")
+
+    with pytest.raises(RuntimeError):
+        unless_in_doubt(make_ctx(), "uv", scan)
+
+
+def test_an_os_error_for_a_path_that_was_reported_is_not_reported_again(tmp_path):
+    ctx = make_ctx()
+
+    def scan():
+        raise OSError(errno.EACCES, "Permission denied", str(tmp_path / "bucket"))
+
+    assert unless_in_doubt(ctx, "demo", scan) is None
+    assert unless_in_doubt(ctx, "demo", scan) is None
+    assert len(ctx.errors) == 1 and str(tmp_path / "bucket") in ctx.errors[0]
+
+
+def test_an_os_error_without_a_path_is_always_reported():
+    ctx = make_ctx()
+
+    def scan():
+        raise OSError(errno.EIO, "boom")
+
+    unless_in_doubt(ctx, "demo", scan)
+    unless_in_doubt(ctx, "demo", scan)
+    assert len(ctx.errors) == 2

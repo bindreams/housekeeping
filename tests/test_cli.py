@@ -16,6 +16,7 @@ import pytest
 
 from housekeeping import cli
 from housekeeping.config import cache_dir, config_dir, state_dir
+from housekeeping.locks import try_lock
 
 _SETRLIMIT = resource.setrlimit
 FAKE_UV = f"""#!{sys.executable}
@@ -189,16 +190,221 @@ def test_escaped_descendant_does_not_block_runner(env, monkeypatch):
     chore("b.py", append_name("b"))
     code = "import sys; from housekeeping import cli; sys.exit(cli.main(['run']))"
     runner = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    exited = False
     try:
         # 60 s is the failure bound: a runner that waits for the descendant never exits.
-        assert runner.wait(timeout=60) == 0
+        status = runner.wait(timeout=60)
+        exited = True
+        assert status == 0
         assert (env / "order").read_text().split() == ["b"]
     finally:
-        with suppress(ProcessLookupError):
-            os.killpg(runner.pid, signal.SIGKILL)  # a stuck runner; chores have their own session
-        runner.wait()
+        if not exited:  # after the exit the group id may belong to another group
+            # A stuck runner. The chores have their own session.
+            with suppress(ProcessLookupError):
+                os.killpg(runner.pid, signal.SIGKILL)
+            runner.wait()
         with suppress(OSError, ProcessLookupError):  # the file is absent or complete
             os.kill(int((env / "pid").read_text()), signal.SIGKILL)
+
+
+# The runner states the signal dispositions that it starts with, so the test does not depend on
+# what the test process inherited (an ignored SIGINT, for example).
+_SET_SIGNALS = (
+    "import signal, sys\n"
+    "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+    "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+)
+_RUN = "from housekeeping import cli\nsys.exit(cli.main(['run']))\n"
+RUNNER = _SET_SIGNALS + _RUN
+BLOCKING_CHORE = """
+import os, signal, subprocess, sys
+subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+os.write(1, b"READY %d\\n" % os.getpid())
+signal.pause()
+"""
+
+
+@pytest.mark.parametrize(
+    ("sent", "code"),
+    [(signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, -signal.SIGINT)],
+)
+def test_termination_ends_the_runner_and_the_chore_group_and_frees_the_lock(env, sent, code):
+    config("log:\n  path: null\n")
+    chore("a.py", BLOCKING_CHORE)
+    reader, writer = os.pipe()
+    # The chore and its child inherit the runner's stderr: EOF means every group member is gone.
+    runner = subprocess.Popen([sys.executable, "-c", RUNNER], stderr=writer, start_new_session=True)
+    os.close(writer)
+    chore_group = None
+    exited = gone = False
+    try:
+        seen = b""
+        while b"READY " not in seen or not seen.endswith(b"\n"):
+            chunk = os.read(reader, 4096)
+            assert chunk, "the runner or the chore ended before the chore was ready"
+            seen += chunk
+        chore_group = int(seen.split(b"READY ")[1].split()[0])
+        runner.send_signal(sent)
+        status = runner.wait(timeout=60)  # 60 s is the failure bound on the exit
+        exited = True
+        assert status == code
+        while os.read(reader, 4096):  # EOF: no member of the chore's group survives
+            pass
+        gone = True
+        with try_lock(state_dir() / "run.lock", "flock", create=False) as free:
+            assert free
+    finally:
+        # After a proof, the group id may belong to another group.
+        if chore_group is not None and not gone:
+            with suppress(ProcessLookupError):
+                os.killpg(chore_group, signal.SIGKILL)
+        if not exited:
+            with suppress(ProcessLookupError):
+                os.killpg(runner.pid, signal.SIGKILL)
+        runner.wait()
+        os.close(reader)
+
+
+HOLDING_CHORE = """
+import os, signal
+from housekeeping.config import state_dir
+from housekeeping.locks import try_lock
+from housekeeping.reap import Context
+
+if os.environ.get("HOLD"):
+    with try_lock(state_dir() / "a.lock", "flock") as held:
+        assert held
+        os.write(1, b"READY %d\\n" % os.getpid())
+        signal.pause()
+else:
+    Context.start("a")  # exits 0 while another copy holds the chore lock
+    open(os.environ["MARK"], "w").close()  # reached only with the lock: a run would delete here
+"""
+
+
+def _read_until_newline(reader, marker):
+    seen = b""
+    while marker not in seen or not seen.endswith(b"\n"):
+        chunk = os.read(reader, 4096)
+        assert chunk, "the runner or the chore ended before it was ready"
+        seen += chunk
+    return seen
+
+
+def test_chore_outliving_a_killed_runner_keeps_its_lock_and_stops_the_next_copy(env, monkeypatch):
+    """SIGKILL cannot be caught, so the chore lock alone keeps two copies off the cache."""
+    config("log:\n  path: null\n")
+    chore("a.py", HOLDING_CHORE)
+    monkeypatch.setenv("MARK", str(env / "mark"))
+    first_out, first_in = os.pipe()
+    second_out, second_in = os.pipe()
+    first = second = None
+    chore_pid = None
+    try:
+        monkeypatch.setenv("HOLD", "1")
+        first = subprocess.Popen(
+            [sys.executable, "-c", RUNNER], stderr=first_in, start_new_session=True
+        )
+        os.close(first_in)
+        first_in = -1
+        seen = _read_until_newline(first_out, b"READY ")
+        chore_pid = int(seen.split(b"READY ")[1].split()[0])
+        first.send_signal(signal.SIGKILL)  # the runner only: the chore has its own session
+        assert first.wait() == -signal.SIGKILL
+        monkeypatch.delenv("HOLD")
+        second = subprocess.Popen(
+            [sys.executable, "-c", RUNNER], stderr=second_in, start_new_session=True
+        )
+        os.close(second_in)
+        second_in = -1
+        assert second.wait(timeout=60) == 0  # 60 s is the failure bound on the exit
+        output = b""
+        while chunk := os.read(second_out, 4096):  # EOF: the second chore has exited
+            output += chunk
+        assert b"a: another run holds the lock, so this run stops" in output
+        assert not (env / "mark").exists()  # the second copy stopped before it did any work
+        os.kill(chore_pid, 0)  # the first chore is still alive
+    finally:
+        if chore_pid is not None:
+            with suppress(ProcessLookupError):
+                os.kill(chore_pid, signal.SIGKILL)  # the first chore is ours; init reaps it
+            with suppress(OSError):
+                while os.read(first_out, 4096):  # EOF: no process holds the pipe any more
+                    pass
+        for runner in (first, second):
+            if runner is not None:
+                if runner.poll() is None:
+                    runner.kill()
+                runner.wait()
+        for fd in (first_out, first_in, second_out, second_in):
+            if fd != -1:
+                os.close(fd)
+
+
+SLOW_CHORE = """
+import os
+fd = os.open(os.environ["GO"], os.O_RDWR)  # O_RDWR does not block, and no read sees EOF
+os.write(1, b"READY %d\\n" % os.getpid())
+os.read(fd, 1)  # blocks until the test writes a byte
+"""
+
+
+@pytest.mark.parametrize("ignored", [signal.SIGHUP, signal.SIGTERM])
+def test_runner_started_with_a_signal_ignored_survives_it(env, monkeypatch, ignored):
+    """As under nohup: an ignored SIGHUP or SIGTERM stays ignored while a chore runs."""
+    config("log:\n  path: null\n")
+    go = env / "go"
+    os.mkfifo(go)
+    monkeypatch.setenv("GO", str(go))
+    chore("a.py", SLOW_CHORE)
+    code = _SET_SIGNALS + f"signal.signal(signal.{ignored.name}, signal.SIG_IGN)\n" + _RUN
+    reader, writer = os.pipe()
+    runner = subprocess.Popen([sys.executable, "-c", code], stderr=writer, start_new_session=True)
+    os.close(writer)
+    chore_pid = None
+    exited = False
+    try:
+        seen = _read_until_newline(reader, b"READY ")
+        chore_pid = int(seen.split(b"READY ")[1].split()[0])
+        runner.send_signal(ignored)
+        with open(go, "wb") as release:  # the chore reads one byte and ends
+            release.write(b"x")
+        status = runner.wait(timeout=60)  # 60 s is the failure bound on the exit
+        exited = True
+        assert status == 0
+    finally:
+        if not exited:
+            if chore_pid is not None:  # the chore has its own session
+                with suppress(ProcessLookupError):
+                    os.kill(chore_pid, signal.SIGKILL)
+            runner.kill()
+            runner.wait()
+        os.close(reader)
+
+
+@pytest.mark.usefixtures("default_signals")
+def test_run_leaves_the_signal_handlers_as_it_found_them(env):
+    numbers = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    before = [signal.getsignal(number) for number in numbers]
+    assert cli.main(["run"]) == 0
+    assert [signal.getsignal(number) for number in numbers] == before
+
+
+@pytest.mark.usefixtures("default_signals")
+@pytest.mark.parametrize("ignored", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM])
+def test_an_ignored_termination_signal_stays_ignored_in_the_termination_window(ignored):
+    """A runner started with a signal ignored (a background job, nohup) keeps ignoring it."""
+    others = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM} - {ignored}
+    signal.signal(ignored, signal.SIG_IGN)  # the fixture restores it
+    with cli._exit_on_termination():
+        assert signal.getsignal(ignored) == signal.SIG_IGN
+        for other in others:  # the signals that were not ignored are still handled
+            assert signal.getsignal(other) not in (signal.SIG_DFL, signal.default_int_handler)
+    assert signal.getsignal(ignored) == signal.SIG_IGN
+    assert all(
+        signal.getsignal(other) in (signal.SIG_DFL, signal.default_int_handler) for other in others
+    )
 
 
 def test_busy_run_lock_exits_1(env, capfd):

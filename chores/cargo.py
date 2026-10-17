@@ -38,7 +38,7 @@ def main() -> None:
         finish(ctx)
     cargo_home = resolve_root(cargo_home)
     # A dry run of cargo creates its database and its lock files when they are missing. So a dry
-    # run waits until a real run has made them. A real run needs none of them.
+    # run waits until a real run has made them.
     paths = [(cargo_home, True)]
     if dry_run():
         paths += [(cargo_home / name, False) for name in STATE]
@@ -77,10 +77,10 @@ def exists(ctx: Context, path: Path, *, directory: bool) -> bool:
         log.info(f"not present: {path}")
         return False
     except OSError as error:
-        ctx.fail(f"{path}: {error}")
+        ctx.fail(f"{path}: {error}", path)
         return False
     if stat.S_ISDIR(mode) != directory:
-        ctx.fail(f"{path} is not a {'directory' if directory else 'file'}")
+        ctx.fail(f"{path} is not a {'directory' if directory else 'file'}", path)
         return False
     return True
 

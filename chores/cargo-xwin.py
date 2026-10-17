@@ -21,13 +21,12 @@ value as it is. `<user cache>` is `dirs::cache_dir()` of dirs 6.0.0 (dirs-dev/di
 """
 
 import os
-import stat
 import sys
 from pathlib import Path
 
-from housekeeping import TRACKED, log
+from housekeeping import TRACKED
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import children, resolve_root
+from housekeeping.units import Guard, children, resolve_root
 
 
 def main() -> None:
@@ -45,7 +44,7 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    units = children(root, errors=ctx.errors) if real_dir(ctx, root) else []
+    units = children(root, errors=ctx.errors) if Guard(ctx).real_dir(root) else []
     reap(ctx, units, idle=TRACKED)
     finish(ctx)
 
@@ -62,21 +61,6 @@ def default_root(platform: str = sys.platform) -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
     return base / "cargo-xwin"
-
-
-def real_dir(ctx: Context, path: Path) -> bool:
-    """True if `path` is a real directory. A symlink is warned about. A missing path gives False."""
-    try:
-        mode = os.lstat(path).st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as error:
-        ctx.fail(f"{path}: {error}")
-        return False
-    if stat.S_ISLNK(mode):
-        log.warning(f"{path} is a symlink, so the chore skips it")
-        return False
-    return stat.S_ISDIR(mode)
 
 
 if __name__ == "__main__":

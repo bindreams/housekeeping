@@ -12,14 +12,13 @@ The chore never touches `Local/{Shared,InspectCode,ReSharper,Tests}` or the IDE 
 in `~/Library/Application Support/JetBrains`.
 """
 
-import os
 import stat
 import sys
 from pathlib import Path
 
-from housekeeping import TRACKED, log
+from housekeeping import TRACKED
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Group, Unit, at_depth, children, resolve_root
+from housekeeping.units import Group, Guard, Unit, at_depth, children, resolve_root
 
 _MARKER = ".LocalPackageMeta.v1.sexp"
 _FINE = ("NugetLocalRestore", "SolutionCaches")  # named in a Transient version directory
@@ -40,49 +39,6 @@ def main() -> None:
         units += tree_units(guard, path, local=local, tools=tools)
     reap(ctx, units, idle=TRACKED)
     finish(ctx)
-
-
-class Guard:
-    """Checks that a directory is real. It reports each symlink and each lstat error once per run."""
-
-    def __init__(self, ctx: Context) -> None:
-        self.ctx = ctx
-        self.reported: set[Path] = set()
-
-    def kind(self, path: Path) -> int | None:
-        """The st_mode of `path` by lstat. None if the path is missing or cannot be read."""
-        try:
-            return os.lstat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as error:
-            self.report(path, f"{path}: {error}", fail=True)
-            return None
-
-    def report(self, path: Path, message: str, *, fail: bool = False) -> None:
-        if path in self.reported:
-            return
-        self.reported.add(path)
-        if fail:
-            self.ctx.fail(message)
-        else:
-            log.warning(message)
-
-    def real_dir(self, base: Path, *names: str) -> Path | None:
-        """The path below `base`, if each part from `base` down is a real directory.
-
-        A symlink part is warned about, and a missing part gives None without a warning.
-        """
-        for path in (base, *(base.joinpath(*names[: i + 1]) for i in range(len(names)))):
-            mode = self.kind(path)
-            if mode is None:
-                return None
-            if stat.S_ISLNK(mode):
-                self.report(path, f"{path} is a symlink, so the chore skips it")
-                return None
-            if not stat.S_ISDIR(mode):
-                return None
-        return path
 
 
 def tree_units(guard: Guard, jetbrains: Path, *, local: tuple[str, ...], tools: bool) -> list[Unit]:
@@ -121,12 +77,10 @@ def transient_units(guard: Guard, transient: Path, depth: int = 0) -> list[Unit]
         if depth == 2 and path.name not in _FINE:
             units.append(path)
             continue
-        mode = guard.kind(path)
-        if mode is None:
+        kind = guard.kind(path)
+        if kind is None:
             continue
-        if stat.S_ISLNK(mode):
-            guard.report(path, f"{path} is a symlink, so the chore skips it")
-        elif not stat.S_ISDIR(mode):
+        if kind != stat.S_IFDIR:
             if depth == 2:
                 units.append(path)
         elif path.name == "SolutionCaches":

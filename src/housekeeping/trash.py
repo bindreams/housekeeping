@@ -92,9 +92,6 @@ def purge(config: Config) -> list[str]:
     return errors
 
 
-# Mounts =====
-
-
 def check_mounts(unit: Path) -> None:
     """Refuse a unit that is, or holds, a mount point. A symlink unit counts as the link."""
     own_path = Path(inuse.canonical(str(unit)))
@@ -109,9 +106,6 @@ def _mount_of(unit: Path) -> Path:
     while not os.path.ismount(path):
         path = path.parent
     return path
-
-
-# Trash dir choice -----
 
 
 def _prepare(base: Path, unit: Path, dev: int) -> Path | None:
@@ -134,9 +128,6 @@ def _prepare(base: Path, unit: Path, dev: int) -> Path | None:
         log.warning(f"skipped trash dir {base}: {error}")
         return None
     return trash
-
-
-# Rename -----
 
 
 def _rename(unit: Path, before: os.stat_result, trash: Path) -> Path | None:
@@ -172,8 +163,6 @@ def _rename_once(unit: Path, target: Path) -> bool:
         raise
     return True
 
-
-# Delete -----
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC

@@ -292,6 +292,19 @@ def test_pre_commit_other_db_error_keeps_unit_and_fails(home, tmp_path, now):
     assert "db.db" in result.stderr and "ERROR" in result.stderr
 
 
+def test_pre_commit_unusable_db_is_one_error_for_all_repos(home, tmp_path, now):
+    root = tmp_path / "pre-commit"
+    folders = [unit(root, name) for name in ("repoa", "repob", "repoc")]
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        db.execute("CREATE TABLE repos (other)")
+        db.commit()
+    result = nights(home, now, root=root)
+    assert result.returncode == 1
+    assert all(f.exists() for f in folders)
+    assert "1 errors" in result.stderr, result.stderr
+    assert result.stderr.count("no such column") == 1, result.stderr
+
+
 def make_fifo(path):
     os.mkfifo(path)
 

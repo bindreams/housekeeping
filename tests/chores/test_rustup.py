@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import json
 import os
@@ -12,7 +13,9 @@ from conftest import CHORES, run_chore, simulate_now, stamp
 from hookfixtures import put, snapshot, without
 
 from housekeeping import config as housekeeping_config
+from housekeeping.errors import Errors
 from housekeeping.state import VERSION
+from housekeeping.units import Guard
 
 DAY = 86400
 HOST = "aarch64-apple-darwin"  # only the shape matters: rustup reads the name, not the host
@@ -569,3 +572,104 @@ def test_rustup_dry_run_changes_nothing(home, tmp_path, root, now):
     assert str(root / "toolchains" / OLD) in result.stderr
     assert look() == before
     assert state.read_text() == state_before
+
+
+# lstat errors -----
+
+
+class _Ctx:
+    def __init__(self):
+        self.errors = Errors()
+
+    def fail(self, message, path=None):
+        self.errors.add(message, path)
+
+
+def lstat_fails_on(monkeypatch, suffix, error):
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if str(path).endswith(suffix):
+            raise error
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+ERRORS = [
+    OSError(errno.EACCES, "Permission denied"),
+    OSError(errno.ELOOP, "Too many levels of symbolic links"),
+    OSError(errno.EIO, "Input/output error"),
+]
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=lambda e: errno.errorcode[e.errno])
+@pytest.mark.parametrize("suffix", ["rustup-root", "toolchains", "update-hashes"])
+def test_rustup_layout_reports_an_lstat_error_and_returns_none(root, monkeypatch, suffix, error):
+    toolchain(root, OLD)
+    lstat_fails_on(monkeypatch, suffix, error)
+    ctx = _Ctx()
+    assert load_chore().layout(Guard(ctx), root) is None
+    assert len(ctx.errors) == 1 and str(error) in ctx.errors[0] and suffix in ctx.errors[0]
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), NotADirectoryError()])
+def test_rustup_layout_without_update_hashes_is_no_error(root, monkeypatch, error):
+    toolchain(root, OLD, hash=False)
+    lstat_fails_on(monkeypatch, "update-hashes", error)
+    ctx = _Ctx()
+    assert load_chore().layout(Guard(ctx), root) == root / "toolchains"
+    assert ctx.errors == []
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=lambda e: errno.errorcode[e.errno])
+@pytest.mark.parametrize("suffix", ["lib", "rustlib", MANIFEST])
+def test_rustup_is_dist_reports_an_lstat_error_and_keeps_the_toolchain(
+    root, monkeypatch, suffix, error
+):
+    unit = toolchain(root, OLD)
+    lstat_fails_on(monkeypatch, suffix, error)
+    ctx = _Ctx()
+    assert load_chore().is_dist(Guard(ctx), unit) is False
+    assert len(ctx.errors) == 1 and str(error) in ctx.errors[0] and suffix in ctx.errors[0]
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), NotADirectoryError()])
+@pytest.mark.parametrize("suffix", ["lib", "rustlib", MANIFEST])
+def test_rustup_is_dist_without_the_manifest_path_is_a_plain_false(
+    root, monkeypatch, suffix, error
+):
+    unit = toolchain(root, OLD)
+    lstat_fails_on(monkeypatch, suffix, error)
+    ctx = _Ctx()
+    assert load_chore().is_dist(Guard(ctx), unit) is False
+    assert ctx.errors == []
+
+
+def test_rustup_unsearchable_root_is_reported_not_a_traceback(home, tmp_path, root, now):
+    toolchain(root, OLD)
+    root.chmod(0o600)
+    try:
+        result = chore(home, now, with_default(tmp_path), root)
+    finally:
+        root.chmod(0o700)
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr and "Permission denied" in result.stderr
+
+
+def test_rustup_unsearchable_toolchain_is_reported_and_kept(home, tmp_path, root, now):
+    unit = toolchain(root, OLD)
+    (unit / "lib").chmod(0)
+    try:
+        result = nights_raw(home, now, without_default(tmp_path), root)
+    finally:
+        (unit / "lib").chmod(0o700)
+    assert result.returncode == 1
+    assert "Permission denied" in result.stderr
+    assert unit.exists() and hashes(root) == [OLD]
+
+
+def nights_raw(home, now, exe, root):
+    """Two nights, 3 days apart, both allowed to fail. Return the second result."""
+    chore(home, now, exe, root)
+    return chore(home, now + 3 * DAY, exe, root)

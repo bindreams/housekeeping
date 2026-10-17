@@ -18,14 +18,13 @@ The chore never reads the index, because a read would refresh its atime every ni
 """
 
 import os
-import stat
 import tempfile
 from pathlib import Path
 
-from housekeeping import TRACKED, log
+from housekeeping import TRACKED
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Unit, at_depth, children, resolve_root
+from housekeeping.units import Guard, Unit, at_depth, children, resolve_root
 
 
 def main() -> None:
@@ -47,7 +46,7 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    reap(ctx, cache_units(ctx, root), idle=TRACKED, log_units=False)
+    reap(ctx, cache_units(Guard(ctx), root), idle=TRACKED, log_units=False)
     finish(ctx)
 
 
@@ -69,40 +68,19 @@ def cache_dir(exe: Path) -> Path:
     return Path(cache)
 
 
-def cache_units(ctx: Context, root: Path) -> list[Unit]:
+def cache_units(guard: Guard, root: Path) -> list[Unit]:
     """The content files, the index files and the `tmp` entries of a real `_cacache` directory."""
-    errors = ctx.errors
+    errors = guard.ctx.errors
     units: list[Unit] = []
-    if real_dir(ctx, root) is None:
+    if guard.real_dir(root) is None:
         return units
-    if directory := real_dir(ctx, root, "content-v2"):
+    if directory := guard.real_dir(root, "content-v2"):
         units += at_depth(directory, 4, errors=errors)
-    if directory := real_dir(ctx, root, "index-v5"):
+    if directory := guard.real_dir(root, "index-v5"):
         units += at_depth(directory, 3, errors=errors)
-    if directory := real_dir(ctx, root, "tmp"):
+    if directory := guard.real_dir(root, "tmp"):
         units += children(directory, errors=errors)
     return units
-
-
-def real_dir(ctx: Context, base: Path, *names: str) -> Path | None:
-    """The path below `base` if `base` and each part below it are real directories.
-
-    A symlink is warned about. A missing path gives None without a warning.
-    """
-    for path in (base, *(base.joinpath(*names[: i + 1]) for i in range(len(names)))):
-        try:
-            mode = os.lstat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as error:
-            ctx.fail(f"{path}: {error}")
-            return None
-        if stat.S_ISLNK(mode):
-            log.warning(f"{path} is a symlink, so the chore skips it")
-            return None
-        if not stat.S_ISDIR(mode):
-            return None
-    return path
 
 
 if __name__ == "__main__":

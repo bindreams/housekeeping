@@ -168,11 +168,15 @@ def _lsof_paths() -> tuple[set[str], set[int]]:
     env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
     cmd = [_LSOF, "-b", "-w", "-n", "-P", "-F", _LSOF_FIELDS, "-u", str(os.getuid())]
     try:
-        out = subprocess.run(
+        done = subprocess.run(
             cmd, capture_output=True, env=env, check=False, stdin=subprocess.DEVNULL
-        ).stdout
+        )
     except OSError as error:
         raise InUseUnknown(f"Cannot run lsof: {error}") from error
+    if done.returncode != 0:
+        stderr = done.stderr.decode("utf-8", errors="replace").strip()
+        raise InUseUnknown(f"lsof exited with {done.returncode}: {stderr}")
+    out = done.stdout
     names: set[str] = set()
     pids: set[int] = set()
     current = _FileSet()

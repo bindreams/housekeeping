@@ -18,13 +18,12 @@ the download, so the age is the newer of the two, as in Homebrew itself.
 """
 
 import os
-import stat
 from pathlib import Path
 
-from housekeeping import UNTRACKED, log
+from housekeeping import UNTRACKED
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Unit, children, resolve_root
+from housekeeping.units import Guard, Unit, children, resolve_root
 
 
 def main() -> None:
@@ -41,7 +40,7 @@ def main() -> None:
     if not ctx.check_roots(cache):
         finish(ctx)
     units: list[Unit] = []
-    if downloads := real_dir(ctx, cache, "downloads"):
+    if downloads := Guard(ctx).real_dir(cache, "downloads"):
         units = children(downloads, errors=ctx.errors)
     reap(ctx, units, age=UNTRACKED, evidence=made_at)
     finish(ctx)
@@ -58,27 +57,6 @@ def cache_dir(exe: Path) -> Path:
 def made_at(unit: Unit) -> float:
     info = os.lstat(unit)
     return max(info.st_mtime, info.st_ctime)
-
-
-def real_dir(ctx: Context, base: Path, *names: str) -> Path | None:
-    """The path below `base` if `base` and each part below it are real directories.
-
-    A symlink is warned about. A missing path gives None without a warning.
-    """
-    for path in (base, *(base.joinpath(*names[: i + 1]) for i in range(len(names)))):
-        try:
-            mode = os.lstat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as error:
-            ctx.fail(f"{path}: {error}")
-            return None
-        if stat.S_ISLNK(mode):
-            log.warning(f"{path} is a symlink, so the chore skips it")
-            return None
-        if not stat.S_ISDIR(mode):
-            return None
-    return path
 
 
 if __name__ == "__main__":

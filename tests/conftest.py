@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -28,10 +29,27 @@ def isolated_env(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture
+def default_signals():
+    """Give SIGINT, SIGHUP and SIGTERM their default action, whatever this process inherited."""
+    numbers = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+    defaults = {
+        signal.SIGINT: signal.default_int_handler,
+        signal.SIGHUP: signal.SIG_DFL,
+        signal.SIGTERM: signal.SIG_DFL,
+    }
+    saved = {number: signal.signal(number, defaults[number]) for number in numbers}
+    try:
+        yield
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
+
+
 @pytest.fixture(autouse=True)
 def fresh_symlink_warnings():
-    """The unit walk warns once per path per process. A test is a new run."""
-    units._warned.clear()
+    """Walks and guards report a path once per process. A test is a new run."""
+    units._reported.clear()
 
 
 @contextmanager

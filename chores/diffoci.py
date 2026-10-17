@@ -21,13 +21,14 @@ and on Linux `$XDG_CACHE_HOME`, else `~/.cache`. When `os.UserCacheDir` fails, w
 """
 
 import os
-import stat
 import sys
 from pathlib import Path
 
 from housekeeping import TRACKED, log
+from housekeeping.errors import Errors
+from housekeeping.golang import user_cache_dir
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Group, children, resolve_root
+from housekeeping.units import Group, Guard, children, resolve_root
 
 
 def main() -> None:
@@ -45,8 +46,8 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    listing_errors: list[str] = []
-    entries = children(root, errors=listing_errors) if real_dir(ctx, root) else []
+    listing_errors = Errors()  # local: it keeps a failure that the run reported before
+    entries = children(root, errors=listing_errors) if Guard(ctx).real_dir(root) else []
     ctx.errors.extend(listing_errors)
     if listing_errors:  # a group without the entry that failed would split the store
         log.warning(f"{root}: an entry cannot be read, so the chore keeps the whole store")
@@ -63,35 +64,11 @@ def default_root(platform: str = sys.platform, euid: int | None = None) -> Path:
             raise ValueError(f"DIFFOCI_LOCAL_CACHE must be an absolute path, not {given!r}.")
         return Path(given)
     if (os.geteuid() if euid is None else euid) != 0:
-        base = user_cache_dir(platform)
-        if base is not None:
-            return base / "diffoci"
+        try:
+            return user_cache_dir(platform) / "diffoci"
+        except ValueError:  # Go failed: diffoci warns and uses the system path
+            pass
     return Path("/var/cache/diffoci")
-
-
-def user_cache_dir(platform: str) -> Path | None:
-    """Go's `os.UserCacheDir` for macOS and Linux. None where Go gives an error."""
-    if platform == "darwin":
-        return Path.home() / "Library" / "Caches"
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    if not xdg:
-        return Path.home() / ".cache"
-    return Path(xdg) if os.path.isabs(xdg) else None
-
-
-def real_dir(ctx: Context, path: Path) -> bool:
-    """True if `path` is a real directory. A symlink is warned about. A missing path gives False."""
-    try:
-        mode = os.lstat(path).st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as error:
-        ctx.fail(f"{path}: {error}")
-        return False
-    if stat.S_ISLNK(mode):
-        log.warning(f"{path} is a symlink, so the chore skips it")
-        return False
-    return stat.S_ISDIR(mode)
 
 
 if __name__ == "__main__":

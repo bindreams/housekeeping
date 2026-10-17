@@ -6,9 +6,11 @@ import logging
 import math
 import os
 import resource
+import signal
 import sys
 import time
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from housekeeping import chores, mode, pins
@@ -92,7 +94,35 @@ def _run(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> i
         if not acquired:
             print("another run is in progress", file=sys.stderr)
             return 1
+        stack.enter_context(_exit_on_termination())
         return _locked(config, notes, dry=dry, only=only)
+
+
+@contextmanager
+def _exit_on_termination() -> Iterator[None]:
+    """Turn SIGTERM, SIGHUP and SIGINT into an exit, so the cleanup in `chores.run` kills the chore.
+
+    The default action ends the runner at once. The chore, in its own session, would outlive the lock.
+    A signal that the runner started with ignored (a background job, nohup) stays ignored.
+    """
+
+    def handler(signum: int, frame: object) -> None:
+        chores.on_termination(signum)
+
+    defaults = {
+        signal.SIGTERM: signal.SIG_DFL,
+        signal.SIGHUP: signal.SIG_DFL,
+        signal.SIGINT: signal.default_int_handler,
+    }
+    numbers = [
+        number for number, default in defaults.items() if signal.getsignal(number) is default
+    ]
+    saved = {number: signal.signal(number, handler) for number in numbers}
+    try:
+        yield
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
 
 
 def _locked(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> int:

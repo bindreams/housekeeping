@@ -31,7 +31,7 @@ from housekeeping.config import Config
 from housekeeping.files import read_foreign
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Unit, children, resolve_root
+from housekeeping.units import Guard, Unit, children, resolve_root
 
 # The name pattern of rustup: `ParsedToolchainDesc` in src/dist/mod.rs at tag 1.29.1 of
 # https://github.com/rust-lang/rustup. The chore does not parse the target with rustup's lists,
@@ -59,8 +59,9 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    toolchains = layout(root)
-    units = candidates(ctx, toolchains) if toolchains else []
+    guard = Guard(ctx)
+    toolchains = layout(guard, root)
+    units = candidates(ctx, guard, toolchains) if toolchains else []
     if not units:
         finish(ctx)
     try:
@@ -85,66 +86,45 @@ def rustup_home(ctx: Context) -> Path | None:
     return Path(value)
 
 
-def layout(root: Path) -> Path | None:
+def layout(guard: Guard, root: Path) -> Path | None:
     """The `toolchains` directory, if the chore may work in `root`.
 
     The root is resolved already. It and its `toolchains` and `update-hashes` must be real
     directories. A symlink is warned about. With a symlinked `update-hashes` the chore keeps
     every toolchain, because it cannot remove a hash that it must not follow. A missing
-    `update-hashes` is fine.
+    `update-hashes` is fine. Another lstat error is reported, and the result is None.
     """
-    toolchains = root / "toolchains"
-    for path, must_exist in ((root, True), (toolchains, True), (root / "update-hashes", False)):
-        try:
-            mode = os.lstat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            if must_exist:
-                return None
-            continue
-        if stat.S_ISLNK(mode):
-            log.warning(f"{path} is a symlink, so the chore skips it")
-            return None
-        if not stat.S_ISDIR(mode):
-            return None
+    toolchains = guard.real_dir(root, "toolchains")
+    if toolchains is None or not guard.dir_or_missing(root / "update-hashes"):
+        return None
     return toolchains
 
 
-def candidates(ctx: Context, toolchains: Path) -> list[Unit]:
+def candidates(ctx: Context, guard: Guard, toolchains: Path) -> list[Unit]:
     """The real directories with a dist name. A symlink is warned about, never a unit."""
-    found: list[Unit] = []
-    for path in children(toolchains, errors=ctx.errors):
-        try:
-            mode = os.lstat(path).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            ctx.fail(f"{path}: {error}")
-            continue
-        if stat.S_ISLNK(mode):
-            log.warning(f"{path} is a symlink, so the chore skips it")
-        elif stat.S_ISDIR(mode) and is_dist(path):
-            found.append(path)
-    return found
+    return [
+        path
+        for path in children(toolchains, errors=ctx.errors)
+        if guard.kind(path) == stat.S_IFDIR and is_dist(guard, path)
+    ]
 
 
-def is_dist(path: Path) -> bool:
+def is_dist(guard: Guard, path: Path) -> bool:
     """True for a toolchain that rustup installed: a dist name and a manifest that lists its target.
 
     A custom or copied toolchain has no such manifest, even when its name looks like a dist
-    name. rustup cannot install it again, so the chore keeps it. Any doubt keeps it too.
+    name. rustup cannot install it again, so the chore keeps it. Any doubt keeps it too, and an
+    lstat error other than a missing path is reported.
     """
     found = _CHANNEL.fullmatch(path.name)
     if found is None:
         return False
-    try:
-        # lstat each step: a symlinked `lib` or `rustlib` is not a real toolchain tree.
-        for parent in reversed(MANIFEST.parents[:-1]):
-            if not stat.S_ISDIR(os.lstat(path / parent).st_mode):
-                return False
-        if not stat.S_ISREG(os.lstat(path / MANIFEST).st_mode):
+    # lstat each step: a symlinked `lib` or `rustlib` is not a real toolchain tree.
+    steps = [(path / parent, stat.S_ISDIR) for parent in reversed(MANIFEST.parents[:-1])]
+    for step, is_kind in [*steps, (path / MANIFEST, stat.S_ISREG)]:
+        mode = guard.mode(step)
+        if mode is None or not is_kind(mode):
             return False
-    except OSError:
-        return False
     return found[2] in manifest_targets(path / MANIFEST)
 
 

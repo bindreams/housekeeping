@@ -24,13 +24,12 @@ The chore never touches `xet/logs` or anything else in HF_HOME, such as `token`,
 
 import fnmatch
 import os
-import stat
 from collections.abc import Callable
 from pathlib import Path
 
-from housekeeping import TRACKED, log
+from housekeeping import TRACKED
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children, resolve_root
+from housekeeping.units import Guard, Unit, children, resolve_root
 
 _HUB_KINDS = ("models--*", "datasets--*", "spaces--*")
 
@@ -49,7 +48,7 @@ def main() -> None:
     # A bad root skips only itself: its error is reported, and the other root is cleaned.
     hub = hub if hub is not None and ctx.check_roots(hub) else None
     xet = xet if xet is not None and ctx.check_roots(xet) else None
-    reap(ctx, cache_units(ctx, hub, xet), idle=TRACKED)
+    reap(ctx, cache_units(Guard(ctx), hub, xet), idle=TRACKED)
     finish(ctx)
 
 
@@ -101,44 +100,22 @@ def absolute(name: str, value: str) -> Path:
     return Path(value)
 
 
-def cache_units(ctx: Context, hub: Path | None, xet: Path | None) -> list[Unit]:
+def cache_units(guard: Guard, hub: Path | None, xet: Path | None) -> list[Unit]:
     """The kind directories of the hub and the entries of the xet cache, except `logs`.
 
     A directory that is None is skipped.
     """
-    errors = ctx.errors
+    errors = guard.ctx.errors
     units: list[Unit] = []
-    checked: dict[Path, bool] = {}
-
-    def real(path: Path) -> bool:  # `checked` keeps one warning per path
-        if path not in checked:
-            checked[path] = real_dir(ctx, path)
-        return checked[path]
-
-    if hub is not None and real(hub):
+    if hub is not None and guard.real_dir(hub):
         units += [
             path
             for path in children(hub, errors=errors)
             if any(fnmatch.fnmatchcase(path.name, kind) for kind in _HUB_KINDS)
         ]
-    if xet is not None and real(xet):
+    if xet is not None and guard.real_dir(xet):
         units += children(xet, skip={"logs"}, errors=errors)
     return units
-
-
-def real_dir(ctx: Context, path: Path) -> bool:
-    """True if `path` is a real directory. A symlink is warned about. A missing path gives False."""
-    try:
-        mode = os.lstat(path).st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as error:
-        ctx.fail(f"{path}: {error}")
-        return False
-    if stat.S_ISLNK(mode):
-        log.warning(f"{path} is a symlink, so the chore skips it")
-        return False
-    return stat.S_ISDIR(mode)
 
 
 if __name__ == "__main__":

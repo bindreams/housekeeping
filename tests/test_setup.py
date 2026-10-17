@@ -31,14 +31,6 @@ def test_path_before_local_bin_reads_the_plist():
     ]
 
 
-def test_plist_test_refuses_a_real_binary_on_path(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        os.path, "lexists", lambda path: path.endswith("/opt/homebrew/bin/housekeeping")
-    )
-    with pytest.raises(AssertionError, match="would run instead of the fake"):
-        test_plist_runs_in_launchd_env(tmp_path)
-
-
 def test_plist_parses():
     data = load_plist()
     assert data["Label"] == "io.github.bindreams.housekeeping"
@@ -55,6 +47,10 @@ def test_plutil_lint():
 
 
 def test_plist_runs_in_launchd_env(tmp_path):
+    """Run the plist command with its absolute PATH entries and the inherited PATH replaced.
+
+    The only `housekeeping` that the command can reach is the fake in `$HOME/.local/bin`.
+    """
     fake = tmp_path / "launchd-home"
     binary = fake / ".local" / "bin" / "housekeeping"
     binary.parent.mkdir(parents=True)
@@ -62,23 +58,28 @@ def test_plist_runs_in_launchd_env(tmp_path):
     binary.write_text(f'#!/bin/sh\necho "$@" > "{argv_file}"\n')
     binary.chmod(0o755)
     command = load_plist()["ProgramArguments"]
-    for entry in path_before_local_bin(command[2]):
-        assert not os.path.lexists(os.path.join(entry, "housekeeping")), (
-            f"{entry}/housekeeping exists and would run instead of the fake: remove it to run this test"
-        )
+    entries = path_before_local_bin(command[2])
+    assert entries == ["/opt/homebrew/bin", "/usr/local/bin"]
+    script = command[2]
+    empty = []
+    for entry in entries:
+        directory = tmp_path / entry.strip("/").replace("/", "-")
+        directory.mkdir()
+        empty.append(str(directory))
+        script = script.replace(entry, str(directory), 1)
+    assert path_before_local_bin(script) == empty
+    inherited = tmp_path / "inherited-bin"  # the script needs `mkdir` and nothing else
+    inherited.mkdir()
+    (inherited / "mkdir").symlink_to(shutil.which("mkdir"))
     result = subprocess.run(
-        command,
-        env={"HOME": str(fake), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        [*command[:2], script],
+        env={"HOME": str(fake), "PATH": str(inherited)},
         check=False,
         capture_output=True,
         text=True,
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert argv_file.exists(), (
-        "the fake housekeeping did not run: a real one earlier in PATH ran instead, "
-        "or the command did not reach $HOME/.local/bin"
-    )
     assert argv_file.read_text().strip() == "run"
     assert (fake / ".local" / "state" / "housekeeping" / "launchd.log").exists()
 

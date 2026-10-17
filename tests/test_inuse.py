@@ -716,8 +716,15 @@ def fake_lsof(tmp_path: Path, body: str) -> Path:
 
 
 def test_lsof_without_own_pid_raises(tmp_path, monkeypatch):
-    monkeypatch.setattr(inuse, "_LSOF", str(fake_lsof(tmp_path, "echo p1; echo n/x; exit 1")))
-    with pytest.raises(InUseUnknown):
+    monkeypatch.setattr(inuse, "_LSOF", str(fake_lsof(tmp_path, "echo p1; echo n/x")))
+    with pytest.raises(InUseUnknown, match="did not list this process"):
+        inuse._lsof_paths()
+
+
+def test_lsof_non_zero_exit_with_a_full_looking_listing_raises(tmp_path, monkeypatch):
+    body = f"echo p{os.getpid()}; echo n/a/b; echo 'lsof: killed' >&2; exit 1"
+    monkeypatch.setattr(inuse, "_LSOF", str(fake_lsof(tmp_path, body)))
+    with pytest.raises(InUseUnknown, match="exit.*1.*lsof: killed"):
         inuse._lsof_paths()
 
 
@@ -733,8 +740,8 @@ def test_lsof_missing_raises(tmp_path, monkeypatch):
         inuse._lsof_paths()
 
 
-def test_lsof_exit_code_ignored_and_names_filtered(tmp_path, monkeypatch):
-    body = f"echo p{os.getpid()}; echo n/a/b; echo 'n*:80'; echo 'n->0xabc'; exit 1"
+def test_lsof_names_are_filtered(tmp_path, monkeypatch):
+    body = f"echo p{os.getpid()}; echo n/a/b; echo 'n*:80'; echo 'n->0xabc'"
     monkeypatch.setattr(inuse, "_LSOF", str(fake_lsof(tmp_path, body)))
     assert inuse._lsof_paths()[0] == {"/a/b"}
 

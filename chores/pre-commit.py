@@ -26,7 +26,7 @@ from housekeeping.inuse import canonical
 from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children, resolve_root
+from housekeeping.units import Guard, Unit, Unreadable, children, resolve_root
 
 
 def main() -> None:
@@ -40,13 +40,14 @@ def main() -> None:
     if root is None:
         finish(ctx)
     root = resolve_root(root)
-    if not ctx.check_roots(root) or not real_dir(ctx, root):
+    guard = Guard(ctx)
+    if not ctx.check_roots(root) or not guard.real_dir(root):
         finish(ctx)
     with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
         if not free:
             log.info("kept: pre-commit holds the cache lock")
             finish(ctx)
-        clean(ctx, root)
+        clean(ctx, guard, root)
     finish(ctx)
 
 
@@ -68,32 +69,24 @@ def default_root(ctx: Context) -> Path | None:
     return Path(path)
 
 
-def clean(ctx: Context, root: Path) -> None:
+def clean(ctx: Context, guard: Guard, root: Path) -> None:
     repos: list[Unit] = []
     patches: list[Unit] = []
     for path in children(root, errors=ctx.errors):
         if not path.name.startswith(("repo", "patch")):
             continue
-        try:
-            mode = os.lstat(path).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            ctx.fail(f"{path}: {error}")
-            continue
-        if stat.S_ISLNK(mode):
-            log.warning(f"{path} is a symlink, so the chore skips it")
-        elif path.name.startswith("repo") and stat.S_ISDIR(mode):
+        kind = guard.kind(path)
+        if path.name.startswith("repo") and kind == stat.S_IFDIR:
             repos.append(path)
-        elif path.name.startswith("patch") and stat.S_ISREG(mode):
+        elif path.name.startswith("patch") and kind == stat.S_IFREG:
             patches.append(path)
     db = root / "db.db"
-    kept = db_problem(ctx, db) if repos else None
+    kept = db_problem(guard, db) if repos else None
     reap(ctx, repos, idle=TRACKED, delete=forgetter(ctx, db), keep=lambda _: kept)
     reap(ctx, patches, age=RESCUE)
 
 
-def db_problem(ctx: Context, db: Path) -> str | None:
+def db_problem(guard: Guard, db: Path) -> str | None:
     """The reason to keep every repository, or None. A missing file is no problem: no rows.
 
     The rows cannot go, and a repository that goes without them breaks pre-commit. A FIFO
@@ -101,13 +94,10 @@ def db_problem(ctx: Context, db: Path) -> str | None:
     but a regular file is opened.
     """
     try:
-        mode = os.lstat(db).st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as error:
-        ctx.fail(f"{db}: {error}")
+        mode = guard.mode(db, raises=True)
+    except Unreadable:
         return "db error"
-    if stat.S_ISREG(mode):
+    if mode is None or stat.S_ISREG(mode):
         return None
     log.warning(f"{db} is not a regular file, so no repository goes tonight")
     return "db is not a regular file"
@@ -169,25 +159,10 @@ def judge(ctx: Context, db: Path, unit: Path, error: sqlite3.Error) -> str | Non
     elif "no such table: repos" in str(error):
         why = f"{db.name} has no repos table"
     else:
-        ctx.fail(f"{db}: {error}")
+        ctx.fail(f"{db}: {error}", db)
         return "db error"
     log.info(f"{unit} has no rows to delete: {why}")
     return None
-
-
-def real_dir(ctx: Context, path: Path) -> bool:
-    """True if `path` is a real directory. A symlink is warned about, and a missing path is not."""
-    try:
-        mode = os.lstat(path).st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as error:
-        ctx.fail(f"{path}: {error}")
-        return False
-    if stat.S_ISLNK(mode):
-        log.warning(f"{path} is a symlink, so the chore skips it")
-        return False
-    return stat.S_ISDIR(mode)
 
 
 if __name__ == "__main__":

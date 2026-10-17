@@ -22,13 +22,12 @@ is in the VS Code settings, which the chore does not read, so set `root` for tha
 """
 
 import os
-import stat
 import sys
 from pathlib import Path
 
-from housekeeping import TRACKED, log
+from housekeeping import TRACKED
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children, resolve_root
+from housekeeping.units import Guard, Unit, children, resolve_root
 
 
 def main() -> None:
@@ -46,7 +45,7 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    reap(ctx, cache_units(ctx, root), idle=TRACKED)
+    reap(ctx, cache_units(Guard(ctx), root), idle=TRACKED)
     finish(ctx)
 
 
@@ -61,30 +60,15 @@ def default_root(platform: str = sys.platform) -> Path:
     return Path.home() / ".cache" / "vscode-cpptools"
 
 
-def cache_units(ctx: Context, root: Path) -> list[Unit]:
+def cache_units(guard: Guard, root: Path) -> list[Unit]:
     """The entries of the resolved root except `ipch`, and the entries of `ipch`."""
-    errors = ctx.errors
-    if not real_dir(ctx, root):
+    errors = guard.ctx.errors
+    if not guard.real_dir(root):
         return []
     units: list[Unit] = children(root, skip={"ipch"}, errors=errors)
-    if real_dir(ctx, root / "ipch"):
+    if guard.real_dir(root, "ipch"):
         units += children(root / "ipch", errors=errors)
     return units
-
-
-def real_dir(ctx: Context, path: Path) -> bool:
-    """True if `path` is a real directory. A symlink is warned about. A missing path gives False."""
-    try:
-        mode = os.lstat(path).st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as error:
-        ctx.fail(f"{path}: {error}")
-        return False
-    if stat.S_ISLNK(mode):
-        log.warning(f"{path} is a symlink, so the chore skips it")
-        return False
-    return stat.S_ISDIR(mode)
 
 
 if __name__ == "__main__":

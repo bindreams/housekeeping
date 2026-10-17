@@ -1,4 +1,3 @@
-import errno
 import importlib.util
 import os
 import shutil
@@ -22,6 +21,9 @@ from hookfixtures import (
     without,
 )
 from uvfixtures import make_wheel
+
+from housekeeping import references
+from housekeeping.errors import Errors
 
 DAY = 86400
 
@@ -418,11 +420,13 @@ def test_symlinked_archive_bucket_skipped_and_warned_once(home, tmp_path, now):
     assert result.stderr.count(f"{uv_dir(root) / 'archive-v0'} is a symlink") == 1, result.stderr
 
 
-@pytest.mark.parametrize("scan", ["uv", "archive-v0"])
+@pytest.mark.parametrize("scan", ["uv", "archive-v0", "wheels-v7"])
 def test_a_failing_uv_scan_is_one_error(home, tmp_path, now, scan):
+    """The listing and the reference walk read the same directory. It is one error."""
     root = tmp_path / "prek"
     archive(root, "a1", now)
     directory = uv_dir(root) if scan == "uv" else uv_dir(root) / scan
+    directory.mkdir(exist_ok=True)
     directory.chmod(0o300)  # no read permission: the listing fails
     try:
         result = chore(home, now, root=root)
@@ -712,12 +716,9 @@ def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
 
 
 DOUBTS = [
-    doubt_unreadable_environments_entry,
     doubt_pointer_to_elsewhere,
     doubt_pointer_bucket_that_is_a_file,
     doubt_pointer_bucket_that_is_a_symlink,
-    doubt_unreadable_pointer_directory,
-    doubt_unreadable_directory,
     doubt_directory_outside_hooks,
     doubt_link_to_the_archive_bucket,
     doubt_venv_that_is_a_symlink,
@@ -744,8 +745,40 @@ def test_prek_doubt_keeps_every_archive_and_warns_once(home, tmp_path, now, doub
     assert result.stderr.count(REFERENCES) == 1, result.stderr
 
 
+READ_ERRORS = [
+    doubt_unreadable_environments_entry,
+    doubt_unreadable_pointer_directory,
+    doubt_unreadable_directory,
+]
+
+
+@pytest.mark.parametrize("doubt", READ_ERRORS, ids=lambda f: f.__name__.removeprefix("doubt_"))
+def test_prek_read_error_in_the_walk_is_one_error_and_keeps_every_archive(
+    home, tmp_path, now, doubt
+):
+    root = tmp_path / "prek"
+    held = archive(root, "a1", now)
+    orphan = archive(root, "a3", now)
+    venv = venv_in(root)
+    link(venv, "lib/abs", held / "data")
+    use(venv, now + 2 * DAY)
+    undo = doubt(root, venv, tmp_path, now)
+    try:
+        chore(home, now, root=root)
+        result = chore(home, now + 3 * DAY, root=root)
+    finally:
+        if undo:
+            undo()
+    assert result.returncode == 1, result.stderr
+    assert held.exists() and orphan.exists()
+    assert result.stderr.count(REFERENCES) == 1, result.stderr
+    assert f"ERROR: prek: the {REFERENCES}" in result.stderr
+    assert ", 1 errors" in result.stderr, result.stderr
+
+
 def prek_context():
-    return SimpleNamespace(errors=[])
+    errors = Errors()
+    return SimpleNamespace(errors=errors, fail=errors.add)
 
 
 def references_of(prekchore, root):
@@ -761,7 +794,9 @@ def test_prek_archive_named_in_another_spelling_is_a_doubt(
     archive(root, "a1", 0)
     venv = venv_in(root)
     link(venv, "lib/p", uv_dir(root) / "archive-v0" / "A1" / "data")
-    monkeypatch.setattr(prekchore, "canonical", os.path.realpath)  # the volume spells `A1` as given
+    monkeypatch.setattr(
+        references, "canonical", os.path.realpath
+    )  # the volume spells `A1` as given
     real = os.path.lexists
     monkeypatch.setattr(os.path, "lexists", lambda p: not str(p).endswith("/A1") and real(p))
     assert references_of(prekchore, root) is not None  # a dangling link: no doubt
@@ -800,20 +835,6 @@ def test_prek_link_to_a_directory_in_hooks_is_no_doubt_in_another_case(home, tmp
     assert result.returncode == 0, result.stderr
     assert not orphan.exists()
     assert REFERENCES not in result.stderr
-
-
-def test_prek_readlink_error_is_a_doubt(home, tmp_path, monkeypatch, prekchore, capsys):
-    root = tmp_path / "prek"
-    archive(root, "a1", 0)
-    venv = venv_in(root)
-    link(venv, "lib/p", uv_dir(root) / "archive-v0" / "a1" / "data")
-
-    def fail(path, *args, **kw):
-        raise OSError(errno.EIO, "boom")
-
-    monkeypatch.setattr(os, "readlink", fail)
-    assert references_of(prekchore, root) is None
-    assert capsys.readouterr().err.count(REFERENCES) == 1
 
 
 def test_prek_references_resolve_the_real_path_of_the_target(home, tmp_path, prekchore):

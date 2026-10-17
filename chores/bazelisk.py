@@ -23,14 +23,14 @@ set `root` for one. An unreadable file or one of more than 1 MiB gives a warning
 """
 
 import os
-import stat
 import sys
 from pathlib import Path
 
-from housekeeping import TRACKED, log
+from housekeeping import TRACKED
 from housekeeping.files import read_foreign
+from housekeeping.golang import user_cache_dir
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children, resolve_root
+from housekeeping.units import Guard, Unit, children, resolve_root
 
 
 def main() -> None:
@@ -48,7 +48,7 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    reap(ctx, download_units(ctx, root), idle=TRACKED)
+    reap(ctx, download_units(Guard(ctx), root), idle=TRACKED)
     finish(ctx)
 
 
@@ -71,7 +71,7 @@ def default_root(platform: str = sys.platform) -> Path:
             if not os.path.isabs(expanded):
                 raise ValueError(f"{name} must be an absolute path, not {value!r}.")
             return Path(expanded)
-    return user_cache_dir(platform) / "bazelisk"
+    return user_cache_dir(platform) / "bazelisk"  # Bazelisk fails where Go does
 
 
 def parse_rc() -> dict[str, str]:
@@ -83,17 +83,6 @@ def parse_rc() -> dict[str, str]:
         if not line.startswith("#") and separator:
             settings[key.strip(_GO_SPACE)] = value.strip(_GO_SPACE)
     return settings
-
-
-def user_cache_dir(platform: str) -> Path:
-    """Go's `os.UserCacheDir` for macOS and Linux."""
-    if platform == "darwin":
-        return Path.home() / "Library" / "Caches"
-    if xdg := os.environ.get("XDG_CACHE_HOME"):
-        if not os.path.isabs(xdg):
-            raise ValueError(f"XDG_CACHE_HOME must be an absolute path, not {xdg!r}.")
-        return Path(xdg)
-    return Path.home() / ".cache"
 
 
 def go_expand_home(path: str, name: str) -> str:
@@ -148,49 +137,19 @@ def _shell_name(text: str) -> tuple[str, int]:
     return text[:width], width
 
 
-def download_units(ctx: Context, root: Path) -> list[Unit]:
+def download_units(guard: Guard, root: Path) -> list[Unit]:
     """The entries two levels below `root/downloads`, in each real directory of level one.
 
     `root` is resolved.
     """
-    errors = ctx.errors
+    errors = guard.ctx.errors
     units: list[Unit] = []
-    if (downloads := real_dir(ctx, root, "downloads")) is None:
+    if (downloads := guard.real_dir(root, "downloads")) is None:
         return units
     for top in children(downloads, errors=errors):
-        try:
-            mode = os.lstat(top).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            ctx.fail(f"{top}: {error}")
-            continue
-        if stat.S_ISLNK(mode):
-            log.warning(f"{top} is a symlink, so the chore skips it")
-        elif stat.S_ISDIR(mode):
+        if guard.real_dir(top):
             units += children(top, errors=errors)
     return units
-
-
-def real_dir(ctx: Context, base: Path, *names: str) -> Path | None:
-    """The path below `base` if `base` and each part below it are real directories.
-
-    A symlink is warned about. A missing path gives None without a warning.
-    """
-    for path in (base, *(base.joinpath(*names[: i + 1]) for i in range(len(names)))):
-        try:
-            mode = os.lstat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as error:
-            ctx.fail(f"{path}: {error}")
-            return None
-        if stat.S_ISLNK(mode):
-            log.warning(f"{path} is a symlink, so the chore skips it")
-            return None
-        if not stat.S_ISDIR(mode):
-            return None
-    return path
 
 
 if __name__ == "__main__":

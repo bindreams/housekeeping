@@ -1,5 +1,8 @@
+import os
+import runpy
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from dirfixtures import (
@@ -168,6 +171,54 @@ def test_an_entry_that_cannot_be_read_keeps_the_whole_store(home, root, now, tmp
     assert result.returncode == 1, result.stderr
     assert str(root / part) in result.stderr
     assert result.stderr.count("keeps the whole store") == 1, result.stderr
+    assert all((root / name).exists() for name in PARTS)
+
+
+@pytest.mark.parametrize("part", [None, *PARTS])
+def test_an_entry_or_root_that_was_reported_earlier_still_keeps_the_whole_store(
+    home, root, now, tmp_path, monkeypatch, capsys, part
+):
+    """The earlier report must not hide the failed read from the keep-whole decision."""
+    store(root)
+    failing = root if part is None else root / part
+    if part is None:
+        root.chmod(0o300)  # no read permission: the listing fails
+    else:
+        real = os.scandir
+        monkeypatch.setattr(os, "scandir", real)  # restores it after the test
+        monkeypatch.setenv("DIFFOCI_TEST_FAILING_ENTRY", str(failing))
+        inject = tmp_path / "inject.py"
+        inject.write_text(FAILING_STAT)
+        runpy.run_path(str(inject))  # replaces os.scandir
+    monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
+    monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", str(root))
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * 86400))
+    module = load_chore(CHORE)
+    real_children = module.children
+
+    ctxs = []
+    real_start = module.Context.start
+
+    def start(chore):
+        ctxs.append(real_start(chore))
+        return ctxs[0]
+
+    def children(path, **kwargs):
+        ctxs[0].fail(f"{failing}: an earlier read failed", path=failing)
+        return real_children(path, **kwargs)
+
+    monkeypatch.setattr(module, "Context", SimpleNamespace(start=start))
+
+    monkeypatch.setattr(module, "children", children)
+    try:
+        with pytest.raises(SystemExit) as stop:
+            module.main()
+    finally:
+        root.chmod(0o755)
+    err = capsys.readouterr().err
+    assert stop.value.code == 1
+    assert err.count("keeps the whole store") == 1, err
+    assert "freed 0 bytes in 0 units, 1 errors" in err, err
     assert all((root / name).exists() for name in PARTS)
 
 

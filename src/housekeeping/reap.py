@@ -16,6 +16,7 @@ import humanfriendly
 from housekeeping import config as config_module
 from housekeeping import log, trash
 from housekeeping.config import Config
+from housekeeping.errors import Errors
 from housekeeping.evidence import last_used, look
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
 from housekeeping.locks import try_lock
@@ -36,7 +37,7 @@ class Context:
     freed: int = 0
     would_delete: int = 0  # dry-run totals, kept apart from the real ones
     would_free: int = 0
-    errors: list[str] = field(default_factory=list)
+    errors: Errors = field(default_factory=lambda: Errors(announce=True))
     _lock: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
 
     @classmethod
@@ -50,7 +51,7 @@ class Context:
         lock = ExitStack()
         if not lock.enter_context(try_lock(state_dir / f"{chore}.lock", "flock", create=not dry)):
             lock.close()
-            log.info(f"{chore}: another run holds the lock, so this run stops")
+            log.warning(f"{chore}: another run holds the lock, so this run stops")
             raise SystemExit(0)
         now = os.environ.get("HOUSEKEEPING_NOW")
         ctx = cls(
@@ -73,9 +74,12 @@ class Context:
     def section(self) -> dict[str, Any]:
         return self.config.chore(self.chore)
 
-    def fail(self, message: str) -> None:
-        self.errors.append(message)
-        log.error(message)
+    def fail(self, message: str, path: object = None) -> None:
+        """Record and log an error. A path that already has one is not counted or logged again.
+
+        Pass the path whose read or write failed (an OSError `filename`), when there is one.
+        """
+        self.errors.add(message, path)
 
     def check_roots(self, *roots: Path) -> bool:
         """False, with an error for each, when a root exists and is no directory or cannot be read.
@@ -89,11 +93,11 @@ class Context:
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as error:
-                self.fail(f"{self.chore}: {root}: {error}")
+                self.fail(f"{self.chore}: {root}: {error}", root)
                 ok = False
                 continue
             if not is_dir:
-                self.fail(f"{self.chore}: {root} is not a directory.")
+                self.fail(f"{self.chore}: {root} is not a directory.", root)
                 ok = False
         return ok
 
@@ -164,7 +168,7 @@ class _Reap:
             log.info(message)
 
     def fail(self, unit: Unit, error: OSError) -> None:
-        self.ctx.fail(f"{key(unit)}: {error}")
+        self.ctx.fail(f"{key(unit)}: {error}", error.filename)
 
     def run(self, units: list[Unit]) -> list[Unit]:
         picks: list[tuple[Unit, _Plan]] = []
@@ -179,8 +183,6 @@ class _Reap:
                 if plan is not _KEEP:
                     picks.append((unit, plan))
         return self.apply(picks)
-
-    # Decide -----
 
     def decide(self, unit: Unit) -> "_Plan | object":
         """Return _KEEP, or the plan for a unit that the rule deletes."""
@@ -254,8 +256,6 @@ class _Reap:
         elif (before := state.last_used(unit, self.ctx.now)) is not None:
             state.record(unit, before)
         self.tell(f"kept {key(unit)}: in use")
-
-    # Apply -----
 
     def apply(self, picks: "list[tuple[Unit, _Plan]]") -> list[Unit]:
         done: list[Unit] = []

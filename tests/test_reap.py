@@ -12,7 +12,7 @@ from housekeeping.evidence import Seen
 from housekeeping.inuse import InUseUnknown
 from housekeeping.reap import Context, dry_run, finish, reap
 from housekeeping.trash import Leftover, MountInUnit
-from housekeeping.units import Group
+from housekeeping.units import Group, children
 
 NOW = 1_700_000_000.0
 DAY = 86400.0
@@ -521,7 +521,7 @@ def test_start_without_the_variable_uses_the_real_clock(monkeypatch, request):
     assert ctx.now > NOW
 
 
-def test_second_chore_instance_exits_without_saving(tmp_path, begin, capsys):
+def test_second_chore_instance_warns_and_exits_without_saving(tmp_path, begin, capsys):
     first = begin(NOW)
     first.state.record("u", NOW)
     first.state.save()
@@ -531,7 +531,7 @@ def test_second_chore_instance_exits_without_saving(tmp_path, begin, capsys):
         begin(NOW + DAY)
     assert stop.value.code == 0
     assert state_file.read_bytes() == before
-    assert "another" in capsys.readouterr().err
+    assert "WARNING: demo: another run holds the lock, so this run stops" in capsys.readouterr().err
     first.close()
     begin(NOW).close()  # the lock is free after close
 
@@ -593,6 +593,47 @@ def test_check_roots_reports_a_root_that_cannot_be_looked_at(tmp_path, begin):
     ctx = begin(NOW)
     assert ctx.check_roots(loop) is False
     assert len(ctx.errors) == 1 and ctx.errors[0].startswith(f"demo: {loop}: ")
+
+
+def test_fail_with_a_path_counts_each_path_once_and_logs_each_message_once(begin, tmp_path, capsys):
+    ctx = begin(NOW)
+    capsys.readouterr()
+    ctx.fail("first", path=tmp_path / "a")
+    ctx.fail("again", path=tmp_path / "a")
+    ctx.fail("first", path=tmp_path / "a")
+    ctx.fail("other", path=tmp_path / "b")
+    ctx.fail("nameless")
+    ctx.fail("nameless")
+    assert ctx.errors == ["first", "other", "nameless", "nameless"]
+    logged = capsys.readouterr().err.splitlines()
+    assert logged == [f"ERROR: {m}" for m in ("first", "again", "other", "nameless", "nameless")]
+
+
+def test_a_root_that_a_walk_reported_is_not_counted_again_by_check_roots(tmp_path, begin):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    ctx = begin(NOW)
+    children(loop, errors=ctx.errors)
+    assert len(ctx.errors) == 1
+    assert ctx.check_roots(loop) is False
+    assert len(ctx.errors) == 1
+
+
+def test_a_unit_whose_read_failed_earlier_is_logged_but_not_counted_again(tmp_path, begin, capsys):
+    unit = make_unit(tmp_path)
+    ctx = begin(NOW)
+    reap(ctx, [unit], idle=TRACKED)
+    ctx.state.save()
+    ctx.close()
+
+    def size(unit):
+        raise PermissionError(13, "denied", str(unit))
+
+    ctx = begin(NOW + 3 * DAY)
+    ctx.fail(f"{unit}: an earlier read failed", path=unit)
+    reap(ctx, [unit], idle=TRACKED, size=size)
+    assert len(ctx.errors) == 1 and unit.exists()
+    assert "denied" in capsys.readouterr().err  # the different failure is not hidden
 
 
 # Finish =====

@@ -1,0 +1,47 @@
+import pytest
+
+from housekeeping.golang import user_cache_dir
+
+
+def test_macos_uses_home_library_caches_and_ignores_xdg(isolated_env, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
+    assert user_cache_dir("darwin") == isolated_env / "Library" / "Caches"
+
+
+@pytest.mark.parametrize("platform", ["linux", "freebsd"])
+def test_any_other_platform_is_unix(isolated_env, monkeypatch, platform):
+    assert user_cache_dir(platform) == isolated_env / ".cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
+    assert user_cache_dir(platform).as_posix() == "/xdg"
+
+
+def test_an_empty_xdg_cache_home_counts_as_unset(isolated_env, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "")
+    assert user_cache_dir("linux") == isolated_env / ".cache"
+
+
+def test_a_relative_xdg_cache_home_is_an_error(monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative")
+    with pytest.raises(ValueError, match="XDG_CACHE_HOME.*relative"):
+        user_cache_dir("linux")
+
+
+def test_a_relative_xdg_cache_home_does_not_matter_on_macos(isolated_env, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative")
+    assert user_cache_dir("darwin") == isolated_env / "Library" / "Caches"
+
+
+@pytest.mark.parametrize("value", [None, ""])
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_a_missing_home_is_an_error_as_in_go(monkeypatch, platform, value):
+    monkeypatch.delenv("HOME")
+    if value is not None:
+        monkeypatch.setenv("HOME", value)
+    with pytest.raises(ValueError, match="HOME"):
+        user_cache_dir(platform)
+
+
+def test_an_absolute_xdg_cache_home_needs_no_home(monkeypatch):
+    monkeypatch.delenv("HOME")
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
+    assert user_cache_dir("linux").as_posix() == "/xdg"

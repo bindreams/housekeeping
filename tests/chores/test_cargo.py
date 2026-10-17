@@ -4,11 +4,13 @@ import subprocess
 import textwrap
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import CHORES, run_chore, simulate_now
 from hookfixtures import put, snapshot, without
 
+from housekeeping.errors import Errors
 from housekeeping.inuse import InUseUnknown
 
 # Read at import: the autouse fixture drops every HOUSEKEEPING_ variable before a test runs.
@@ -195,6 +197,25 @@ def load_chore():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "wrong kind"])
+def test_cargo_path_that_cannot_be_checked_is_counted_once_per_path(tmp_path, fault, capsys):
+    outer = tmp_path / "outer"
+    path = outer / "state"
+    path.mkdir(parents=True)
+    errors = Errors(announce=True)
+    ctx = SimpleNamespace(errors=errors, fail=errors.add)
+    ctx.fail("an earlier read failed", path)
+    if fault == "unreadable":
+        outer.chmod(0o000)
+    try:
+        assert load_chore().exists(ctx, path, directory=fault == "unreadable") is False
+    finally:
+        outer.chmod(0o700)
+    assert errors == ["an earlier read failed"]
+    expected = "Permission denied" if fault == "unreadable" else "is not a file"
+    assert expected in capsys.readouterr().err  # the different failure is not hidden
 
 
 def test_cargo_not_run_when_in_use_check_is_unknown(home, tmp_path, monkeypatch):

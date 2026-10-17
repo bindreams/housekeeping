@@ -15,7 +15,9 @@ import pytest
 from conftest import CHORES, run_chore, simulate_now, stamp
 from uvfixtures import make_git_package, make_sdist, make_wheel
 
-from housekeeping import config
+from housekeeping import config, references
+from housekeeping.errors import Errors
+from housekeeping.units import children
 
 DAY = 86400
 
@@ -263,9 +265,9 @@ def test_busy_lock_skips(home, cache, tmp_path, now):
         result = chore(home, cache, now, uv_exe=exe)
     assert result.returncode == 0
     assert "kept: uv is in use" in result.stderr
-    assert unit.exists() and state_units(home) == {}
+    assert unit.exists() and state_units(home) == {str(unit): now - 5 * DAY}
     result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
-    assert result.returncode == 0 and unit.exists()
+    assert result.returncode == 0 and not unit.exists()  # the idle history survived the busy night
 
 
 def test_env_group_deleted_together(home, cache, tmp_path, now):
@@ -701,6 +703,38 @@ def test_unreadable_directory_in_bucket_means_references_unknown(home, cache, tm
     assert orphan.exists() and result.returncode == 1
 
 
+@pytest.mark.parametrize("bucket", ["wheels-v7", "environments-v2"])
+def test_unreadable_bucket_is_one_error_though_two_reads_fail(home, cache, tmp_path, now, bucket):
+    """The unit listing and the reference walk both read the bucket."""
+    orphan = make_dir(cache / "archive-v0" / "a1")
+    make_dir(cache / bucket / "g")
+    (cache / bucket).chmod(0o300)
+    try:
+        result = run_twice(home, cache, tmp_path, now)
+    finally:
+        (cache / bucket).chmod(0o755)
+    assert orphan.exists() and result.returncode == 1
+    assert ", 1 errors" in result.stderr, result.stderr
+
+
+def test_a_root_that_was_reported_earlier_still_makes_the_listing_a_doubt(
+    home, tmp_path, uvchore, now
+):
+    cache = make_dir(tmp_path / "cache" / "archive-v0" / "a1").parent.parent
+    errors = Errors()
+    ctx = SimpleNamespace(now=now, errors=errors, fail=errors.add)
+    cache.chmod(0o300)  # no read permission: the listing fails
+    try:
+        children(cache, errors=errors)  # an earlier read of the root reported it
+        c = uvchore.Cache(ctx, cache)
+        c.scan_root()
+    finally:
+        cache.chmod(0o755)
+    assert len(c.doubts) == 1 and "the listing of" in c.doubts[0]
+    assert c.references() is None
+    assert len(errors) == 1
+
+
 def test_unreadable_directory_in_environments_bucket_means_references_unknown(
     home, cache, tmp_path, now
 ):
@@ -757,8 +791,8 @@ def test_referencing_bucket_that_cannot_be_looked_at_means_references_unknown(
     make_dir(cache / "archive-v0" / "a1")
     make_dir(cache / bucket / "g")
     fail_lstat_of(monkeypatch, cache, bucket)
-    errors = []
-    ctx = SimpleNamespace(now=now, errors=errors, fail=errors.append)
+    errors = Errors()
+    ctx = SimpleNamespace(now=now, errors=errors, fail=errors.add)
     c = uvchore.Cache(ctx, cache)
     c.scan_root()
     assert c.references() is None
@@ -780,8 +814,11 @@ def test_symlink_to_an_archive_name_that_is_not_on_disk_exactly_is_a_doubt(
     make_dir(cache / "archive-v0" / "a1")
     pointer = make_dir(cache / "wheels-v7" / "index" / "h")
     (pointer / "p").symlink_to("../../../archive-v0/A1")
-    monkeypatch.setattr(uvchore, "canonical", os.path.realpath)  # the volume spells `A1` as given
-    ctx = SimpleNamespace(now=now, errors=[])
+    monkeypatch.setattr(
+        references, "canonical", os.path.realpath
+    )  # the volume spells `A1` as given
+    errors = Errors()
+    ctx = SimpleNamespace(now=now, errors=errors, fail=errors.add)
     c = uvchore.Cache(ctx, cache)
     c.scan_root()
     real = os.path.lexists
@@ -926,7 +963,7 @@ def test_shared_archive_is_looked_at_once(home, tmp_path, monkeypatch, uvchore, 
     looked = []
     real = uvchore.look
     monkeypatch.setattr(uvchore, "look", lambda p, **kw: looked.append(p) or real(p, **kw))
-    ctx = SimpleNamespace(now=now, errors=[])
+    ctx = SimpleNamespace(now=now, errors=Errors())
     c = uvchore.Cache(ctx, cache)
     c.scan_root()
     evidence = c.linked_evidence()
@@ -1185,3 +1222,19 @@ def test_config_root_wins_over_the_user_uv_cache_dir(home, tmp_path, now):
         result = chore(home, root, at, uv_exe=exe, env=env)
         assert result.returncode == 0, result.stderr
     assert not root_unit.exists() and user_unit.exists()
+
+
+def test_an_empty_directory_that_cannot_go_is_counted_once_per_path(tmp_path, uvchore, capsys):
+    group = tmp_path / "group"
+    empty = group / "empty"
+    empty.mkdir(parents=True)
+    errors = Errors(announce=True)
+    ctx = SimpleNamespace(errors=errors, fail=errors.add)
+    ctx.fail("an earlier read failed", empty)
+    group.chmod(0o500)
+    try:
+        uvchore.remove_empty(ctx, {empty})
+    finally:
+        group.chmod(0o700)
+    assert errors == ["an earlier read failed"]
+    assert "Permission denied" in capsys.readouterr().err

@@ -12,16 +12,14 @@ Config key: `bazel-root` (default `<cache>/JetBrains/MonorepoBazel`). The chore 
 find the checkouts. It never touches `out/dev-data/*/config`, or the Bazel caches themselves.
 """
 
-import errno
 import os
 import re
-import stat
 from pathlib import Path
 
 from housekeeping import TRACKED, config, log
 from housekeeping.files import read_foreign
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import at_depth, children, resolve_root
+from housekeeping.units import Guard, Unreadable, at_depth, children, resolve_root
 
 _BASE = re.compile(r"[0-9a-f]{32}")
 _KEPT_IN_SYSTEM = {"LocalHistory", "fileHistory", "plugins", "log"}
@@ -36,7 +34,7 @@ def main() -> None:
     bazel_root = ctx.path("bazel-root", jetbrains / "MonorepoBazel")
     if ctx.errors:
         finish(ctx)
-    guard = Guard(ctx)
+    guard = Guard(ctx, raises=True)  # a checkout of unknown state is kept, so the guard raises
     # A bad root skips only itself: its error is reported, and the other roots are cleaned.
     bazel_root = resolve_root(bazel_root)
     deep = [resolve_root(jetbrains / tool) for tool in ("monorepo-tools", "analyzer")]
@@ -56,58 +54,6 @@ def main() -> None:
     finish(ctx)
 
 
-class Unreadable(Exception):
-    """An lstat failed for a reason other than a missing path. The guard has reported it."""
-
-
-class Guard:
-    """Looks at paths by lstat. It reports each error and each symlink once per run."""
-
-    def __init__(self, ctx: Context) -> None:
-        self.ctx = ctx
-        self.reported: set[Path] = set()
-
-    def kind(self, path: Path, *, foreign: bool = False) -> int | None:
-        """The st_mode of `path`. None if it is missing. Another OSError is an error, and raises.
-
-        A `foreign` path comes from text that the chore does not own. If the OS cannot look it
-        up (a name that is too long, a symlink loop), the text names no usable path, and the
-        result is None with a debug line.
-        """
-        try:
-            return os.lstat(path).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as error:
-            if foreign and error.errno in (errno.ENAMETOOLONG, errno.ELOOP):
-                log.debug(f"{path}: {error.strerror}, so it names no usable workspace")
-                return None
-            if path not in self.reported:
-                self.reported.add(path)
-                self.ctx.fail(f"{path}: {error}")
-            raise Unreadable from error
-
-    def exists(self, path: Path, *, foreign: bool = False) -> bool:
-        return self.kind(path, foreign=foreign) is not None
-
-    def is_symlink(self, path: Path) -> bool:
-        """True, with a warning, when `path` is a symlink. A symlink is never a real directory."""
-        mode = self.kind(path)
-        if mode is None or not stat.S_ISLNK(mode):
-            return False
-        if path not in self.reported:
-            self.reported.add(path)
-            log.warning(f"{path} is a symlink, so the chore skips it")
-        return True
-
-    def real_dir(self, path: Path) -> bool:
-        """True for a real directory. A symlink is warned about and is never one."""
-        if self.is_symlink(path):
-            return False
-        mode = self.kind(path)
-        return mode is not None and stat.S_ISDIR(mode)
-
-
 def out_dirs(guard: Guard, checkout: Path) -> tuple[dict[str, Path], bool]:
     """The real `out/dev-run` and `out/dev-data` of the checkout, and whether a part is unknown.
 
@@ -116,14 +62,9 @@ def out_dirs(guard: Guard, checkout: Path) -> tuple[dict[str, Path], bool]:
     out = checkout / "out"
     found: dict[str, Path] = {}
     unknown = False
-    try:
-        if guard.is_symlink(out):
-            return {}, False
-    except Unreadable:
-        return {}, True
     for name in _OUT_DIRS:
         try:
-            if guard.real_dir(out / name):
+            if guard.real_dir(out, name):
                 found[name] = out / name
         except Unreadable:
             unknown = True
@@ -137,7 +78,9 @@ def nearest_checkout(guard: Guard, workspace: Path) -> Path | None:
     """
     try:
         for candidate in (workspace, *workspace.parents):
-            if any(guard.exists(candidate / "out" / name, foreign=True) for name in _OUT_DIRS):
+            if any(
+                guard.mode(candidate / "out" / name, foreign=True) is not None for name in _OUT_DIRS
+            ):
                 return candidate
     except Unreadable:
         pass
@@ -220,11 +163,8 @@ def checkout_units(guard: Guard, found: dict[str, Path]) -> list[Path]:
         units += children(found["dev-run"], errors=ctx.errors)
     if "dev-data" in found:
         for product in children(found["dev-data"], errors=ctx.errors):
-            system = product / "system"
             try:
-                if guard.is_symlink(product) or guard.is_symlink(system):
-                    continue
-                if guard.real_dir(system):
+                if system := guard.real_dir(product, "system"):
                     units += children(system, skip=_KEPT_IN_SYSTEM, errors=ctx.errors)
             except Unreadable:
                 continue

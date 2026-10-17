@@ -11,7 +11,6 @@ from pathlib import Path
 
 from housekeeping import log
 
-# These values are for macOS.
 _AT_FDCWD = -2
 _UTIME_OMIT = -2
 _AT_SYMLINK_NOFOLLOW = 0x20

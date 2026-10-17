@@ -608,7 +608,7 @@ def test_workspace_that_the_os_cannot_look_up_is_no_checkout(home, tmp_path, baz
     result = chore(home, bazel_root, now)
     assert result.returncode == 0, result.stderr
     assert "ERROR" not in result.stderr and "Traceback" not in result.stderr
-    assert "DEBUG:" in result.stderr and "names no usable workspace" in result.stderr
+    assert "DEBUG:" in result.stderr and "names no usable path" in result.stderr
     assert state_json()["extras"]["checkouts"] == []
 
 

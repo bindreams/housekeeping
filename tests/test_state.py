@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -98,3 +99,103 @@ def test_save_leaves_no_temp_file(tmp_path):
     state.save()
     state.save()
     assert [p.name for p in path(tmp_path).parent.iterdir()] == ["demo.json"]
+
+
+def test_save_keeps_the_time_of_an_unseen_unit_whose_path_exists(tmp_path):
+    unit = tmp_path / "cache" / "a"
+    unit.mkdir(parents=True)
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+    state.save()
+    state = State.load(path(tmp_path))  # a night when the tool's lock is held: nothing is seen
+    state.save()
+    assert State.load(path(tmp_path)).last_used(unit) == 5.0
+
+
+def test_save_keeps_the_time_of_an_unseen_group_by_its_first_member(tmp_path):
+    first = tmp_path / "a"
+    first.mkdir()
+    state = State(path(tmp_path))
+    state.record(Group((first, tmp_path / "gone")), 5.0)
+    state.save()
+    state = State.load(path(tmp_path))
+    state.save()
+    assert State.load(path(tmp_path)).last_used(first) == 5.0
+
+
+def test_save_keeps_the_time_of_an_unseen_dangling_symlink(tmp_path):
+    unit = tmp_path / "link"
+    unit.symlink_to(tmp_path / "nowhere")
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+    state.save()
+    state = State.load(path(tmp_path))
+    state.save()
+    assert State.load(path(tmp_path)).last_used(unit) == 5.0
+
+
+def test_save_drops_the_time_of_an_unseen_unit_whose_path_is_gone(tmp_path):
+    unit = tmp_path / "cache" / "a"
+    unit.mkdir(parents=True)
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+    state.save()
+    unit.rmdir()
+    state = State.load(path(tmp_path))
+    state.save()
+    assert State.load(path(tmp_path)).last_used(unit) is None
+
+
+def test_save_keeps_the_time_of_an_unseen_unit_whose_path_cannot_be_checked(tmp_path):
+    parent = tmp_path / "cache"
+    unit = parent / "a"
+    unit.mkdir(parents=True)
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+    state.save()
+    parent.chmod(0)  # lstat of the unit now raises PermissionError
+    try:
+        state = State.load(path(tmp_path))
+        state.save()
+    finally:
+        parent.chmod(0o755)
+    assert State.load(path(tmp_path)).last_used(unit) == 5.0
+
+
+def test_save_drops_the_time_of_an_unseen_unit_below_a_file(tmp_path):
+    parent = tmp_path / "cache"
+    parent.mkdir()
+    unit = parent / "a"
+    unit.mkdir()
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+    state.save()
+    unit.rmdir()
+    parent.rmdir()
+    parent.write_text("")  # lstat of the unit now raises NotADirectoryError
+    state = State.load(path(tmp_path))
+    state.save()
+    assert State.load(path(tmp_path)).last_used(unit) is None
+
+
+def test_save_survives_keys_that_cannot_name_a_path(tmp_path):
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    keys = {
+        "nul": "/a\x00b",
+        "surrogate": "/a\ud800b",
+        "relative": "a/b",
+        "empty": "",
+        "long component": "/" + "a" * (name_max + 1),  # no path has it
+        "long component, deep": f"{tmp_path}/{'a' * (name_max + 1)}/b",
+        "long component, multibyte": f"{tmp_path}/{'\u00e9' * name_max}",  # 2 bytes each
+        # Short components over PATH_MAX: lstat says ENAMETOOLONG, which says nothing about the
+        # path (a chdir makes it reachable), so the entry stays.
+        "too long": "/" + "/".join(["a"] * 3000),
+    }
+    path(tmp_path).parent.mkdir()
+    path(tmp_path).write_text(
+        json.dumps({"version": 1, "units": {key: 5.0 for key in keys.values()}, "extras": {}})
+    )
+    State.load(path(tmp_path)).save()
+    kept = json.loads(path(tmp_path).read_text())["units"]
+    assert set(kept) == {keys["too long"]}
