@@ -28,7 +28,7 @@ from pathlib import Path
 
 from housekeeping import TRACKED, log
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children
+from housekeeping.units import Unit, children, resolve_root
 
 
 def main() -> None:
@@ -43,6 +43,9 @@ def main() -> None:
         except ValueError as error:
             ctx.fail(f"vscode-cpptools: {error}")
             finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
+        finish(ctx)
     reap(ctx, cache_units(ctx, root), idle=TRACKED)
     finish(ctx)
 
@@ -59,7 +62,7 @@ def default_root(platform: str = sys.platform) -> Path:
 
 
 def cache_units(ctx: Context, root: Path) -> list[Unit]:
-    """The entries of the root except `ipch`, and the entries of `ipch`."""
+    """The entries of the resolved root except `ipch`, and the entries of `ipch`."""
     errors = ctx.errors
     if not real_dir(ctx, root):
         return []

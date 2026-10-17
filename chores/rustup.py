@@ -31,7 +31,7 @@ from housekeeping.config import Config
 from housekeeping.files import read_foreign
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Unit, children
+from housekeeping.units import Unit, children, resolve_root
 
 # The name pattern of rustup: `ParsedToolchainDesc` in src/dist/mod.rs at tag 1.29.1 of
 # https://github.com/rust-lang/rustup. The chore does not parse the target with rustup's lists,
@@ -55,6 +55,9 @@ def main() -> None:
     if root is None and not ctx.errors:
         root = rustup_home(ctx)
     if root is None or ctx.errors:
+        finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
         finish(ctx)
     toolchains = layout(root)
     units = candidates(ctx, toolchains) if toolchains else []
@@ -85,9 +88,10 @@ def rustup_home(ctx: Context) -> Path | None:
 def layout(root: Path) -> Path | None:
     """The `toolchains` directory, if the chore may work in `root`.
 
-    The root and its `toolchains` and `update-hashes` must be real directories. A symlink is
-    warned about. With a symlinked `update-hashes` the chore keeps every toolchain, because it
-    cannot remove a hash that it must not follow. A missing `update-hashes` is fine.
+    The root is resolved already. It and its `toolchains` and `update-hashes` must be real
+    directories. A symlink is warned about. With a symlinked `update-hashes` the chore keeps
+    every toolchain, because it cannot remove a hash that it must not follow. A missing
+    `update-hashes` is fine.
     """
     toolchains = root / "toolchains"
     for path, must_exist in ((root, True), (toolchains, True), (root / "update-hashes", False)):

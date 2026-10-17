@@ -286,10 +286,11 @@ def test_non_py_files_skipped_and_logged(env, monkeypatch):
     monkeypatch.setenv("ORDER", str(env / "order"))
     chore("a.py", append_name("a"))
     chore("notes.txt", "x")
+    chore("README.md", "x")
     assert cli.main(["run"]) == 0
     assert (env / "order").read_text().split() == ["a"]
-    assert "notes.txt" in log_text()
-    assert "skipped" in log_text()
+    assert "skipped notes.txt: it is not a .py file" in log_text()
+    assert "skipped README.md: it is not a .py file" in log_text()
 
 
 def test_chore_cwd_stdin_and_group(env):
@@ -536,15 +537,15 @@ def test_file_limit_failure_warns_and_continues(env, monkeypatch):
     assert "chore a.py: ok" in log_text()
 
 
-def test_dot_files_skipped_and_logged(env, monkeypatch):
+def test_hidden_files_are_not_run_and_not_logged_at_info(env, monkeypatch):
     monkeypatch.setenv("ORDER", str(env / "order"))
     chore("a.py", append_name("a"))
     chore("._a.py", "raise SystemExit(9)")
     chore(".#a.py", "raise SystemExit(9)")
+    chore(".DS_Store", "x")
     assert cli.main(["run"]) == 0
     assert (env / "order").read_text().split() == ["a"]
-    assert "skipped ._a.py: it is a hidden file" in log_text()
-    assert "skipped .#a.py: it is a hidden file" in log_text()
+    assert "skipped" not in log_text()
 
 
 def test_config_error_also_prints_file_limit_warning(env, monkeypatch, capfd):
@@ -576,3 +577,155 @@ def test_deeply_nested_config_exits_with_a_config_error(env, capfd):
     config("a: " + "[" * 200000)
     assert cli.main(["run"]) == 1
     assert "nested too deeply" in capfd.readouterr().err
+
+
+# An OSError from the log, the state directory, the lock or chores/ -----
+
+
+def _ran(env, monkeypatch):
+    """Add a chore that leaves a marker, and return the marker path."""
+    monkeypatch.setenv("ORDER", str(env / "order"))
+    chore("a.py", append_name("a"))
+    return env / "order"
+
+
+def test_log_path_that_is_a_directory_falls_back_to_stderr(env, monkeypatch, capfd):
+    order = _ran(env, monkeypatch)
+    (env / "logdir").mkdir()
+    config(f"log:\n  path: {env / 'logdir'}\n")
+    assert cli.main(["run"]) == 1
+    err = capfd.readouterr().err
+    assert f"cannot open the log {env / 'logdir'}" in err
+    assert "chore a.py: ok" in err
+    assert order.read_text().split() == ["a"]
+
+
+def test_log_in_an_unwritable_directory_falls_back_to_stderr(env, monkeypatch, capfd):
+    order = _ran(env, monkeypatch)
+    (env / "ro").mkdir()
+    (env / "ro").chmod(0o500)
+    config(f"log:\n  path: {env / 'ro' / 'h.log'}\n")
+    try:
+        assert cli.main(["run"]) == 1
+    finally:
+        (env / "ro").chmod(0o700)
+    assert "cannot open the log" in capfd.readouterr().err
+    assert order.read_text().split() == ["a"]
+
+
+def test_log_parent_that_is_a_file_falls_back_to_stderr(env, monkeypatch, capfd):
+    order = _ran(env, monkeypatch)
+    (env / "file").write_text("x")
+    config(f"log:\n  path: {env / 'file' / 'sub' / 'h.log'}\n")
+    assert cli.main(["run"]) == 1
+    assert "cannot open the log" in capfd.readouterr().err
+    assert order.read_text().split() == ["a"]
+
+
+def test_log_that_is_a_directory_is_not_rotated(env):
+    logdir = env / "logdir"
+    logdir.mkdir()
+    (logdir / "keep").write_text("x")
+    config(f"log:\n  path: {logdir}\n  rotate:\n    size: 1\n    age: 1s\n")
+    (state_dir()).mkdir(parents=True)
+    (state_dir() / "runner.json").write_text(
+        json.dumps({"version": 1, "log_started": time.time() - 100, "pins": []})
+    )
+    assert cli.main(["run"]) == 1
+    assert (logdir / "keep").read_text() == "x"
+    assert not (env / "logdir.1").exists()
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_state_dir_that_is_a_file_exits_1_without_chores(env, monkeypatch, capfd, dry):
+    order = _ran(env, monkeypatch)
+    state_dir().parent.mkdir(parents=True)
+    state_dir().write_text("x")
+    assert cli.main(["run", *(["--dry-run"] if dry else [])]) == 1
+    assert str(state_dir()) in capfd.readouterr().err
+    assert not order.exists()
+
+
+def test_state_dir_under_a_file_exits_1_without_chores(env, monkeypatch, capfd):
+    order = _ran(env, monkeypatch)
+    (env / "file").write_text("x")
+    monkeypatch.setenv("XDG_STATE_HOME", str(env / "file" / "state"))
+    assert cli.main(["run"]) == 1
+    assert "ERROR" in capfd.readouterr().err
+    assert not order.exists()
+
+
+def test_run_lock_that_is_a_directory_exits_1_without_chores(env, monkeypatch, capfd):
+    order = _ran(env, monkeypatch)
+    (state_dir() / "run.lock").mkdir(parents=True)
+    assert cli.main(["run"]) == 1
+    assert "run.lock" in capfd.readouterr().err
+    assert not order.exists()
+
+
+def test_unreadable_chores_dir_exits_1(env, capfd):
+    chore("a.py", "")
+    directory = config_dir() / "chores"
+    directory.chmod(0)
+    try:
+        assert cli.main(["run"]) == 1
+    finally:
+        directory.chmod(0o700)
+    assert f"cannot list {directory}" in log_text()
+    assert "ERROR" in log_text()
+
+
+def test_log_in_an_unsearchable_directory_falls_back_to_stderr(env, monkeypatch, capfd):
+    order = _ran(env, monkeypatch)
+    (env / "locked").mkdir()
+    config(f"log:\n  path: {env / 'locked' / 'h.log'}\n")
+    (env / "locked").chmod(0)
+    try:
+        assert cli.main(["run"]) == 1
+    finally:
+        (env / "locked").chmod(0o700)
+    assert "cannot open the log" in capfd.readouterr().err
+    assert order.read_text().split() == ["a"]
+
+
+def test_unwritable_state_dir_reports_the_runner_state_error(env, capfd):
+    state_dir().mkdir(parents=True)
+    (state_dir() / "run.lock").write_text("")
+    config("log:\n  path: null\n")
+    chore("a.py", header=pin_header("aaa"))
+    state_dir().chmod(0o500)
+    try:
+        assert cli.main(["run"]) == 1
+    finally:
+        state_dir().chmod(0o700)
+    err = capfd.readouterr().err
+    assert "cannot save" in err and "runner.json" in err
+
+
+def _dump_env(env, monkeypatch):
+    monkeypatch.setenv("OUT", str(env / "env.json"))
+    chore(
+        "a.py",
+        """
+        import json, os
+        keys = ("UV_CACHE_DIR", "HOUSEKEEPING_USER_UV_CACHE_DIR")
+        json.dump({k: os.environ.get(k) for k in keys}, open(os.environ["OUT"], "w"))
+        """,
+    )
+
+
+def test_user_uv_cache_dir_reaches_chores_separately(env, monkeypatch):
+    _dump_env(env, monkeypatch)
+    monkeypatch.setenv("UV_CACHE_DIR", "/user/cache")
+    assert cli.main(["run"]) == 0
+    seen = json.loads((env / "env.json").read_text())
+    assert seen["UV_CACHE_DIR"] == str(cache_dir() / "housekeeping" / "uv")
+    assert seen["HOUSEKEEPING_USER_UV_CACHE_DIR"] == "/user/cache"
+
+
+def test_unset_user_uv_cache_dir_is_not_passed(env, monkeypatch):
+    _dump_env(env, monkeypatch)
+    monkeypatch.setenv("HOUSEKEEPING_USER_UV_CACHE_DIR", "/stale")
+    assert cli.main(["run"]) == 0
+    seen = json.loads((env / "env.json").read_text())
+    assert seen["HOUSEKEEPING_USER_UV_CACHE_DIR"] is None

@@ -6,6 +6,7 @@ import time
 
 import pytest
 from conftest import run_chore, simulate_now, stamp
+from dirfixtures import dry_run_changes_nothing
 
 from housekeeping import config
 
@@ -278,15 +279,34 @@ def test_symlinked_root_is_never_followed(home, share, now, tmp_path, root, inne
     assert result.stderr.count(f"{link} is a symlink") == 1
 
 
-def test_symlinked_jetbrains_directory_is_never_followed(home, share, now, tmp_path):
-    target = make_dir(tmp_path / "target" / "dotnet-cmd" / "old")
-    make_dir(tmp_path / "target" / "Transient" / "Rider" / "v251" / "old")
+def test_symlinked_jetbrains_directory_is_followed_and_a_symlink_below_it_is_skipped(
+    home, share, now, tmp_path
+):
+    real = tmp_path / "real"
+    old_cmd = make_dir(real / "dotnet-cmd" / "old")
+    old_transient = make_dir(real / "Transient" / "Rider" / "v251" / "old")
+    skipped = make_dir(tmp_path / "elsewhere" / "old")
+    (real / "TestTools").symlink_to(tmp_path / "elsewhere")
     share.parent.mkdir(parents=True)
-    share.symlink_to(tmp_path / "target")
+    share.symlink_to(real)
     result = two_nights(home, now)
-    assert target.exists()
-    assert (tmp_path / "target" / "Transient" / "Rider" / "v251" / "old").exists()
-    assert "is a symlink" in result.stderr
+    assert share.is_symlink()
+    assert not old_cmd.exists() and not old_transient.exists()
+    assert skipped.exists()
+    assert result.stderr.count(f"{real / 'TestTools'} is a symlink") == 1
+    assert f"{share} resolves to {real}" in result.stderr
+    assert str(old_cmd) in state_json()["units"]
+
+
+@pytest.mark.macos
+def test_symlinked_application_support_directory_is_followed(home, support, now, tmp_path):
+    real = tmp_path / "real"
+    old = make_dir(real / "Local" / "Transient" / "Rider" / "v251" / "old")
+    support.parent.mkdir(parents=True)
+    support.symlink_to(real)
+    result = two_nights(home, now)
+    assert not old.exists()
+    assert f"{support} resolves to {real}" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -351,39 +371,29 @@ def test_missing_trees_are_no_error(home, now):
     assert "0 errors" in result.stderr
 
 
+def test_stray_config_key_is_warned_about(home, now):
+    config = {"chores": {CHORE: {"stray": 1}}}
+    result = run_chore(CHORE, home, config, simulate_now(now))
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: jetbrains-dotnet: unknown key 'stray' in the config" in result.stderr
+
+
 # Dry run =====
-
-
-def snapshot(home):
-    """Names, sizes and times of the tree. The state directory gets no atime: the chore reads it."""
-    seen = {}
-    for top, dirs, files in home.walk():
-        for name in [*dirs, *files]:
-            path = top / name
-            info = os.lstat(path)
-            state = ".local/state" in path.as_posix()
-            atime = None if state or not path.is_file() else info.st_atime_ns
-            seen[str(path)] = (info.st_mtime_ns, info.st_size, atime)
-    return seen
 
 
 def test_jetbrains_dotnet_dry_run_changes_nothing(home, share, now):
     version = share / "Transient" / "Rider" / "v251"
-    make_dir(share / "dotnet-cmd" / "old")
-    make_dir(share / "TestTools" / "old")
-    make_dir(version / "x")
-    make_dir(version / "SolutionCaches" / "stale")
-    make_pkg(version / "NugetLocalRestore", "Pkg.1.0")
-    make_pkg(share / "~" / "NugetLocalRestore", "Pkg.1.0")
-    make_dir(share / "BuildCache" / "solution" / "old")
-    assert chore(home, now).returncode == 0
-    state = config.state_dir() / f"{CHORE}.json"
-    before_state, before = state.read_text(), snapshot(home)
-    result = chore(home, now + 3 * DAY, {"HOUSEKEEPING_DRY_RUN": "1"})
-    assert result.returncode == 0, result.stderr
-    assert result.stderr.count("would delete") >= 7
-    assert state.read_text() == before_state
-    assert snapshot(home) == before
+    units = [
+        make_dir(share / "dotnet-cmd" / "old"),
+        make_dir(share / "TestTools" / "old"),
+        make_dir(version / "x"),
+        make_dir(version / "SolutionCaches" / "stale"),
+        make_dir(share / "BuildCache" / "solution" / "old"),
+    ]
+    for root in (version / "NugetLocalRestore", share / "~" / "NugetLocalRestore"):
+        _, marker = make_pkg(root, "Pkg.1.0")
+        units.append(marker)  # a package and its marker are one unit, named by the marker
+    dry_run_changes_nothing(CHORE, home, now, units)
 
 
 # macOS: the Application Support tree =====

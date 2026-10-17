@@ -27,7 +27,7 @@ from pathlib import Path
 
 from housekeeping import TRACKED, log
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import children
+from housekeeping.units import children, resolve_root
 
 
 def main() -> None:
@@ -42,6 +42,9 @@ def main() -> None:
         except ValueError as error:
             ctx.fail(f"cargo-xwin: {error}")
             finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
+        finish(ctx)
     units = children(root, errors=ctx.errors) if real_dir(ctx, root) else []
     reap(ctx, units, idle=TRACKED)
     finish(ctx)

@@ -48,7 +48,14 @@ def run_tool(exe: Path, *args: str, **kw) -> subprocess.CompletedProcess[str]:
     env["PATH"] = os.pathsep.join([str(exe.parent), *filter(None, [env.get("PATH")])])
     command = [str(exe), *args]
     result = subprocess.run(
-        command, check=False, capture_output=True, encoding="utf-8", errors="replace", env=env, **kw
+        command,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        stdin=subprocess.DEVNULL,
+        **kw,
     )
     if result.returncode != 0:
         raise ToolFailed(command, result.returncode, result.stderr)

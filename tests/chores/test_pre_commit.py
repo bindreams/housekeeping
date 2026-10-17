@@ -352,6 +352,39 @@ def test_pre_commit_deletes_only_the_rows_of_the_unit(home, tmp_path, now):
     assert paths_in(root)[0] == sorted([os.path.realpath(near) + "x", "/elsewhere/repoa"])
 
 
+def test_pre_commit_row_stored_through_a_symlinked_spelling_is_deleted(home, tmp_path, now):
+    """The cache was once reached through a symlink, so pre-commit stored that spelling."""
+    root = tmp_path / "real" / "pre-commit"
+    folder = unit(root)
+    other = unit(root, "repoother")
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "real")
+    make_db(
+        root,
+        ("a", "1", str(alias / "pre-commit" / "repoabc")),
+        ("b", "1", str(alias / "pre-commit" / "repoother")),
+    )
+    for path in (other, other / "file"):
+        stamp(path, now + 2 * DAY)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not folder.exists() and other.exists()
+    assert paths_in(root)[0] == [str(alias / "pre-commit" / "repoother")]
+
+
+@pytest.mark.macos
+def test_pre_commit_row_stored_in_another_case_is_deleted(home, tmp_path, now):
+    root = tmp_path / "PreCommit"
+    folder = unit(root)
+    spelled = tmp_path / "precommit"
+    assert spelled.exists(), "the test volume must ignore case"
+    make_db(root, ("a", "1", str(spelled / "repoabc")), ("b", "1", "/elsewhere/repoabc"))
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not folder.exists()
+    assert paths_in(root)[0] == ["/elsewhere/repoabc"]
+
+
 @pytest.mark.parametrize("where", ["config-root", "pre-commit-home", "xdg", "default"])
 def test_cache_root_resolution(home, tmp_path, now, where):
     chosen = {
@@ -403,15 +436,40 @@ def test_missing_root_is_no_error(home, tmp_path, now):
     assert not (tmp_path / "nope").exists()
 
 
-def test_symlinked_root_skipped(home, tmp_path, now):
-    target = tmp_path / "elsewhere"
-    folder = unit(target)
+def test_symlinked_root_is_followed_and_a_symlink_below_it_is_skipped(home, tmp_path, now):
+    real = tmp_path / "real"
+    folder = unit(real)
+    target = unit(tmp_path / "elsewhere")
+    (real / "repolink").symlink_to(target)
     root = tmp_path / "pre-commit"
-    root.symlink_to(target)
+    root.symlink_to(real)
     result = nights(home, now, root=root)
     assert result.returncode == 0, result.stderr
-    assert folder.exists()
-    assert f"{root} is a symlink" in result.stderr
+    assert not folder.exists() and target.exists()
+    assert f"{root} resolves to {real}" in result.stderr
+    assert result.stderr.count(f"{real / 'repolink'} is a symlink") == 1
+
+
+def test_symlinked_root_deletes_the_rows_of_either_spelling(home, tmp_path, now):
+    """pre-commit stores the real path. A row may also hold the spelling through the symlink."""
+    real = tmp_path / "real"
+    root = tmp_path / "pre-commit"
+    root.symlink_to(real)
+    first = unit(real, "repoabc")
+    second = unit(real, "repodef")
+    other = unit(real, "repoother")
+    make_db(
+        real,
+        ("a", "1", str(first)),
+        ("b", "1", str(root / "repodef")),
+        ("c", "1", str(other)),
+    )
+    for path in (other, other / "file"):
+        stamp(path, now + 2 * DAY)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not first.exists() and not second.exists() and other.exists()
+    assert paths_in(real)[0] == [str(other)]
 
 
 def test_symlink_unit_is_never_followed(home, tmp_path, now):

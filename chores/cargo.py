@@ -23,6 +23,7 @@ from housekeeping import log
 from housekeeping.mode import dry_run
 from housekeeping.reap import Context, finish
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
+from housekeeping.units import resolve_root
 
 STATE = (".global-cache", ".package-cache", ".package-cache-mutate")
 
@@ -35,6 +36,7 @@ def main() -> None:
     cargo_home = cargo_home_dir(ctx)
     if cargo_home is None or ctx.errors:
         finish(ctx)
+    cargo_home = resolve_root(cargo_home)
     # A dry run of cargo creates its database and its lock files when they are missing. So a dry
     # run waits until a real run has made them. A real run needs none of them.
     paths = [(cargo_home, True)]

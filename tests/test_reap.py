@@ -148,6 +148,22 @@ def test_evidence_newer_than_state_wins(tmp_path, cycle):
     assert result == [] and ctx.state.last_used(unit) == NOW + 2.5 * DAY
 
 
+def test_future_state_time_is_clamped_to_now(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW + 100 * DAY, [unit])  # one run with a wrong clock records a future time
+    ctx, result = cycle(NOW, [unit])
+    assert result == [] and ctx.state.last_used(unit) == NOW
+    _, result = cycle(NOW + 3 * DAY, [unit])
+    assert result == [unit] and not unit.exists()
+
+
+def test_future_evidence_counts_as_unknown(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit], evidence=lambda unit: NOW + 100 * DAY)
+    ctx, result = cycle(NOW + 3 * DAY, [unit], evidence=lambda unit: NOW + 100 * DAY)
+    assert result == [unit] and ctx.state.last_used(unit) == NOW
+
+
 def test_unresettable_unit_counts_as_used_now(tmp_path, cycle, monkeypatch):
     unit = make_unit(tmp_path)
     monkeypatch.setattr(reap_module, "look", seen(None, unresettable=True))
@@ -216,6 +232,24 @@ def test_age_mode_state_time_survives_three_runs(tmp_path, cycle):
     ctx, result = cycle(NOW + 3 * DAY, [unit], age=TRACKED, evidence=lambda unit: None)
     assert result == [unit]
     assert ctx.state.last_used(unit) == NOW
+
+
+def test_age_mode_future_state_time_is_clamped_to_now(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW + 100 * DAY, [unit], age=TRACKED, evidence=lambda unit: None)
+    ctx, result = cycle(NOW, [unit], age=TRACKED, evidence=lambda unit: None)
+    assert result == [] and ctx.state.last_used(unit) == NOW
+    _, result = cycle(NOW + 3 * DAY, [unit], age=TRACKED, evidence=lambda unit: None)
+    assert result == [unit]
+
+
+def test_age_mode_future_unit_mtime_counts_as_unknown(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    os.utime(unit, (NOW + 10 * DAY, NOW + 10 * DAY))
+    ctx, result = cycle(NOW, [unit], age=TRACKED)
+    assert result == [] and ctx.state.last_used(unit) == NOW  # first sighting starts the age
+    _, result = cycle(NOW + 3 * DAY, [unit], age=TRACKED)
+    assert result == [unit] and not unit.exists()
 
 
 def test_age_mode_in_use_does_not_reset_age(tmp_path, cycle, used):
@@ -399,6 +433,18 @@ def test_keep_callback_applies_in_dry_run(tmp_path, cycle, monkeypatch, capsys):
     assert f"kept {first}: pinned" in err and f"would delete {second}" in err
 
 
+def test_unit_listed_twice_counts_once_in_a_dry_run(tmp_path, cycle, monkeypatch, capsys):
+    unit = make_unit(tmp_path)
+    group = Group((make_unit(tmp_path, "a"), make_unit(tmp_path, "b")))
+    cycle(NOW, [unit, group])
+    monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    capsys.readouterr()
+    ctx, result = cycle(NOW + 3 * DAY, [unit, group, unit, Group(group.members)])
+    assert result == [unit, group]
+    assert ctx.would_delete == 2
+    assert capsys.readouterr().err.count(f"would delete {unit}") == 1
+
+
 def test_keep_callback_in_a_real_run(tmp_path, cycle):
     unit = make_unit(tmp_path)
     cycle(NOW, [unit])
@@ -525,6 +571,28 @@ def test_unknown_key_warns_and_wrong_type_errors(tmp_path, begin, capsys):
     assert [e for e in ctx.errors if "wrong" in e] and [e for e in ctx.errors if "flag" in e]
     assert len(ctx.errors) == 2  # an int is a valid float; a bool is not an int
     assert ctx.section() == {"ok": 1, "typo": 1, "wrong": "text", "flag": 1, "ratio": 1}
+
+
+def test_check_roots_reports_each_root_that_is_no_directory(tmp_path, begin):
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "file").write_text("x")
+    (tmp_path / "other").write_text("x")
+    ctx = begin(NOW)
+    assert ctx.check_roots(tmp_path / "dir", tmp_path / "missing") is True
+    assert ctx.errors == []
+    assert ctx.check_roots(tmp_path / "file", tmp_path / "dir", tmp_path / "other") is False
+    assert ctx.errors == [
+        f"demo: {tmp_path / 'file'} is not a directory.",
+        f"demo: {tmp_path / 'other'} is not a directory.",
+    ]
+
+
+def test_check_roots_reports_a_root_that_cannot_be_looked_at(tmp_path, begin):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    ctx = begin(NOW)
+    assert ctx.check_roots(loop) is False
+    assert len(ctx.errors) == 1 and ctx.errors[0].startswith(f"demo: {loop}: ")
 
 
 # Finish =====

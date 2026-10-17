@@ -13,6 +13,11 @@ A chore can delete a cache one day too early or one day too late.
 - A chore moves a deleted unit to a trash directory on the file system of the unit. Then the chore deletes it there at once.
 - When no trash directory is on that file system, a chore deletes the unit in place. Some chores keep the unit instead.
 - The runner purges leftovers from the trash directories at the start of each run.
+- A root is a cache directory that a chore takes from its `root` key or from the default rule of the tool, before any subdirectory.
+- A chore follows a symlink at a root. It resolves the root once, and logs the debug line `<root> resolves to <target>`. All other rules apply below the resolved path.
+- A chore does not follow a symlink below a root. It skips it and logs one warning for each run. A symlink that is a unit is removed as a link.
+- A symlink to a missing path counts as a missing root. A missing root is not an error.
+- A root that exists and is not a directory is an error. This includes a symlink to a file. The chore reports each bad root and skips it. It skips each root inside a bad root too. (The `jetbrains-monorepo` chore does not clean its Bazel root. A bad Bazel root stops only the search for new checkouts.) It cleans its other roots as usual, and it exits with 1.
 
 The idle rule deletes units from the third or fourth night, because of the first-sighting rule.
 
@@ -30,7 +35,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - A hard-linked unit in daily use can look idle on macOS. A chore can delete it.
 - On macOS, launchd starts a missed run at the next wake from sleep.
 - On macOS, launchd does not start a missed run when the Mac was off at 03:30.
-- On Linux, `Persistent=true` makes systemd start a missed run at the next boot.
+- On Linux, `Persistent=true` makes systemd start a missed run when the timer starts again, for example at your next login.
 - On Linux, systemd also starts a missed run after a resume from suspend.
 - A missed run happens during working hours.
 - A tool can fail once when it starts to use a unit while a chore deletes that unit.
@@ -61,6 +66,9 @@ The idle rule deletes units from the third or fourth night, because of the first
    Use `@v<version>` in place of `@release` to pin a version.
    The runner keeps a private uv cache in `<cache>/housekeeping/uv`.
    `<cache>` is `~/Library/Caches` on macOS and `${XDG_CACHE_HOME:-~/.cache}` on Linux.
+   The runner sets `UV_CACHE_DIR` to the private cache for the chores.
+   When you set `UV_CACHE_DIR` in the scheduler file, the runner gives your value to the chores as `HOUSEKEEPING_USER_UV_CACHE_DIR`.
+   The `uv` chore then cleans your cache, the one that `uv cache dir` reports for you.
 
 2. Download the scheduler files. Use a tag in place of `release` to pin a version.
    The scheduler runs the runner every day at 03:30.
@@ -81,6 +89,11 @@ The idle rule deletes units from the third or fourth night, because of the first
        https://raw.githubusercontent.com/bindreams/housekeeping/release/setup/linux/housekeeping.timer
      systemctl --user enable --now housekeeping.timer
      ```
+
+     A systemd user timer runs only while your user manager runs.
+     Without linger, the user manager runs only while you are logged in.
+     So the timer does not start a run at 03:30 when you are logged out.
+     On a machine that you do not log in to, run `loginctl enable-linger $USER`.
 
 The scheduler does not read your shell profile.
 A cache path that only a profile variable sets must go into the `root` key of the chore in the config file.
@@ -105,6 +118,16 @@ curl -fsSLO --create-dirs --output-dir ~/.config/housekeeping/chores \
 
 Use a tag in place of `release` to pin a version.
 To update the chores, download them again from `release`.
+
+## Update
+
+To update the runner, install it again:
+
+```sh
+uv tool install --reinstall git+https://github.com/bindreams/housekeeping@release
+```
+
+A runner that you pinned with `@v<version>` changes only when you install another version.
 
 ## Configuration
 
@@ -136,7 +159,8 @@ log:
 - The runner rotates the log at the start of a run when the log is older than `age` or larger than `size`.
 - `age` is `null`, a number of seconds, or a text such as `30d` or `1w`.
 - `size` is `null`, a number of bytes, or a text such as `10M` or `500K`.
-- The runner keeps at most `count` rotated files.
+- The runner keeps at most `count` rotated files. After a rotation, it removes each rotated file with a number above `count`.
+- With `count: 0`, the runner keeps no rotated file. At a rotation, it truncates the log.
 - Each chore documents its own keys in the table below.
 - Each state file has a format version.
 - When a chore reads an unknown version of its state file, it starts with an empty state.
@@ -144,6 +168,37 @@ log:
 - A pin is the `rev` or the `branch` of the runtime in the header of a chore.
 - When the runner reads an unknown version of `runner.json`, it forgets the pins and the log start time.
   The runner then prunes the private uv cache if a chore has a pin. The log age starts again.
+
+## Running the runner
+
+```sh
+housekeeping run [--dry-run] [--chore NAME]
+```
+
+- `--dry-run` is described in the next section.
+- `--chore NAME` runs only the chore `NAME`. `NAME` is the file name of the chore without `.py`.
+  The runner still purges the trash directories and prunes the private uv cache.
+  When no chore has this name, the run exits 1.
+- Each chore has a time limit of 7200 seconds. The prune of the private uv cache has the same limit.
+  Set `HOUSEKEEPING_CHORE_TIMEOUT` to a number of seconds above zero to change the limit.
+  The scheduler does not read your shell profile, so put the variable into the scheduler file.
+  A value that is not a number above zero gives a warning, and the runner uses 7200 seconds.
+- When a chore reaches the limit, the runner kills the chore and its child processes. The log says `timed out`. The runner then starts the next chore.
+
+### Exit codes
+
+- `0`: no step failed.
+- `1`: a step failed. These steps can fail:
+  - the config file is not valid, or the runner cannot read it;
+  - the runner cannot save its state file;
+  - another run holds the run lock;
+  - the state directory or the run lock cannot be used (the runner runs no chore then);
+  - the runner cannot list the `chores` directory;
+  - the log cannot open (the runner writes the log to stderr and runs the chores);
+  - the log rotation, the trash purge or the prune of the private uv cache failed;
+  - a chore exited with a code other than 0, reached the time limit, or did not start;
+  - `--chore` names no chore.
+- `2`: the command line is not valid.
 
 ## Dry run
 
@@ -189,20 +244,24 @@ The release commit and D differ only in the pin lines.
 | `rustup` | The idle toolchains in `<root>/toolchains`, each with its file in `update-hashes`. | `root`: the rustup home, default `$RUSTUP_HOME`, else `~/.rustup`. `executable`: the rustup binary. |
 | `huggingface` | The Hugging Face cache: the `models--*`, `datasets--*` and `spaces--*` directories in `hub`, and the entries of `xet`. It never touches `xet/logs` or other files in `HF_HOME`, such as `token`. | `root`: the `HF_HOME` directory. The hub is `root/hub` and the xet cache is `root/xet`. Default: `$HF_HUB_CACHE` (else `$HUGGINGFACE_HUB_CACHE`, else `HF_HOME/hub`) for the hub, `$HF_XET_CACHE` (else `HF_HOME/xet`) for the xet cache, and `HF_HOME` is `$HF_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/huggingface`. |
 | `bazelisk` | The entries two levels below `<root>/downloads`: the Bazel binaries, the digest files and the partial downloads. | `root`: the Bazelisk home, default `$BAZELISK_HOME_<OS>`, else `$BAZELISK_HOME` (each also from `~/.bazeliskrc`), else `<cache>/bazelisk`. |
-| `diffoci` | The diffoci local cache. The whole root is one unit. | `root`: the cache directory, default `$DIFFOCI_LOCAL_CACHE`, else `<cache>/diffoci`. |
+| `diffoci` | The diffoci local cache. All entries of the root are one unit. The root stays. | `root`: the cache directory, default `$DIFFOCI_LOCAL_CACHE`, else `<cache>/diffoci`. |
 | `cargo-xwin` | The entries of the cargo-xwin cache: `xwin`, `windows-msvc-sysroot`, `cmake` and the tool symlinks. | `root`: the cache directory, default `$XWIN_CACHE_DIR`, else `<cache>/cargo-xwin`. |
 | `vscode-cpptools` | The IntelliSense cache of the VS Code C/C++ extension: the per-hash directories with the browse database, and the `ipch/<hash>` directories with the precompiled headers. | `root`: the cache directory, default `<cache>/vscode-cpptools`. |
 
 ### uv
 
 - The chore needs uv 0.12.23 or newer. It reports an error for an older uv.
+- Without `root`, the chore asks uv for the cache with `uv cache dir`. It gives uv your `UV_CACHE_DIR`, which the runner passes as `HOUSEKEEPING_USER_UV_CACHE_DIR`. It never gives uv the private cache of the runner.
+  The chore reports an error when `uv cache dir` prints an empty or relative path.
+- The chore follows a symlink at the root. It compares the symlinks that point into archives with the real path of the root.
+- The chore skips a symlink at `builds-v*`, `git-v*`, `interpreter-v*`, `python-v*`, `binaries-v*`, `osv-v*`, `archive-v*`, `simple-v*` or `flat-index-v*` in the root, and logs a warning.
 - The chore skips the night when uv holds the cache lock. A long-running uv process, such as a `uvx` MCP server, blocks the cleanup for as long as it runs.
 - An archive that no symlink points to goes after 14 days. Other entries go after 2 days without use.
 - The chore keeps every archive when it finds the symlink link mode.
   It reads `UV_LINK_MODE`, and `link-mode` or `[pip] link-mode` in each `uv.toml` that uv reads at the user and system level.
 - The chore cannot see a `uv.toml` or a `pyproject.toml` with `[tool.uv]` in the working directory of uv or a parent directory, such as `~/uv.toml`. It also cannot see the `--link-mode` flag.
   Such a setting can break an environment outside the cache after the cleanup.
-- The chore assumes the symlink link mode when it cannot read or parse a `uv.toml` that uv uses. Like uv, it skips a user `uv.toml` that it has no permission to read.
+- The chore assumes the symlink link mode when it cannot read or parse a `uv.toml` that uv uses. It also does this for a `uv.toml` that is larger than 64 KiB. Like uv, it skips a user `uv.toml` that it has no permission to read.
   A relative `UV_CONFIG_FILE` also causes this assumption. A relative `XDG_CONFIG_DIRS` entry causes it only before the first entry with a `uv/uv.toml` file. The chore logs a warning for each assumption.
 - Put `UV_LINK_MODE` into the scheduler file. Also put `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `UV_CONFIG_FILE` there, each one that you set.
   The scheduler does not read the shell profile, and the chore reads these variables from its own environment.
@@ -211,8 +270,13 @@ The release commit and D differ only in the pin lines.
 ### jetbrains-monorepo
 
 - The chore reads the Bazel root only to find the checkouts. The `bazel` chore cleans the Bazel caches.
+- When the Bazel root is not a directory, the chore reports an error. It then skips only the search for new checkouts. It still cleans the remembered checkouts, because they are not inside the Bazel root.
 - The chore never touches `out/dev-data/*/config` and `out/dev-data/*/system/{LocalHistory,fileHistory,plugins,log}`.
+- The chore follows a symlink at the Bazel root, and at `monorepo-tools`, `analyzer`, `monorepo-bazelisk`, `java-cmd` or `Qodana` in `<cache>/JetBrains`.
 - The chore skips a symlinked `out`, `out/dev-run` or `out/dev-data`, and logs a warning. It also skips a symlinked product directory or `system` directory in `out/dev-data`, and logs one warning for each.
+- When the chore cannot look at a path of a checkout, for example `out` that you cannot search, it reports an error. The checkout stays in the list of remembered checkouts.
+- The system can fail to look up a path from `DO_NOT_BUILD_HERE` because the name is too long (`ENAMETOOLONG`) or has a symlink loop (`ELOOP`). Such a path names no checkout, and the chore logs a debug line. Any other failure to look up the path is an error.
+- The chore remembers the checkouts that it found in its state file. A checkout stays in the list while it has a real `out/dev-run` or `out/dev-data`, also when no Bazel entry names it any more.
 - The chore reads each `DO_NOT_BUILD_HERE` and tries to keep its atime.
   On Linux, the chore cannot open a file that you do not own without a change to the atime. For such a file, the atime can change.
   On macOS, the chore sets the atime back after the read. If it cannot, it logs a warning.
@@ -222,6 +286,7 @@ The release commit and D differ only in the pin lines.
 
 - The chore reads `~/.local/share/JetBrains` on macOS and on Linux. On macOS, it also reads `~/Library/Application Support/JetBrains`.
 - Each entry of `dotnet-cmd` and `TestTools` is one unit.
+- Each directory two levels below `BuildCache` is one unit. A file there is no unit.
 - A `Transient` entry three levels deep is one unit, for example `Transient/Rider/v251/ShellCaches`.
 - Each entry of `SolutionCaches` is a unit. So an open solution does not keep the caches of other solutions.
 - In each `NugetLocalRestore`, a package directory and its `<package>.LocalPackageMeta.v1.sexp` file are one unit. The chore deletes the file first. A lone file or a lone directory is a unit.
@@ -230,7 +295,7 @@ The release commit and D differ only in the pin lines.
   A file with one of these names is a unit when it is three levels deep. At one or two levels, the chore skips it, as it skips each file there.
 - A `NugetLocalRestore` is also the directory `NugetLocalRestore` in the directory `~` of the JetBrains directory. `~` is a directory name here, not your home directory.
 - The chore does not see a use through an APFS clone. .NET `File.Copy` can make such a clone.
-- The chore never follows a symlink. It logs one warning for each symlink at the JetBrains directory, at a directory that holds units, at a product or version directory of `Transient`, or at a `NugetLocalRestore` or `SolutionCaches` in `Transient`.
+- The chore follows a symlink at a JetBrains directory. It never follows another symlink. It logs one warning for each symlink at a directory that holds units, at a product or version directory of `Transient`, or at a `NugetLocalRestore` or `SolutionCaches` in `Transient`.
 
 ### npm
 
@@ -243,7 +308,7 @@ The release commit and D differ only in the pin lines.
 - A fresh index file can point to a content file that the chore deleted.
   The next npm command that uses this index file can fail once with the error `ENOENT`. It makes no request to the registry.
   The command after it gets the data from the registry again and works.
-- The chore skips a symlink at `_cacache`, `content-v2`, `index-v5` or `tmp`, and logs a warning.
+- The chore follows a symlink at `_cacache` and at the npm cache directory. It skips a symlink at `content-v2`, `index-v5` or `tmp`, and logs a warning.
 
 ### prek
 
@@ -268,7 +333,8 @@ The release commit and D differ only in the pin lines.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.
 - The chore skips the night when prek holds `<root>/.lock`. prek holds it while it clones a repository.
-- The chore skips a symlink at the root, at `repos`, `hooks`, `scratch`, `tools`, `cache`, `cache/uv` or `patches`, and logs a warning.
+- The chore follows a symlink at the root. A symlink in a hook venv that points into the archives counts as a reference, by the real path or by the path through the symlinked root.
+- The chore skips a symlink at `repos`, `hooks`, `scratch`, `tools`, `cache`, `cache/uv` or `patches`, and logs a warning.
   A symlink that is a unit is removed. The chore does not follow it.
 - A `PREK_HOME` that is not an absolute path is an error, after a leading `~` is expanded.
   The chore ignores an `XDG_CACHE_HOME` that is not absolute, as prek does.
@@ -279,7 +345,7 @@ The release commit and D differ only in the pin lines.
 - The chore never runs pre-commit.
 - Each `repo*` directory in the cache is one unit. A unit goes after 2 days without use.
   Before the chore deletes the directory, it deletes the rows of the directory from `db.db`.
-  pre-commit stores real paths, so the chore compares the real path of the directory.
+  pre-commit stores real paths. The chore compares the real path of the directory with the real path of each row, so a row that uses another spelling of the path also goes.
   The next pre-commit run clones the repository again.
 - The chore opens `db.db` for writing only. It never creates the file, and it never waits for the database.
   When another process holds the database, the chore keeps the directory for that night.
@@ -290,7 +356,7 @@ The release commit and D differ only in the pin lines.
 - A `patch*` file goes 90 days after its creation. It can hold your unstaged changes.
 - pre-commit takes `<root>/.lock` to create `db.db` and to install a repository. It does not take the lock to run a hook.
   The chore skips the night when pre-commit holds the lock. The in-use check protects a running hook.
-- The chore skips a symlink at the root, and logs a warning. Set `root` to the real directory.
+- The chore follows a symlink at the root.
   A `repo*` directory or a `patch*` file that is a symlink is not a unit. The chore skips it and logs a warning.
 - A cache path that is not absolute is an error. An empty `PRE_COMMIT_HOME` or `XDG_CACHE_HOME` counts as not set.
 - The scheduler does not read the shell profile. Set `root` when only the profile sets `PRE_COMMIT_HOME`.
@@ -300,7 +366,7 @@ The release commit and D differ only in the pin lines.
 - The chore runs `RUSTC_BOOTSTRAP=1 cargo -Zgc clean gc --max-download-age=2days`. In a dry run, it adds `--dry-run`.
   `cargo clean gc` is an unstable command, and `RUSTC_BOOTSTRAP=1` lets a stable cargo run it.
   cargo owns its cache and its database. It decides what it deletes.
-- The cargo home is `$CARGO_HOME`, else `~/.cargo`. An empty `CARGO_HOME` counts as not set. A path that is not absolute is an error.
+- The cargo home is `$CARGO_HOME`, else `~/.cargo`. An empty `CARGO_HOME` counts as not set. A path that is not absolute is an error. The chore follows a symlink at the cargo home.
 - When the cargo home does not exist, the chore does nothing and logs `not present: <path>`. cargo would create the home.
 - In a dry run, cargo creates its database `.global-cache` and its lock files `.package-cache` and `.package-cache-mutate` when they are missing.
   So a dry run does nothing when one of them is missing, and logs `not present: <path>`. A real run makes them, and the next dry run works.
@@ -320,7 +386,7 @@ The release commit and D differ only in the pin lines.
   Homebrew downloads with `curl --remote-time`, so the mtime of a file can be the time of the server.
   The chore uses the newer of the mtime and the ctime, as Homebrew does.
 - The chore never touches anything outside `<brew --cache>/downloads`.
-- The chore skips a symlink at the cache or at `downloads`, and logs a warning. A symlink inside `downloads` is a unit. The chore removes it and does not follow it.
+- The chore follows a symlink at the cache. It skips a symlink at `downloads`, and logs a warning. A symlink inside `downloads` is a unit. The chore removes it and does not follow it.
 
 ### rustup
 
@@ -347,7 +413,7 @@ The release commit and D differ only in the pin lines.
   When `rustup default` fails in another way, or names a toolchain without a directory, the chore deletes nothing and reports an error.
 - When no trash directory is on the file system of the toolchain, the chore keeps the toolchain. A delete in place can leave a half toolchain.
   The chore has already deleted its hash file. rustup handles a toolchain without a hash file.
-- The chore skips a symlink at `root`, `toolchains` or `update-hashes`, and logs a warning.
+- The chore follows a symlink at `root`. It skips a symlink at `toolchains` or `update-hashes`, and logs a warning.
   With a symlinked `update-hashes`, it keeps every toolchain.
 - The scheduler does not read the shell profile. Set `root` when only the profile sets `RUSTUP_HOME`.
 
@@ -365,7 +431,7 @@ The release commit and D differ only in the pin lines.
   An empty or relative value is an error. The chore does not read `HF_HOME` when both are set.
 - With `root`, the hub is `root/hub` and the xet cache is `root/xet`. No variable counts.
 - The scheduler does not read the shell profile, so the chore does not see a variable that only the profile sets. Set `root` for `HF_HOME`.
-- The chore skips a symlink at `HF_HOME`, at the hub or at the xet cache, and logs a warning. A symlink that is a unit is removed. The chore does not follow it.
+- The chore follows a symlink at `HF_HOME`, at the hub and at the xet cache. A symlink that is a unit is removed. The chore does not follow it.
 
 ### bazelisk
 
@@ -383,16 +449,18 @@ The release commit and D differ only in the pin lines.
   The environment wins for the same variable. A variable of the file for your OS wins over `BAZELISK_HOME` of the environment.
   The chore logs a warning and uses the default when it cannot read the file, or when the file is larger than 1 MiB.
 - The chore does not read the `.bazeliskrc` of a workspace. It cannot find it without a scan. Set `root` when a workspace `.bazeliskrc` sets `BAZELISK_HOME`.
-- The chore skips a symlink at the root, at `downloads` or at a directory of level one, and logs a warning. A symlink two levels deep is a unit. The chore removes it and does not follow it.
+- The chore follows a symlink at the root. It skips a symlink at `downloads` or at a directory of level one, and logs a warning. A symlink two levels deep is a unit. The chore removes it and does not follow it.
 
 ### diffoci
 
-- The whole root is one unit. The root is a containerd content store with a metadata database: `blobs`, `labels`, `ingest` and `diffoci.db`.
-  The database names the blobs, so no smaller unit is safe. The root goes after 2 days without use.
+- All entries of the root are one unit. The root is a containerd content store with a metadata database: `blobs`, `labels`, `ingest` and `diffoci.db`.
+  The database names the blobs, so no entry is safe alone. The entries go together after 2 days without use of any entry. The root directory stays.
+  An empty root has no unit.
 - The chore finds the root as diffoci 0.1.8 does: `$DIFFOCI_LOCAL_CACHE`, else `diffoci` in the Go user cache directory for a user, and `/var/cache/diffoci` for root.
   diffoci takes `DIFFOCI_LOCAL_CACHE` as it is. An empty or relative value is an error.
   On Linux, a relative `XDG_CACHE_HOME` makes the user cache directory fail. diffoci then uses `/var/cache/diffoci`, and so does the chore.
-- The chore skips a symlink at the root, and logs a warning.
+- The chore follows a symlink at the root. The entries of the directory that the symlink names are the unit. The symlink and the directory stay, so diffoci can make its files again.
+- When the chore cannot read an entry of the root, it reports an error and logs a warning. It deletes nothing that night, because a store without one entry is not whole.
 
 ### cargo-xwin
 
@@ -402,7 +470,7 @@ The release commit and D differ only in the pin lines.
   The user cache directory is `~/Library/Caches` on macOS. On Linux it is an absolute `$XDG_CACHE_HOME`, else `~/.cache`.
   An empty or relative `XWIN_CACHE_DIR` is an error.
 - The chore removes a tool symlink as a link. It does not follow the link, so the tool binary stays.
-- The chore skips a symlink at the root, and logs a warning. cargo-xwin itself follows such a root.
+- The chore follows a symlink at the root, as cargo-xwin does.
 
 ### vscode-cpptools
 
@@ -414,4 +482,4 @@ The release commit and D differ only in the pin lines.
   On Linux it is `$XDG_CACHE_HOME/vscode-cpptools`, else `~/.cache/vscode-cpptools`. A relative `XDG_CACHE_HOME` is an error.
 - The extension has no environment variable for the path. The VS Code setting `C_Cpp.intelliSenseCachePath` sets it, and the chore does not read VS Code settings.
   Set `root` to the same path when you use that setting.
-- The chore skips a symlink at the root or at `ipch`, and logs a warning. A symlink in `ipch` is a unit. The chore removes it and does not follow it.
+- The chore follows a symlink at the root. It skips a symlink at `ipch`, and logs a warning. A symlink in `ipch` is a unit. The chore removes it and does not follow it.

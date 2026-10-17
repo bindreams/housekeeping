@@ -30,7 +30,7 @@ from pathlib import Path
 from housekeeping import TRACKED, log
 from housekeeping.files import read_foreign
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children
+from housekeeping.units import Unit, children, resolve_root
 
 
 def main() -> None:
@@ -45,6 +45,9 @@ def main() -> None:
         except ValueError as error:
             ctx.fail(f"bazelisk: {error}")
             finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
+        finish(ctx)
     reap(ctx, download_units(ctx, root), idle=TRACKED)
     finish(ctx)
 
@@ -146,7 +149,10 @@ def _shell_name(text: str) -> tuple[str, int]:
 
 
 def download_units(ctx: Context, root: Path) -> list[Unit]:
-    """The entries two levels below `root/downloads`, in each real directory of level one."""
+    """The entries two levels below `root/downloads`, in each real directory of level one.
+
+    `root` is resolved.
+    """
     errors = ctx.errors
     units: list[Unit] = []
     if (downloads := real_dir(ctx, root, "downloads")) is None:

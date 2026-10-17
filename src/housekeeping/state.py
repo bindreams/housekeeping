@@ -1,6 +1,7 @@
 """Per-chore state: when each unit was last seen in use. <state_dir>/<chore>.json."""
 
 import json
+import math
 import os
 import tempfile
 from contextlib import suppress
@@ -37,15 +38,27 @@ class State:
             return state
         units, extras = data.get("units", {}), data.get("extras", {})
         valid = isinstance(units, dict) and isinstance(extras, dict)
-        if not valid or not all(_is_time(time) for time in units.values()):
+        times: dict[str, float] = {}
+        for name, value in units.items() if valid else ():
+            time = _as_time(value)
+            if time is None:
+                valid = False
+                break
+            times[name] = time
+        if not valid:
             log.warning(f"state file {path} has an invalid shape, so it starts empty")
             return state
-        state._times = {name: float(time) for name, time in units.items()}
+        state._times = times
         state.extras = extras
         return state
 
-    def last_used(self, unit: Unit) -> float | None:
-        return self._times.get(key(unit))
+    def last_used(self, unit: Unit, now: float | None = None) -> float | None:
+        """The stored time. With `now`, a later stored time (a clock error) is cut to `now`."""
+        name = key(unit)
+        time = self._times.get(name)
+        if time is not None and now is not None and time > now:
+            time = self._times[name] = now  # record keeps the max, so the cut must be stored
+        return time
 
     def record(self, unit: Unit, t: float) -> None:
         """Keep the newest time. The unit is then seen, so save keeps it."""
@@ -80,5 +93,12 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _is_time(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+def _as_time(value: Any) -> float | None:
+    """The value as a finite float, or None. JSON allows ints too big for a float, and NaN."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None

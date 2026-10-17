@@ -16,12 +16,13 @@ def try_lock(path: Path, kind: Literal["flock", "fcntl"], *, create: bool = True
     """Yield False if another process holds the lock, else True. Never waits.
 
     A missing file yields True with `create=False`. With `create=True` the file is created
-    and locked. A missing parent directory yields True: no tool uses that cache yet.
+    and locked. A parent that is missing or is not a directory yields True: no tool uses
+    that cache.
     """
     flags = os.O_RDWR | (os.O_CREAT if create else 0)
     try:
         fd = os.open(path, flags, 0o644)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         fd = None
     if fd is None:
         yield True

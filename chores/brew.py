@@ -24,7 +24,7 @@ from pathlib import Path
 from housekeeping import UNTRACKED, log
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Unit, children
+from housekeeping.units import Unit, children, resolve_root
 
 
 def main() -> None:
@@ -36,6 +36,9 @@ def main() -> None:
         cache = cache_dir(tool("brew", ctx.section().get("executable")))
     except (ToolNotFound, ToolFailed, ValueError) as error:
         ctx.fail(f"brew: {error}")
+        finish(ctx)
+    cache = resolve_root(cache)
+    if not ctx.check_roots(cache):
         finish(ctx)
     units: list[Unit] = []
     if downloads := real_dir(ctx, cache, "downloads"):

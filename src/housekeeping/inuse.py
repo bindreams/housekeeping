@@ -27,7 +27,6 @@ _ESCAPES = {b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"\
 _BACKSLASH = re.compile(rb"\\(x[0-9a-fA-F]{2}|[bfnrt\\])")
 _CARET = re.compile(rb"\^([@-_?])")
 _CARET_AT = re.compile(rb"(?=\^[@-_?])")
-_MAX_CARET_COMBINATIONS = 16
 TRUNCATED_NAME_LENGTH = 768  # MAXPATHLEN (1024) minus 256, a maximum component and its slash
 
 
@@ -43,39 +42,76 @@ def _caret_byte(char: bytes) -> bytes:
     return b"\x7f" if char == b"?" else bytes([char[0] - 64])
 
 
-def _readings(raw: bytes, carets: str) -> list[bytes]:
-    """Read one name field. `carets` is "keep", "decode" or "branch" (try both)."""
-    done: list[bytes] = []
-    stack = [(0, b"")]
-    while stack:
-        i, out = stack.pop()
-        while i < len(raw):
-            if match := _BACKSLASH.match(raw, i):
-                out, i = out + _backslash_bytes(match[1]), match.end()
-            elif match := _CARET.match(raw, i):
-                decoded = (i + 2, out + _caret_byte(match[1]))
-                kept = (i + 1, out + b"^")  # lexing goes on at X, which may start an escape
-                if carets == "branch":
-                    stack.append(decoded)
-                i, out = decoded if carets == "decode" else kept
-            else:
-                out, i = out + raw[i : i + 1], i + 1
-        done.append(out)
-    return done
+def _steps(raw: bytes, i: int) -> list[tuple[bytes, int]]:
+    """The ways to read `raw` at `i`: pairs of the bytes that they make and the raw length used."""
+    if match := _BACKSLASH.match(raw, i):
+        return [(_backslash_bytes(match[1]), match.end() - i)]
+    if match := _CARET.match(raw, i):
+        # A kept caret goes on at X, which may start an escape.
+        return [(_caret_byte(match[1]), 2), (b"^", 1)]
+    return [(raw[i : i + 1], 1)]
+
+
+def _one_reading(raw: bytes, decode_carets: bool) -> bytes:
+    """Read `raw` with each `^X` decoded, or each kept."""
+    out, i = b"", 0
+    while i < len(raw):
+        piece, step = _steps(raw, i)[0 if decode_carets else -1]
+        out, i = out + piece, i + step
+    return out
+
+
+def _reads_as(raw: bytes, name: bytes) -> bool:
+    """True when some reading of `raw` makes `name`. The search is by position, not by reading."""
+    reach: list[set[int]] = [set() for _ in range(len(raw) + 1)]
+    reach[0].add(0)
+    for i in range(len(raw)):
+        for j in reach[i]:
+            for piece, step in _steps(raw, i):
+                if name.startswith(piece, j):
+                    reach[i + step].add(j + len(piece))
+    return len(name) in reach[len(raw)]
+
+
+def _entries(directory: bytes) -> list[bytes] | None:
+    """The names in the directory. None when it is missing or not a directory."""
+    try:
+        return os.listdir(directory or b"/")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        shown = directory.decode("utf-8", errors="replace")
+        raise InUseUnknown(f"Cannot list {shown} to read a name from lsof: {error}") from error
 
 
 def _lsof_names(raw: bytes) -> set[str]:
     """Candidate names for one lsof name field.
 
-    lsof escapes `\\`, so a backslash escape always decodes. It does not escape `^`,
-    so each `^X` may be a control byte or a literal. Every reading is a candidate: a
-    surplus candidate only keeps a unit. Past the cap, only all-kept and all-decoded.
+    lsof escapes `\\`, so a backslash escape always decodes. It does not escape `^`, so
+    each `^X` may be a control byte or a literal. The readings of a component that has such
+    a `^X` are the names in the directory that it can make. A surplus candidate only keeps
+    a unit, and a name that does not exist is kept as read with every `^X` kept and with
+    every `^X` decoded, after the directories above it that do exist.
     """
-    if 2 ** len(_CARET_AT.findall(raw)) <= _MAX_CARET_COMBINATIONS:
-        candidates = _readings(raw, "branch")
-    else:
-        candidates = _readings(raw, "keep") + _readings(raw, "decode")
-    return {c.decode("utf-8", errors="surrogateescape") for c in candidates}
+    parts = raw.split(b"/")  # a name starts with "/", and "^X" is never "/"
+    prefixes, dead = [b""], []  # the readings so far; the (reading, parts left) that do not exist
+    for index, part in enumerate(parts[1:], start=1):
+        if not _CARET_AT.search(part):
+            prefixes = [prefix + b"/" + _one_reading(part, False) for prefix in prefixes]
+            continue
+        found = []
+        for prefix in prefixes:
+            entries = _entries(prefix)
+            matches = [e for e in entries or () if _reads_as(part, e)]
+            found += [prefix + b"/" + e for e in matches]
+            if not matches:
+                dead.append((prefix, index))
+        prefixes = found
+    names = list(prefixes)
+    for prefix, index in dead:
+        rest = b"/" + b"/".join(parts[index:])
+        names += [prefix + _one_reading(rest, decode) for decode in (False, True)]
+    return {name.decode("utf-8", errors="surrogateescape") for name in names}
 
 
 def _is_cut_candidate(candidates: set[str]) -> bool:
@@ -132,7 +168,9 @@ def _lsof_paths() -> tuple[set[str], set[int]]:
     env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
     cmd = [_LSOF, "-b", "-w", "-n", "-P", "-F", _LSOF_FIELDS, "-u", str(os.getuid())]
     try:
-        out = subprocess.run(cmd, capture_output=True, env=env, check=False).stdout
+        out = subprocess.run(
+            cmd, capture_output=True, env=env, check=False, stdin=subprocess.DEVNULL
+        ).stdout
     except OSError as error:
         raise InUseUnknown(f"Cannot run lsof: {error}") from error
     names: set[str] = set()

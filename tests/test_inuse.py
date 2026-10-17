@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import conftest
 import psutil
 import pytest
 
@@ -738,6 +739,13 @@ def test_lsof_exit_code_ignored_and_names_filtered(tmp_path, monkeypatch):
     assert inuse._lsof_paths()[0] == {"/a/b"}
 
 
+def test_lsof_does_not_inherit_stdin(tmp_path, monkeypatch):
+    body = f"printf 'p{os.getpid()}\\nn/%s\\n' \"$(cat)\""
+    monkeypatch.setattr(inuse, "_LSOF", str(fake_lsof(tmp_path, body)))
+    with conftest.stdin_with(b"from-the-parent"):
+        assert "/from-the-parent" not in inuse._lsof_paths()[0]
+
+
 def test_lsof_gets_utf8_locale(tmp_path, monkeypatch):
     body = f"printf 'p{os.getpid()}\\nn/%s\\n' \"$LC_ALL\""
     monkeypatch.setattr(inuse, "_LSOF", str(fake_lsof(tmp_path, body)))
@@ -785,20 +793,65 @@ def test_lsof_mixed_caret_and_backslash_name(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("raw", "true_name"),
     [
-        (r"/a^\tb", "/a^\tb"),  # `^`, TAB: a kept caret must not swallow the backslash
-        (r"/a^\\b", "/a^\\b"),  # `^`, `\`, `b`
-        (r"/a^^Ab", "/a^\x01b"),  # `^`, 0x01: a kept caret must not swallow the next caret
+        (r"a^\tb", "a^\tb"),  # `^`, TAB: a kept caret must not swallow the backslash
+        (r"a^\\b", "a^\\b"),  # `^`, `\`, `b`
+        (r"a^^Ab", "a^\x01b"),  # `^`, 0x01: a kept caret must not swallow the next caret
     ],
 )
 def test_lsof_kept_caret_lexes_the_next_character_again(tmp_path, monkeypatch, raw, true_name):
-    assert true_name in lsof_names(tmp_path, monkeypatch, raw)
+    (tmp_path / true_name).write_text("x")
+    assert str(tmp_path / true_name) in lsof_names(tmp_path, monkeypatch, f"{tmp_path}/{raw}")
 
 
-def test_lsof_many_carets_give_only_all_kept_and_all_decoded(tmp_path, monkeypatch):
-    raw = "/" + "^A" * 5 + r"\t"
-    kept, decoded = "/" + "^A" * 5 + "\t", "/" + "\x01" * 5 + "\t"
+def test_lsof_many_carets_in_a_name_that_does_not_exist_give_kept_and_decoded(
+    tmp_path, monkeypatch
+):
+    raw = "/nowhere/" + "^A" * 5 + r"\t"
+    kept, decoded = "/nowhere/" + "^A" * 5 + "\t", "/nowhere/" + "\x01" * 5 + "\t"
     assert lsof_names(tmp_path, monkeypatch, raw) == {kept, decoded}
-    assert len(lsof_names(tmp_path, monkeypatch, "/" + "^A" * 4)) == 16
+    assert lsof_names(tmp_path, monkeypatch, "/nowhere/" + "^A" * 4) == {
+        "/nowhere/" + "^A" * 4,
+        "/nowhere/" + "\x01" * 4,
+    }
+
+
+@pytest.mark.parametrize("pairs", [4, 20])
+def test_lsof_name_with_many_carets_is_found_by_its_mixed_reading(tmp_path, monkeypatch, pairs):
+    target = tmp_path / ("^A\x01" * pairs)  # lsof prints "^A" for a literal "^A" and for \x01
+    target.write_text("x")
+    names = lsof_names(tmp_path, monkeypatch, f"{tmp_path}/" + "^A^A" * pairs)
+    assert str(target) in names
+
+
+def test_lsof_mixed_readings_are_found_in_every_component(tmp_path, monkeypatch):
+    unit = tmp_path / ("^A\x01" * 4)
+    target = unit / ("^B\x02" * 4)
+    unit.mkdir()
+    target.write_text("x")
+    raw = f"{tmp_path}/" + "^A^A" * 4 + "/" + "^B^B" * 4
+    assert str(target) in lsof_names(tmp_path, monkeypatch, raw)
+
+
+def test_lsof_deleted_file_in_a_directory_with_a_mixed_reading_keeps_the_directory(
+    tmp_path, monkeypatch
+):
+    unit = tmp_path / ("^A\x01" * 4)
+    unit.mkdir()
+    names = lsof_names(tmp_path, monkeypatch, f"{tmp_path}/" + "^A^A" * 4 + "/gone^Ab")
+    assert any(unit in Path(name).parents for name in names)
+
+
+def test_lsof_name_under_a_directory_that_cannot_be_listed_makes_the_check_unknown(
+    tmp_path, monkeypatch
+):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o100)
+    try:
+        with pytest.raises(InUseUnknown):
+            lsof_names(tmp_path, monkeypatch, f"{locked}/a^Ab")
+    finally:
+        locked.chmod(0o755)
 
 
 @pytest.mark.macos

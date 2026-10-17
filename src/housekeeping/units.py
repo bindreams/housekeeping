@@ -9,6 +9,8 @@ from pathlib import Path
 
 from housekeeping import log
 
+_warned: set[Path] = set()  # symlinks already reported in this run
+
 
 @dataclass(frozen=True)
 class Group:
@@ -40,6 +42,18 @@ def members(unit: Unit) -> tuple[Path, ...]:
     return ()
 
 
+def resolve_root(root: Path) -> Path:
+    """The real path of a cache root. A chore resolves each root once and works below the result.
+
+    A root that is a symlink gets one debug line. A missing path, or a symlink that dangles,
+    resolves as far as it can, so the chore sees a missing root.
+    """
+    resolved = Path(os.path.realpath(root))
+    if os.path.islink(root):
+        log.debug(f"{root} resolves to {resolved}")
+    return resolved
+
+
 def children(
     root: Path,
     *,
@@ -61,6 +75,7 @@ def at_depth(
     """The entries `depth` levels below the root, sorted.
 
     The walk uses lstat and never enters a symlink. A symlink at the target depth is a unit.
+    Any other symlink is skipped, with one warning per path and run.
     `skip` holds fnmatch patterns for names, matched at every level that the walk enters.
     With `dirs_only`, only real directories count as units.
     A missing root gives []. Another OSError skips that subtree, is logged, and goes to `errors`.
@@ -102,8 +117,16 @@ class _Walk:
             except OSError as error:
                 self.fail(error)
                 continue
-            if depth == 1:
+            if stat.S_ISLNK(mode) and (depth > 1 or self.dirs_only):
+                self.warn_skipped(top / entry.name)
+            elif depth == 1:
                 if not self.dirs_only or stat.S_ISDIR(mode):
                     self.found.append(top / entry.name)
             elif stat.S_ISDIR(mode):
                 self.visit(top / entry.name, depth - 1)
+
+    @staticmethod
+    def warn_skipped(path: Path) -> None:
+        if path not in _warned:
+            _warned.add(path)
+            log.warning(f"{path} is a symlink, so the chore skips it")

@@ -6,7 +6,7 @@ import os
 import stat
 import sys
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from housekeeping import log
@@ -18,6 +18,7 @@ _AT_SYMLINK_NOFOLLOW = 0x20
 MNT_NOATIME = 0x10000000
 _NS = 1_000_000_000
 _UNRESETTABLE = (errno.EPERM, errno.EACCES, errno.EROFS)
+_OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,7 @@ def look(path: Path, *, now: float, reset: bool) -> Seen:
     elif stat.S_ISREG(top.st_mode):
         walk.file_or_vanished(top, os.fspath(path), None)
     elif stat.S_ISDIR(top.st_mode):
-        walk.tree(os.fspath(path))
+        walk.tree(os.fspath(path), top)
     return Seen(walk.newest, walk.size, tracked, walk.unresettable)
 
 
@@ -96,6 +97,13 @@ def last_used(looks: Iterable[Seen], *, now: float) -> tuple[float | None, bool]
     return max((seen.last_used for seen in looks if seen.last_used is not None), default=None), True
 
 
+@dataclass
+class _Frame:
+    path: str
+    fd: int
+    pending: list[tuple[str, os.stat_result]] = field(default_factory=list)  # subdirs to enter
+
+
 class _Walk:
     def __init__(self, now: float, resets: bool) -> None:
         self.now = now
@@ -103,7 +111,6 @@ class _Walk:
         self.newest: float | None = None
         self.size = 0
         self.unresettable = False
-        self.top = ""
         self.hidden = False  # an entry of the current directory cannot be seen
 
     def note(self, *times: float) -> None:
@@ -111,64 +118,109 @@ class _Walk:
             if value <= self.now and (self.newest is None or value > self.newest):
                 self.newest = value
 
-    def tree(self, top: str) -> None:
-        """Walk relative to directory fds. A swapped-in symlink is never entered.
+    def tree(self, top: str, top_info: os.stat_result) -> None:
+        """Walk relative to directory fds, without recursion. A swapped-in symlink is never entered.
 
         A directory that cannot be read or searched counts by its own times, noted from
-        its parent. The walk skips its contents. The top directory must be readable and searchable.
+        its parent (for the top, from `top_info`). The walk skips its contents.
+        The walk closes the fd of a directory before it enters the directory's last
+        subdirectory, so a deep chain holds one fd.
         """
-        self.top = top
-        root = True
+        stack: list[_Frame] = []  # the directories that still have subdirectories to enter
         try:
-            for path, dirnames, filenames, fd in os.fwalk(
-                top, follow_symlinks=False, onerror=self.onerror
-            ):
-                info = os.fstat(fd)
-                self.note(info.st_mtime, info.st_ctime)
-                self.hidden = not self.searchable(fd, root)
-                if self.hidden:
-                    dirnames[:], filenames = [], []
-                dirnames[:] = [name for name in dirnames if self.real_dir(name, fd, root)]
-                for name in filenames:
-                    entry = self.entry(name, fd, root)
-                    if entry is not None and stat.S_ISREG(entry.st_mode):
-                        self.file_or_vanished(entry, name, fd)
-                if self.hidden:
-                    log.debug(f"{path} cannot be searched, so its contents are skipped")
-                root = False
-        except FileNotFoundError:
-            pass  # the unit vanished before the walk opened it
+            fd = self.open_dir(top, None, top_info)
+            if fd is None:
+                return
+            self.enter(stack, top, fd)
+            while stack:
+                frame = stack[-1]
+                if not frame.pending:
+                    stack.pop()
+                    os.close(frame.fd)
+                    continue
+                name, info = frame.pending.pop()
+                child = self.open_dir(name, frame.fd, info, frame.path)
+                if not frame.pending:
+                    stack.pop()
+                    os.close(frame.fd)
+                if child is not None:
+                    self.enter(stack, os.path.join(frame.path, name), child)
+        finally:
+            for frame in stack:
+                os.close(frame.fd)
+
+    def open_dir(
+        self, name: str, dir_fd: int | None, info: os.stat_result, parent: str | None = None
+    ) -> int | None:
+        """Open a directory that lstat found. None if it vanished, was swapped or is unreadable."""
+        try:
+            fd = os.open(name, _OPEN_DIR, dir_fd=dir_fd)
+        except PermissionError:
+            self.note(info.st_mtime, info.st_ctime)  # the parent did this, but the top has none
+            where = name if parent is None else os.path.join(parent, name)
+            log.debug(f"{where} cannot be read, so its contents are skipped")
+            return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            if error.errno == errno.ELOOP:  # swapped for a symlink
+                return None
+            raise
+        try:
+            now = os.fstat(fd)
+            if (now.st_dev, now.st_ino) != (info.st_dev, info.st_ino):
+                os.close(fd)  # swapped for another directory
+                return None
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def enter(self, stack: list["_Frame"], path: str, fd: int) -> None:
+        """Push the directory with its real subdirectories. Handle its files here."""
+        frame = _Frame(path, fd)
+        stack.append(frame)
+        info = os.fstat(fd)
+        self.note(info.st_mtime, info.st_ctime)
+        self.hidden = not self.searchable(fd)
+        if not self.hidden:
+            try:
+                with os.scandir(fd) as listing:
+                    names = [entry.name for entry in listing]
+            except (FileNotFoundError, PermissionError):
+                names = []
+                self.hidden = True
+            for name in names:
+                entry = self.entry(name, fd)
+                if entry is None:
+                    continue
+                if stat.S_ISDIR(entry.st_mode):
+                    self.note(entry.st_mtime, entry.st_ctime)
+                    frame.pending.append((name, entry))
+                elif stat.S_ISREG(entry.st_mode):
+                    self.file_or_vanished(entry, name, fd)
+        if self.hidden:
+            frame.pending.clear()
+            log.debug(f"{path} cannot be searched, so its contents are skipped")
 
     @staticmethod
-    def searchable(fd: int, root: bool) -> bool:
-        """Probe search permission. Without d_type, fwalk drops the entries that it cannot stat."""
+    def searchable(fd: int) -> bool:
+        """Probe search permission. Without it, lstat of an entry fails."""
         try:
             os.stat(".", dir_fd=fd, follow_symlinks=False)
         except PermissionError:
-            if root:
-                raise
             return False
         return True
 
-    def entry(self, name: str, dir_fd: int, root: bool) -> os.stat_result | None:
+    def entry(self, name: str, dir_fd: int) -> os.stat_result | None:
         """None for an entry that vanished, or that a directory without search permission hides."""
         try:
             return os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
             return None
         except PermissionError:
-            if root:
-                raise
             self.hidden = True
             return None
-
-    def real_dir(self, name: str, dir_fd: int, root: bool) -> bool:
-        """Note the times of a real directory here, where the parent fd is known."""
-        info = self.entry(name, dir_fd, root)
-        if info is None or not stat.S_ISDIR(info.st_mode):
-            return False
-        self.note(info.st_mtime, info.st_ctime)
-        return True
 
     def file_or_vanished(self, info: os.stat_result, name: str, dir_fd: int | None) -> None:
         try:
@@ -192,15 +244,6 @@ class _Walk:
             if exc.errno not in _UNRESETTABLE:
                 raise
             self.unresettable = True
-
-    def onerror(self, error: OSError) -> None:
-        """Ignore a vanished or an unreadable subdirectory. fwalk raises for the top itself."""
-        if isinstance(error, FileNotFoundError):
-            return
-        if isinstance(error, PermissionError):
-            log.debug(f"{error.filename} in {self.top} cannot be read, so its contents are skipped")
-            return
-        raise error
 
 
 def _resets_atime() -> bool:

@@ -9,6 +9,7 @@
 """Clean the uv cache. It never runs `uv cache prune`, which deletes every cached environment.
 
 Config keys: `root` (the cache directory, default `uv cache dir`) and `executable` (the uv binary).
+The default honours the user's `UV_CACHE_DIR`, which the runner passes as `HOUSEKEEPING_USER_UV_CACHE_DIR`.
 MIN_UV evidence: 0.12.23 waits for a held cache `.lock` in venv, pip install and run (tested).
 """
 
@@ -24,12 +25,13 @@ from pathlib import Path
 
 from housekeeping import TRACKED, UNTRACKED, log
 from housekeeping.evidence import Seen, last_used, look
+from housekeeping.files import read_foreign
 from housekeeping.inuse import canonical
 from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Group, Unit, at_depth, children, members
+from housekeeping.units import Group, Unit, at_depth, children, members, resolve_root
 
 MIN_UV = (0, 12, 23)
 _VERSION = re.compile(r"uv (\d+)\.(\d+)\.(\d+)(?: \(.*\))?")
@@ -46,14 +48,20 @@ def main() -> None:
     root = ctx.path("root", None)
     if ctx.errors:
         finish(ctx)
+    # The runner sets UV_CACHE_DIR to its private cache and passes the user's value separately.
     env = {name: value for name, value in os.environ.items() if name != "UV_CACHE_DIR"}
+    if (user := os.environ.get("HOUSEKEEPING_USER_UV_CACHE_DIR")) is not None:
+        env["UV_CACHE_DIR"] = user
     try:
         exe = tool("uv", ctx.section().get("executable"))
         check_version(run_tool(exe, "--version", env=env).stdout)
         if root is None:
-            root = Path(run_tool(exe, "cache", "dir", env=env).stdout.strip())
+            root = cache_dir(run_tool(exe, "cache", "dir", env=env).stdout)
     except (ToolNotFound, ToolFailed, ValueError) as error:
         ctx.fail(f"uv: {error}")
+        finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
         finish(ctx)
     with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
         if not free:
@@ -61,6 +69,14 @@ def main() -> None:
             finish(ctx)
         clean(ctx, root)
     finish(ctx)
+
+
+def cache_dir(output: str) -> Path:
+    """The path that `uv cache dir` printed. An empty or relative path would name the working directory."""
+    text = output.strip()
+    if not os.path.isabs(text) or "\0" in text:
+        raise ValueError(f"`uv cache dir` printed {text!r}, which is not an absolute path.")
+    return Path(text)
 
 
 def check_version(text: str) -> None:
@@ -77,17 +93,20 @@ SYSTEM_CONFIG_DIR = Path("/etc")
 DEFAULT_XDG_CONFIG_DIRS = "/etc/xdg"
 
 
-def _load(path: Path) -> dict:
-    """Parse a regular file. A FIFO or a device is never opened: a read of a FIFO can block."""
+MAX_CONFIG_BYTES = 65536  # a uv.toml is a few lines; a larger file is not one
+
+
+def _load(path: Path) -> dict | None:
+    """Parse a regular file. None means that `read_foreign` could not read it, and warned.
+
+    A FIFO or a device is never opened: a read of a FIFO can block.
+    """
     if not stat.S_ISREG(os.stat(path).st_mode):
         raise OSError("not a regular file")
-    fd = os.open(
-        path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
-    )  # a FIFO swapped in after the stat cannot block
-    with open(fd, encoding="utf-8-sig") as file:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("not a regular file")
-        return tomllib.loads(file.read())
+    text = read_foreign(path, MAX_CONFIG_BYTES)
+    if text is None:
+        return None
+    return tomllib.loads(text.removeprefix("\ufeff"))
 
 
 def _sets_symlink(path: Path, *, user: bool = False) -> bool:
@@ -95,6 +114,8 @@ def _sets_symlink(path: Path, *, user: bool = False) -> bool:
 
     uv skips a user file that it has no permission to read, so the chore skips it too.
     """
+    if user and not os.access(path, os.R_OK):
+        return False  # uv skips a user file that it may not read; `read_foreign` would warn
     try:
         data = _load(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -103,6 +124,8 @@ def _sets_symlink(path: Path, *, user: bool = False) -> bool:
         if user and isinstance(error, PermissionError):
             return False
         log.warning(f"{path} cannot be used, so the chore assumes the symlink link mode: {error}")
+        return True
+    if data is None:
         return True
     pip = data.get("pip")
     return data.get("link-mode") == "symlink" or (
@@ -171,12 +194,17 @@ class Cache:
         self.dirs: dict[str, list[Path]] = defaultdict(list)  # bucket pattern -> directories
         self.tmp: list[Path] = []
         self.doubts: list[str] = []
+        self._archives: list[Path] | None = None
 
     def scan_root(self) -> None:
-        real_dirs = set(children(self.root, dirs_only=True, errors=self.ctx.errors))
         patterns = ("environments-v*", "archive-v*", "git-v*", *_ENTRY_BUCKETS)
         patterns += (*_POINTER_BUCKETS, *_DEPTH_BUCKETS)
-        for path in children(self.root, errors=self.ctx.errors):
+        failed: list[str] = []
+        listed = children(self.root, errors=failed)
+        self.ctx.errors.extend(failed)
+        if failed:  # the walk cannot tell which entry it lost, and a lost bucket hides links
+            self.doubts.append(f"the listing of {self.root} failed: {failed[0]}")
+        for path in listed:
             name = path.name
             if name in _FILES:
                 continue
@@ -186,12 +214,34 @@ class Cache:
             pattern = next((p for p in patterns if fnmatch.fnmatchcase(name, p)), None)
             if pattern is None:
                 log.info(f"unknown uv cache entry {name}")
-            elif path in real_dirs:
+                continue
+            try:
+                mode = os.lstat(path).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                self.ctx.fail(f"{path}: {error}")
+                if pattern in _REFERENCING:
+                    self.doubts.append(f"{path} cannot be read")
+                continue
+            if stat.S_ISDIR(mode):
                 self.dirs[pattern].append(path)
             elif pattern in _REFERENCING:
                 self.doubts.append(f"{path} is not a directory")
+            elif stat.S_ISLNK(mode):
+                log.warning(f"{path} is a symlink, so the chore skips it")
             else:
                 log.info(f"unknown uv cache entry {name}")
+
+    def archives(self) -> list[Path]:
+        """The real directories in the `archive-v*` buckets. The buckets are listed once per run."""
+        if self._archives is None:
+            self._archives = [
+                archive
+                for bucket in self.dirs["archive-v*"]
+                for archive in children(bucket, dirs_only=True, errors=self.ctx.errors)
+            ]
+        return self._archives
 
     def archive_of(self, link: Path) -> Path | None:
         """The archive that the symlink points into. The link itself is never followed.
@@ -244,14 +294,10 @@ class Cache:
 
     def check_names(self, refs: dict[Path, list[Path]]) -> None:
         """A link may name an archive that the file system finds under another spelling."""
-        listed = {
-            archive
-            for bucket in self.dirs["archive-v*"]
-            for archive in children(bucket, errors=self.ctx.errors)
-        }
+        listed = set(self.archives())
         for archive in refs:
             if archive not in listed and os.path.lexists(archive):
-                raise _Doubt(f"{archive} exists, but no archive has exactly that name")
+                raise _Doubt(f"{archive} exists, but no archive directory has exactly that name")
 
     def references(self) -> dict[Path, list[Path]] | None:
         """Archive -> the symlinks that point to it. None if any doubt remains."""
@@ -369,13 +415,7 @@ def clean(ctx: Context, root: Path) -> None:
     if symlinks:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
-        orphans = [
-            archive
-            for bucket in cache.dirs["archive-v*"]
-            for archive in children(bucket, dirs_only=True, errors=ctx.errors)
-            if archive not in refs
-        ]
-        reap(ctx, orphans, age=UNTRACKED)
+        reap(ctx, [a for a in cache.archives() if a not in refs], age=UNTRACKED)
 
 
 def remove_empty(ctx: Context, directories: set[Path]) -> None:

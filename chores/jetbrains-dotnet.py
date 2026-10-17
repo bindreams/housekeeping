@@ -19,7 +19,7 @@ from pathlib import Path
 
 from housekeeping import TRACKED, log
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Group, Unit, at_depth, children
+from housekeeping.units import Group, Unit, at_depth, children, resolve_root
 
 _MARKER = ".LocalPackageMeta.v1.sexp"
 _FINE = ("NugetLocalRestore", "SolutionCaches")  # named in a Transient version directory
@@ -27,12 +27,17 @@ _FINE = ("NugetLocalRestore", "SolutionCaches")  # named in a Transient version 
 
 def main() -> None:
     ctx = Context.start("jetbrains-dotnet")
+    ctx.keys({})
     guard = Guard(ctx)
     home = Path.home()
-    units = tree_units(guard, home / ".local" / "share" / "JetBrains", local=(), tools=True)
+    trees = [(home / ".local" / "share" / "JetBrains", (), True)]
     if sys.platform == "darwin":
-        support = home / "Library" / "Application Support" / "JetBrains"
-        units += tree_units(guard, support, local=("Local",), tools=False)
+        trees.append((home / "Library" / "Application Support" / "JetBrains", ("Local",), False))
+    trees = [(resolve_root(path), local, tools) for path, local, tools in trees]
+    trees = [tree for tree in trees if ctx.check_roots(tree[0])]  # a bad root skips only itself
+    units: list[Unit] = []
+    for path, local, tools in trees:
+        units += tree_units(guard, path, local=local, tools=tools)
     reap(ctx, units, idle=TRACKED)
     finish(ctx)
 
@@ -81,7 +86,7 @@ class Guard:
 
 
 def tree_units(guard: Guard, jetbrains: Path, *, local: tuple[str, ...], tools: bool) -> list[Unit]:
-    """The units of one JetBrains tree. `local` is the directory part that holds Transient and `~`.
+    """The units of one resolved JetBrains tree. `local` is the directory part that holds Transient and `~`.
 
     `tools` says whether the tree has `dotnet-cmd` and `TestTools`.
     """

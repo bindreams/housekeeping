@@ -23,6 +23,8 @@ while one dangles (tested). The chore keeps each archive that a venv link or a p
 import fnmatch
 import os
 import stat
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, log
@@ -30,7 +32,7 @@ from housekeeping.inuse import canonical
 from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import at_depth, children
+from housekeeping.units import at_depth, children, resolve_root
 
 _BUCKETS = ("repos", "hooks", "scratch", "tools")
 _POINTER_BUCKETS = ("wheels-v*", "sdists-v*", "environments-v*")
@@ -44,7 +46,10 @@ def main() -> None:
         finish(ctx)
     if root is None:
         root = default_root(ctx)
-    if root is None or real_dir(ctx, root) is None:
+    if root is None:
+        finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root) or real_dir(ctx, root) is None:
         finish(ctx)
     with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
         if not free:
@@ -100,31 +105,37 @@ def clean_uv(ctx: Context, root: Path, uv: Path, gone: set) -> None:
             log.info("kept cache/uv: uv holds its cache lock")
             return
         gone |= set(reap(ctx, at_depth(uv, 2, skip={"archive-v*"}, errors=errors), idle=TRACKED))
-        refs = references(ctx, root, gone)
+        archives = cache(lambda: list_archives(ctx, uv))  # each directory is listed once
+        refs = references(ctx, root, archives, gone)
         if refs is None:
             return
-        orphans = [
-            archive
-            for bucket in archive_buckets(ctx, uv)
-            for archive in children(bucket, dirs_only=True, errors=errors)
-            if archive not in refs
-        ]
-        reap(ctx, orphans, age=UNTRACKED)
+        reap(ctx, [archive for archive in archives() if archive not in refs], age=UNTRACKED)
 
 
-def archive_buckets(ctx: Context, uv: Path) -> list[Path]:
-    """The real `archive-v*` directories. A symlink is no bucket."""
-    found = children(uv, dirs_only=True, errors=ctx.errors)
-    return [path for path in found if fnmatch.fnmatchcase(path.name, "archive-v*")]
+def list_archives(ctx: Context, uv: Path) -> list[Path]:
+    """The real directories in the real `archive-v*` buckets. A symlink is no bucket or archive."""
+    buckets = [
+        path
+        for path in children(uv, dirs_only=True, errors=ctx.errors)
+        if fnmatch.fnmatchcase(path.name, "archive-v*")
+    ]
+    return [
+        archive
+        for bucket in buckets
+        for archive in children(bucket, dirs_only=True, errors=ctx.errors)
+    ]
 
 
 class _Doubt(Exception):
     """The walk cannot be sure that it saw every reference."""
 
 
-def references(ctx: Context, root: Path, gone: set = frozenset()) -> set[Path] | None:
+def references(
+    ctx: Context, root: Path, archives: Callable[[], list[Path]], gone: set = frozenset()
+) -> set[Path] | None:
     """The archives that a symlink below `<root>/hooks` or a uv pointer names. None if in doubt.
 
+    `archives` lists the real archive directories. It is called only if the walk gets that far.
     The walk uses lstat and never enters a symlink. One warning says why it is in doubt.
     """
     uv = root / "cache" / "uv"
@@ -132,14 +143,10 @@ def references(ctx: Context, root: Path, gone: set = frozenset()) -> set[Path] |
         found = _walk_hooks(root / "hooks", uv, gone)
         for bucket in _pointer_buckets(uv):
             found |= _walk(bucket, uv, gone, strict=True)
-        listed = {
-            archive
-            for bucket in archive_buckets(ctx, uv)
-            for archive in children(bucket, errors=ctx.errors)
-        }
+        listed = set(archives())
         for archive in found - listed:  # a file system can find a link target under another name
             if os.path.lexists(archive):
-                raise _Doubt(f"{archive} exists, but no archive has exactly that name")
+                raise _Doubt(f"{archive} exists, but no archive directory has exactly that name")
     except _Doubt as doubt:
         log.warning(f"prek: the archive references are unknown, so no archive goes: {doubt}")
         return None

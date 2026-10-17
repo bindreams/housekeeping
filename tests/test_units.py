@@ -1,6 +1,6 @@
 import pytest
 
-from housekeeping.units import Group, at_depth, children, key
+from housekeeping.units import Group, at_depth, children, key, resolve_root
 
 
 def make(root, *names):
@@ -44,6 +44,45 @@ def test_unit_discovery_never_descends_through_symlink(tmp_path):
     assert at_depth(deep, 2, dirs_only=True) == []
 
 
+def test_symlink_above_the_target_depth_is_warned_once_per_run(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    make(outside, "inner/")
+    root = tmp_path / "root"
+    make(root, "real/inner/")
+    (root / "link").symlink_to(outside)
+    at_depth(root, 2)
+    at_depth(root, 2, dirs_only=True)
+    err = capsys.readouterr().err
+    assert err.count(f"WARNING: {root / 'link'} is a symlink, so the chore skips it") == 1
+    assert err.count(" is a symlink") == 1
+
+
+def test_symlink_dropped_by_dirs_only_is_warned(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    make(outside, "inner/")
+    root = tmp_path / "root"
+    make(root, "real/", "file")
+    (root / "dirlink").symlink_to(outside)
+    (root / "filelink").symlink_to(root / "file")
+    assert children(root, dirs_only=True) == [root / "real"]
+    err = capsys.readouterr().err
+    assert f"{root / 'dirlink'} is a symlink, so the chore skips it" in err
+    assert f"{root / 'filelink'} is a symlink, so the chore skips it" in err
+    assert err.count(" is a symlink") == 2
+
+
+def test_symlink_unit_and_skipped_name_give_no_warning(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    make(outside, "inner/")
+    root = tmp_path / "root"
+    make(root, "real/")
+    (root / "link").symlink_to(outside)
+    (root / "skipme").symlink_to(outside)
+    assert children(root, skip=["skipme"]) == [root / "link", root / "real"]
+    assert at_depth(root, 2, skip=["link", "skipme"]) == []
+    assert capsys.readouterr().err == ""
+
+
 def test_missing_root_gives_no_units(tmp_path):
     assert children(tmp_path / "none") == []
     assert at_depth(tmp_path / "none", 3) == []
@@ -76,3 +115,36 @@ def test_unreadable_subdirectory_is_reported_and_skipped(tmp_path, capsys):
     assert len(errors) == 1 and "shut" in errors[0]
     assert "ERROR" in capsys.readouterr().err
     assert at_depth(root, 2) == [root / "open" / "pkg", root / "shut" / "pkg"]
+
+
+def test_resolve_root_follows_a_symlink_and_logs_one_debug_line(tmp_path, capsys):
+    real = tmp_path / "real"
+    real.mkdir()
+    middle = tmp_path / "middle"
+    middle.symlink_to(real)
+    link = tmp_path / "link"
+    link.symlink_to(middle)
+    assert resolve_root(link) == real
+    assert capsys.readouterr().err == f"DEBUG: {link} resolves to {real}\n"
+
+
+def test_resolve_root_of_a_real_directory_or_a_missing_path_is_silent(tmp_path, capsys):
+    real = tmp_path / "real"
+    real.mkdir()
+    assert resolve_root(real) == real
+    assert resolve_root(tmp_path / "missing") == tmp_path / "missing"
+    assert capsys.readouterr().err == ""
+
+
+def test_resolve_root_of_a_dangling_symlink_is_its_missing_target(tmp_path, capsys):
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "gone")
+    assert resolve_root(link) == tmp_path / "gone"
+    assert capsys.readouterr().err == f"DEBUG: {link} resolves to {tmp_path / 'gone'}\n"
+
+
+def test_resolve_root_resolves_a_symlink_in_the_parent_without_a_log(tmp_path, capsys):
+    (tmp_path / "real" / "cache").mkdir(parents=True)
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    assert resolve_root(tmp_path / "alias" / "cache") == tmp_path / "real" / "cache"
+    assert capsys.readouterr().err == ""

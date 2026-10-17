@@ -25,11 +25,12 @@ The chore never touches `xet/logs` or anything else in HF_HOME, such as `token`,
 import fnmatch
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 from housekeeping import TRACKED, log
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children
+from housekeeping.units import Unit, children, resolve_root
 
 _HUB_KINDS = ("models--*", "datasets--*", "spaces--*")
 
@@ -41,10 +42,13 @@ def main() -> None:
     if ctx.errors:
         finish(ctx)
     try:
-        hub, xet = cache_dirs(root)
+        hub, xet = cache_dirs(root, ctx.check_roots)
     except ValueError as error:
         ctx.fail(f"huggingface: {error}")
         finish(ctx)
+    # A bad root skips only itself: its error is reported, and the other root is cleaned.
+    hub = hub if hub is not None and ctx.check_roots(hub) else None
+    xet = xet if xet is not None and ctx.check_roots(xet) else None
     reap(ctx, cache_units(ctx, hub, xet), idle=TRACKED)
     finish(ctx)
 
@@ -58,30 +62,34 @@ def default_root() -> Path:
     return Path(value)
 
 
-Chain = tuple[Path, ...]
+def cache_dirs(
+    root: Path | None, home_ok: Callable[[Path], bool] = lambda home: True
+) -> tuple[Path | None, Path | None]:
+    """The hub and the xet cache, each resolved as a root of its own.
 
-
-def cache_dirs(root: Path | None) -> tuple[Chain, Chain]:
-    """The hub and the xet cache, each as a chain: the directories that must be real, then itself.
-
-    A directory below HF_HOME has HF_HOME in front. HF_HOME is not read when both are set apart.
+    A directory below HF_HOME is resolved after HF_HOME. HF_HOME is not read when both are set apart.
+    `home_ok` gets the resolved HF_HOME once, when a directory is below it. If it says False,
+    each directory below HF_HOME is None. A ValueError names a relative path.
     """
-    if root is not None:
-        return (root, root / "hub"), (root, root / "xet")
     home: Path | None = None
+    home_good = True
 
-    def below_home(name: str) -> Chain:
-        nonlocal home
-        home = home or default_root()
-        return home, home / name
+    def below_home(name: str) -> Path | None:
+        nonlocal home, home_good
+        if home is None:
+            home = resolve_root(root if root is not None else default_root())
+            home_good = home_ok(home)
+        return resolve_root(home / name) if home_good else None
 
     hub_name = next((n for n in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE") if n in os.environ), None)
-    if hub_name is None:
-        hub = below_home("hub")
+    if root is None and hub_name is not None:
+        hub = resolve_root(
+            absolute(hub_name, os.path.expandvars(os.path.expanduser(os.environ[hub_name])))
+        )
     else:
-        hub = (absolute(hub_name, os.path.expandvars(os.path.expanduser(os.environ[hub_name]))),)
-    if "HF_XET_CACHE" in os.environ:
-        xet = (absolute("HF_XET_CACHE", os.environ["HF_XET_CACHE"]),)
+        hub = below_home("hub")
+    if root is None and "HF_XET_CACHE" in os.environ:
+        xet = resolve_root(absolute("HF_XET_CACHE", os.environ["HF_XET_CACHE"]))
     else:
         xet = below_home("xet")
     return hub, xet
@@ -93,30 +101,29 @@ def absolute(name: str, value: str) -> Path:
     return Path(value)
 
 
-def cache_units(ctx: Context, hub: Chain, xet: Chain) -> list[Unit]:
-    """The kind directories of the hub and the entries of the xet cache, except `logs`."""
+def cache_units(ctx: Context, hub: Path | None, xet: Path | None) -> list[Unit]:
+    """The kind directories of the hub and the entries of the xet cache, except `logs`.
+
+    A directory that is None is skipped.
+    """
     errors = ctx.errors
     units: list[Unit] = []
     checked: dict[Path, bool] = {}
-    if real_chain(ctx, hub, checked):
-        units += [
-            path
-            for path in children(hub[-1], errors=errors)
-            if any(fnmatch.fnmatchcase(path.name, kind) for kind in _HUB_KINDS)
-        ]
-    if real_chain(ctx, xet, checked):
-        units += children(xet[-1], skip={"logs"}, errors=errors)
-    return units
 
-
-def real_chain(ctx: Context, chain: Chain, checked: dict[Path, bool]) -> bool:
-    """True if each path of the chain is a real directory. `checked` keeps one warning per path."""
-    for path in chain:
+    def real(path: Path) -> bool:  # `checked` keeps one warning per path
         if path not in checked:
             checked[path] = real_dir(ctx, path)
-        if not checked[path]:
-            return False
-    return True
+        return checked[path]
+
+    if hub is not None and real(hub):
+        units += [
+            path
+            for path in children(hub, errors=errors)
+            if any(fnmatch.fnmatchcase(path.name, kind) for kind in _HUB_KINDS)
+        ]
+    if xet is not None and real(xet):
+        units += children(xet, skip={"logs"}, errors=errors)
+    return units
 
 
 def real_dir(ctx: Context, path: Path) -> bool:

@@ -132,8 +132,21 @@ def test_cargo_dangling_home_symlink_is_not_present(home, tmp_path, now):
     link.symlink_to(tmp_path / "gone")
     result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": str(link)})
     assert result.returncode == 0, result.stderr
-    assert f"not present: {link}" in result.stderr
+    assert f"not present: {tmp_path / 'gone'}" in result.stderr
     assert calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("dry", [False, True], ids=["real", "dry"])
+def test_cargo_symlinked_home_is_followed(home, tmp_path, now, dry):
+    real = seed(tmp_path / "real-cargo-home")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    env = {"CARGO_HOME": str(link), **({"HOUSEKEEPING_DRY_RUN": "1"} if dry else {})}
+    result = chore(home, now, exe=fake_cargo(tmp_path), env=env)
+    assert result.returncode == 0, result.stderr
+    assert calls(tmp_path) == ARGS + (["--dry-run"] if dry else [])
+    assert f"{link} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
 
 
 @pytest.mark.parametrize("present", [False, True])

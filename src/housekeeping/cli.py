@@ -1,12 +1,14 @@
 """The nightly runner: housekeeping run [--dry-run] [--chore NAME]."""
 
 import argparse
+import errno
 import logging
 import math
 import os
 import resource
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from housekeeping import chores, mode, pins
@@ -69,11 +71,24 @@ def _timeout() -> tuple[float, str | None]:
 
 def _run(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> int:
     state = state_dir()
-    if not dry:
-        state.mkdir(parents=True, exist_ok=True)
-        if config.log_path is not None:
-            config.log_path.parent.mkdir(parents=True, exist_ok=True)
-    with try_lock(state / "run.lock", "flock", create=not dry) as acquired:
+    try:
+        if not dry:
+            state.mkdir(parents=True, exist_ok=True)
+        elif state.exists() and not state.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(state))
+    except OSError as error:
+        print(
+            f"ERROR: cannot use the state directory {state}: {error.strerror or error}",
+            file=sys.stderr,
+        )
+        return 1
+    with ExitStack() as stack:
+        try:
+            acquired = stack.enter_context(try_lock(state / "run.lock", "flock", create=not dry))
+        except OSError as error:
+            lock = state / "run.lock"
+            print(f"ERROR: cannot lock {lock}: {error.strerror or error}", file=sys.stderr)
+            return 1
         if not acquired:
             print("another run is in progress", file=sys.stderr)
             return 1
@@ -92,21 +107,32 @@ def _locked(config: Config, notes: list[Note], *, dry: bool, only: str | None) -
         rotation_failed = False
     if dry and log_path is not None and not log_path.exists():
         log_path = None  # a dry run creates no file
-    logger, handler = _logger(log_path)
+    try:
+        logger, handler = _logger(log_path, create=not dry)
+        open_error = None
+    except OSError as error:
+        open_error = f"cannot open the log {log_path}: {error.strerror or error}"
+        logger, handler = _logger(None, create=False)
     out = handler.stream.fileno() if isinstance(handler, logging.FileHandler) else _STDERR
     try:
+        if open_error:
+            logger.error(f"{open_error}. The log goes to stderr.")
         for level, message in notes:
             getattr(logger, level)(message)
         failed = _work(config, logger, state_file, out, dry=dry, only=only)
     finally:
         handler.close()
-    return 1 if failed or rotation_failed else 0
+    return 1 if failed or rotation_failed or open_error else 0
 
 
-def _logger(path: Path | None) -> tuple[logging.Logger, logging.Handler]:
-    handler = (
-        logging.FileHandler(path, encoding="utf-8") if path else logging.StreamHandler(sys.stderr)
-    )
+def _logger(path: Path | None, *, create: bool) -> tuple[logging.Logger, logging.Handler]:
+    """Log to the file, or to stderr without a path. Raise OSError when the file cannot open."""
+    if path is None:
+        handler = logging.StreamHandler(sys.stderr)
+    else:
+        if create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s: %(message)s"))
     logger = logging.getLogger("housekeeping.runner")
     logger.handlers = [handler]  # a second call in one process replaces the first handler
@@ -119,12 +145,21 @@ def _prepare_log(config: Config, path: Path, state: RunnerState) -> tuple[bool, 
     """Rotate the log when it is due. Record the start time of a new log.
 
     Return whether the rotation failed, and the notes to log.
+    A log path that is not a regular file is never rotated. The log open reports it.
     """
     now = time.time()
     notes: list[Note] = []
     failed = False
-    exists = path.exists()
-    if exists and is_due(path, state.log_started, now, config.log_age, config.log_size):
+    try:
+        exists = path.exists()
+        due = (
+            exists
+            and path.is_file()
+            and is_due(path, state.log_started, now, config.log_age, config.log_size)
+        )
+    except OSError:
+        return False, notes  # the log open reports the same error
+    if due:
         error = rotate(path, config.log_count)
         if error is None:
             exists = False
@@ -133,8 +168,20 @@ def _prepare_log(config: Config, path: Path, state: RunnerState) -> tuple[bool, 
             notes.append(("error", error))
     if not exists or state.log_started is None:
         state.log_started = now
-        state.save()
+        problem = _save(state)
+        if problem:
+            failed = True
+            notes.append(("error", problem))
     return failed, notes
+
+
+def _save(state: RunnerState) -> str | None:
+    """Save the runner state. Return an error message, or None."""
+    try:
+        state.save()
+    except OSError as error:
+        return f"cannot save {state.path}: {error.strerror or error}"
+    return None
 
 
 def _work(
@@ -152,12 +199,23 @@ def _work(
         for message in purge(config):
             logger.error(message)
             failed = True
-    found, skipped = chores.find(config_dir() / "chores")
+    directory = config_dir() / "chores"
+    try:
+        found, skipped = chores.find(directory)
+    except OSError as error:
+        logger.error(f"cannot list {directory}: {error.strerror or error}")
+        return True
     for path in skipped:
-        reason = "a hidden file" if path.name.startswith(".") else "not a .py file"
-        logger.info(f"skipped {path.name}: it is {reason}")
+        if path.name.startswith("."):
+            logger.debug(f"skipped {path.name}: it is a hidden file")
+        else:
+            logger.info(f"skipped {path.name}: it is not a .py file")
     private = cache_dir() / "housekeeping" / "uv"
     env = {**os.environ, "UV_CACHE_DIR": str(private)}
+    # The chore for uv needs the user's cache location, which the private cache replaces.
+    env.pop("HOUSEKEEPING_USER_UV_CACHE_DIR", None)
+    if "UV_CACHE_DIR" in os.environ:
+        env["HOUSEKEEPING_USER_UV_CACHE_DIR"] = os.environ["UV_CACHE_DIR"]
     if dry:
         env["HOUSEKEEPING_DRY_RUN"] = "1"
     state = state_dir()
@@ -176,7 +234,10 @@ def _work(
             status = chores.run(argv, env=env, cwd=cwd, out=out, timeout=timeout)
             if status == "ok":
                 state_file.pins = current
-                state_file.save()
+                problem = _save(state_file)
+                if problem:
+                    logger.error(problem)
+                    failed = True
             else:
                 logger.error(f"uv cache prune failed: {status}. The next run tries again.")
                 failed = True

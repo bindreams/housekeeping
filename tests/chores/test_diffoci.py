@@ -1,3 +1,4 @@
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from dirfixtures import (
     load_chore,
     make_dir,
     make_file,
+    read_tree,
     state_units,
     two_nights,
 )
@@ -38,42 +40,135 @@ def store(root):
     return root
 
 
+PARTS = ("blobs", "labels", "ingest", "diffoci.db")
+
+
+def is_empty_dir(path):
+    return path.is_dir() and not any(path.iterdir())
+
+
 @pytest.mark.parametrize("used", [False, True], ids=["idle", "fresh"])
 def test_diffoci_reaps_idle_and_keeps_fresh(home, root, now, used):
     store(root)
     nights(home, now, *([root / "blobs"] if used else []), env=env_of(root))
-    assert root.exists() is used
+    assert (not is_empty_dir(root)) is used
 
 
-def test_diffoci_whole_root_unit(home, root, now):
+def test_diffoci_whole_group_unit(home, root, now):
     store(root)
     nights(home, now, root / "blobs" / "sha256" / "abc", env=env_of(root))
-    # One fresh blob keeps the store: no part of it is a unit.
-    assert all((root / part).exists() for part in ("blobs", "labels", "ingest", "diffoci.db"))
-    assert list(state_units(CHORE)) == [str(root)]
+    # One fresh blob keeps every entry: the content store and the database go together.
+    assert all((root / part).exists() for part in PARTS)
+    assert list(state_units(CHORE)) == [str(root / "blobs")]
 
 
-def test_diffoci_whole_root_goes_in_one_piece(home, root, now):
+def test_diffoci_idle_group_goes_and_the_root_stays(home, root, now):
     store(root)
     nights(home, now, env=env_of(root))
-    assert not root.exists()
-    assert list(state_units(CHORE)) == [str(root)]
+    assert is_empty_dir(root)
+    assert list(state_units(CHORE)) == [str(root / "blobs")]
 
 
-def test_diffoci_open_file_keeps_the_root(home, root, now, held):
+def test_diffoci_idle_evidence_covers_each_entry(home, root, now):
+    store(root)
+    for part in PARTS:
+        nights(home, now, root / part, env=env_of(root))
+        assert all((root / name).exists() for name in PARTS), part
+
+
+def test_diffoci_empty_root_has_no_unit(home, root, now):
+    root.mkdir()
+    nights(home, now, env=env_of(root))
+    assert is_empty_dir(root)
+    assert list(state_units(CHORE)) == []
+
+
+def test_diffoci_open_file_keeps_the_group(home, root, now, held):
     store(root)
     held(root / "diffoci.db")
     result = nights(home, now, env=env_of(root))
-    assert (root / "diffoci.db").exists()
+    assert all((root / part).exists() for part in PARTS)
     assert "kept" in result.stderr and "in use" in result.stderr
 
 
-def test_symlinked_root_is_never_followed(home, root, now, tmp_path):
-    target = make_dir(tmp_path / "target")
-    root.symlink_to(target)
+def test_symlinked_root_is_followed_and_stays_a_link_to_an_empty_directory(
+    home, root, now, tmp_path
+):
+    real = store(tmp_path / "real")
+    root.symlink_to(real)
     result = nights(home, now, env=env_of(root))
-    assert root.is_symlink() and (target / "data").exists()
-    assert result.stderr.count(f"{root} is a symlink") == 1
+    assert root.is_symlink() and is_empty_dir(real)
+    assert f"{root} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
+    assert list(state_units(CHORE)) == [str(real / "blobs")]
+
+
+def test_a_fresh_entry_keeps_the_group_of_a_symlinked_root(home, root, now, tmp_path):
+    real = store(tmp_path / "real")
+    root.symlink_to(real)
+    nights(home, now, real / "blobs", env=env_of(root))
+    assert all((real / part).exists() for part in PARTS)
+
+
+FAILING_STAT = textwrap.dedent(
+    """\
+    import os
+
+    real = os.scandir
+    failing = os.environ["DIFFOCI_TEST_FAILING_ENTRY"]
+
+
+    class Entry:
+        def __init__(self, entry):
+            self.entry = entry
+            self.name = entry.name
+
+        def stat(self, *, follow_symlinks=True):
+            if self.entry.path == failing:
+                raise PermissionError(13, "Permission denied", failing)
+            return self.entry.stat(follow_symlinks=follow_symlinks)
+
+        def __getattr__(self, name):
+            return getattr(self.entry, name)
+
+
+    class Scan:
+        def __init__(self, scan):
+            self.scan = scan
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.scan.__exit__(*exc)
+
+        def __iter__(self):
+            return (Entry(entry) for entry in self.scan)
+
+
+    os.scandir = lambda path=".": Scan(real(path))
+    """
+)
+
+
+@pytest.mark.parametrize("part", PARTS)
+def test_an_entry_that_cannot_be_read_keeps_the_whole_store(home, root, now, tmp_path, part):
+    """The lstat of one entry fails, so the group would miss it. The store goes whole or not at all."""
+    store(root)
+    inject = tmp_path / "inject"
+    inject.mkdir()
+    (inject / "sitecustomize.py").write_text(FAILING_STAT)
+    env = {
+        **env_of(root),
+        "PYTHONPATH": str(inject),
+        "DIFFOCI_TEST_FAILING_ENTRY": str(root / part),
+    }
+    assert chore(CHORE, home, now, env=env_of(root)).returncode == 0
+    result = chore(CHORE, home, now + 3 * 86400, env=env)
+    assert result.returncode == 1, result.stderr
+    assert str(root / part) in result.stderr
+    assert result.stderr.count("keeps the whole store") == 1, result.stderr
+    assert all((root / name).exists() for name in PARTS)
 
 
 def test_missing_root_is_no_error(home, root, now):
@@ -84,7 +179,8 @@ def test_missing_root_is_no_error(home, root, now):
 
 def test_diffoci_dry_run_changes_nothing(home, root, now):
     store(root)
-    dry_run_changes_nothing(CHORE, home, now, [root], env=env_of(root))
+    read_tree(root)
+    dry_run_changes_nothing(CHORE, home, now, [root / "blobs"], env=env_of(root))  # the group
 
 
 # The default root =====
@@ -94,14 +190,14 @@ def test_diffoci_dry_run_changes_nothing(home, root, now):
 def test_default_root_on_macos(home, now):
     old = make_dir(home / "Library" / "Caches" / "diffoci")
     nights(home, now)
-    assert not old.exists()
+    assert is_empty_dir(old)
 
 
 @pytest.mark.linux
 def test_default_root_on_linux(home, now):
     old = make_dir(home / ".cache" / "diffoci")
     nights(home, now)
-    assert not old.exists()
+    assert is_empty_dir(old)
 
 
 def test_default_root_of_a_user(home, monkeypatch):

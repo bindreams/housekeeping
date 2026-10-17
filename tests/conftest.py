@@ -1,10 +1,13 @@
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from ruamel.yaml import YAML
+
+from housekeeping import units
 
 _PREFIXES = (
     "XDG_", "UV_", "BAZELISK_", "npm_config_", "NPM_CONFIG_", "HOMEBREW_", "RUSTUP_",
@@ -23,6 +26,28 @@ def isolated_env(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def fresh_symlink_warnings():
+    """The unit walk warns once per path per process. A test is a new run."""
+    units._warned.clear()
+
+
+@contextmanager
+def stdin_with(data: bytes):
+    """Make fd 0 of this process a pipe that holds `data`, so a child that inherits it can read it."""
+    read, write = os.pipe()
+    saved = os.dup(0)
+    os.write(write, data)
+    os.close(write)  # the reader gets the data, then end of file
+    os.dup2(read, 0)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 0)
+        os.close(read)
+        os.close(saved)
 
 
 # Chore test helpers =====

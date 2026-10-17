@@ -1,6 +1,7 @@
 """The loop every chore calls: decide, check use, delete, log."""
 
 import os
+import stat
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -76,6 +77,26 @@ class Context:
         self.errors.append(message)
         log.error(message)
 
+    def check_roots(self, *roots: Path) -> bool:
+        """False, with an error for each, when a root exists and is no directory or cannot be read.
+
+        A missing root is fine: the chore has nothing to do there. Pass resolved roots.
+        """
+        ok = True
+        for root in roots:
+            try:
+                is_dir = stat.S_ISDIR(os.stat(root).st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as error:
+                self.fail(f"{self.chore}: {root}: {error}")
+                ok = False
+                continue
+            if not is_dir:
+                self.fail(f"{self.chore}: {root} is not a directory.")
+                ok = False
+        return ok
+
     def path(self, key: str, default: Path | None) -> Path | None:
         """A path key of the section. A bad value is an error and gives None."""
         value = self.section().get(key)
@@ -115,7 +136,7 @@ def reap(
     log_units: bool = True,
 ) -> list[Unit]:
     """Delete the units that the rule selects. Return the deleted ones, or the would-be ones."""
-    units = list(units)
+    units = list(dict.fromkeys(units))  # a unit listed twice counts once
     if (idle is None) == (age is None):
         raise ValueError("Give exactly one of idle and age.")
     if any(isinstance(unit, str) for unit in units) and (evidence is None or delete is None):
@@ -193,6 +214,8 @@ class _Reap:
         known = None
         if self.evidence:
             found = self.evidence(unit)
+            if found is not None and found > now:
+                found = None  # a future time is unknown
         else:
             looks = [look(path, now=now, reset=not self.dry) for path in paths]
             found, tracked = last_used(looks, now=now)
@@ -200,7 +223,7 @@ class _Reap:
                 log.info(f"kept {key(unit)}: atime is not tracked on this file system")
                 return False, None
             known = tuple(seen.size for seen in looks)
-        before = self.ctx.state.last_used(unit)
+        before = self.ctx.state.last_used(unit, now)
         if before is None:
             last = now  # the first sighting counts as used now
         else:
@@ -209,11 +232,14 @@ class _Reap:
         return now - last > self.window, known
 
     def age_rule(self, unit: Unit, present: tuple[Path, ...]) -> bool:
+        now = self.ctx.now
         stamp = self.evidence(unit) if self.evidence else os.lstat(present[0]).st_mtime
+        if stamp is not None and stamp > now:
+            stamp = None  # a future time is unknown
         if stamp is None:
-            stamp = self.ctx.state.last_used(unit)
+            stamp = self.ctx.state.last_used(unit, now)
             if stamp is None:
-                stamp = self.ctx.now  # the first sighting starts the age
+                stamp = now  # the first sighting starts the age
             self.ctx.state.record(unit, stamp)
         return self.ctx.now - stamp > self.window
 
@@ -225,7 +251,7 @@ class _Reap:
         state = self.ctx.state
         if self.idle is not None:
             state.record(unit, self.ctx.now)
-        elif (before := state.last_used(unit)) is not None:
+        elif (before := state.last_used(unit, self.ctx.now)) is not None:
             state.record(unit, before)
         self.tell(f"kept {key(unit)}: in use")
 

@@ -6,10 +6,11 @@
 # [tool.uv.sources]
 # housekeeping = { git = "https://github.com/bindreams/housekeeping", branch = "main" }
 # ///
-"""Clean the diffoci local cache. The whole root is one unit.
+"""Clean the diffoci local cache. All entries of the root are one unit. The root stays.
 
 The root is a containerd content store with a metadata database: `blobs/`, `labels/`, `ingest/`
-and `diffoci.db`. The database names the blobs, so no part of the root is safe alone.
+and `diffoci.db`. The database names the blobs, so no entry is safe alone. The root directory
+stays, because diffoci makes it with `MkdirAll`, which fails on a symlink that dangles.
 
 Config key: `root`. Default: `$DIFFOCI_LOCAL_CACHE`, else `<user cache>/diffoci` for a user and
 `/var/cache/diffoci` for root. This is `defaultLocalCache` in diffoci v0.1.8
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from housekeeping import TRACKED, log
 from housekeeping.reap import Context, finish, reap
+from housekeeping.units import Group, children, resolve_root
 
 
 def main() -> None:
@@ -40,7 +42,16 @@ def main() -> None:
         except ValueError as error:
             ctx.fail(f"diffoci: {error}")
             finish(ctx)
-    reap(ctx, [root] if real_dir(ctx, root) else [], idle=TRACKED)
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
+        finish(ctx)
+    listing_errors: list[str] = []
+    entries = children(root, errors=listing_errors) if real_dir(ctx, root) else []
+    ctx.errors.extend(listing_errors)
+    if listing_errors:  # a group without the entry that failed would split the store
+        log.warning(f"{root}: an entry cannot be read, so the chore keeps the whole store")
+        entries = []
+    reap(ctx, [Group(tuple(entries))] if entries else [], idle=TRACKED)
     finish(ctx)
 
 

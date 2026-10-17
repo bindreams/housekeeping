@@ -2,6 +2,7 @@ import os
 import stat
 from pathlib import Path
 
+import conftest
 import pytest
 
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
@@ -90,3 +91,9 @@ def test_tool_failed_message(tmp_path):
     assert "'" + str(exe) + "'" in message
     assert "4" in message
     assert not message.endswith("\n")
+
+
+def test_tool_does_not_inherit_stdin(tmp_path):
+    exe = _script(tmp_path / "bin" / "reader", "cat")
+    with conftest.stdin_with(b"from the parent"):
+        assert run_tool(exe).stdout == ""

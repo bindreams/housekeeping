@@ -373,21 +373,35 @@ def test_rustup_missing_root_or_toolchains_is_no_error(home, tmp_path, root, now
     assert calls(tmp_path) == [] and list(root.iterdir()) == []
 
 
-@pytest.mark.parametrize("what", ["root", "toolchains", "update-hashes"])
+def test_rustup_symlinked_root_is_followed(home, tmp_path, root, now):
+    real = tmp_path / "real"
+    toolchain(real, OLD)
+    toolchain(real, OTHER)
+    linked = real / "toolchains" / f"nightly-2025-02-02-{HOST}"
+    linked.symlink_to(tmp_path)
+    root.symlink_to(real)
+    exe = with_default(tmp_path, OTHER)
+    result = nights(home, now, exe, root)
+    assert result.returncode == 0, result.stderr
+    assert not (real / "toolchains" / OLD).exists() and not (real / "update-hashes" / OLD).exists()
+    assert (real / "toolchains" / OTHER).exists()  # the default toolchain stays
+    assert f"{root} resolves to {real}" in result.stderr
+    assert result.stderr.count("is a symlink, so") == 1  # a symlink below the root
+    assert result.stderr.count(f"{linked} is a symlink") == 1
+    assert set((tmp_path / "rustup-home").read_text().splitlines()) == {str(real)}
+
+
+@pytest.mark.parametrize("what", ["toolchains", "update-hashes"])
 def test_rustup_symlinked_directory_skipped_and_warned_once(home, tmp_path, root, now, what):
     real = tmp_path / "real"
     toolchain(real, OLD)
-    if what == "root":
-        link = root
-        root.symlink_to(real)
+    root.mkdir()
+    link = root / what
+    link.symlink_to(real / what)
+    if what == "update-hashes":
+        toolchain(root, OLD, hash=False)
     else:
-        root.mkdir()
-        link = root / what
-        link.symlink_to(real / what)
-        if what == "update-hashes":
-            toolchain(root, OLD, hash=False)
-        else:
-            put(root, "update-hashes", OLD)
+        put(root, "update-hashes", OLD)
     result = nights(home, now, without_default(tmp_path), root)
     assert result.returncode == 0, result.stderr
     assert (real / "toolchains" / OLD).exists() and (real / "update-hashes" / OLD).exists()

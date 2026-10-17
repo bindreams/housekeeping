@@ -233,3 +233,62 @@ def test_huge_log_size_is_a_plain_int(home, as_text):
     digits = "9" * 400
     write_config(home, f"log:\n  rotate: {{size: {f"'{digits}'" if as_text else digits}}}\n")
     assert config.load().log_size == int(digits)
+
+
+# Inputs that once escaped as a traceback -----
+
+
+def test_huge_yaml_integer_is_a_config_error(home):
+    write_config(home, f"log:\n  rotate: {{count: {'9' * 5000}}}\n")
+    with pytest.raises(ConfigError, match="config.yaml"):
+        config.load()
+
+
+def test_non_utf8_file_is_a_config_error(home):
+    write_config(home, "")
+    (home / ".config" / "housekeeping" / "config.yaml").write_bytes(b"log: \xff\xfe\n")
+    with pytest.raises(ConfigError, match="UTF-8"):
+        config.load()
+
+
+def test_directory_as_file_is_a_config_error(home):
+    (home / ".config" / "housekeeping" / "config.yaml").mkdir(parents=True)
+    with pytest.raises(ConfigError, match="cannot read"):
+        config.load()
+
+
+def test_unreadable_file_is_a_config_error(home):
+    write_config(home, "log: {}\n")
+    path = home / ".config" / "housekeeping" / "config.yaml"
+    path.chmod(0)
+    try:
+        with pytest.raises(ConfigError, match="cannot read"):
+            config.load()
+    finally:
+        path.chmod(0o644)
+
+
+@pytest.mark.parametrize(
+    "text, where",
+    [
+        ('log:\n  path: "/a\\0b"\n', r"log\.path"),
+        ('trash-dirs:\n  - "/a\\0b"\n', r"trash-dirs"),
+    ],
+)
+def test_nul_in_a_path_is_a_config_error(home, text, where):
+    write_config(home, text)
+    with pytest.raises(ConfigError, match=where):
+        config.load()
+
+
+def test_nul_in_a_chore_value_is_a_config_error(home):
+    write_config(home, 'chores:\n  tool:\n    dir: "/a\\0b"\n')
+    with pytest.raises(ConfigError, match=r"chores\.tool\.dir"):
+        config.load().chore("tool")
+
+
+def test_relative_xdg_dirs_are_ignored(home, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "rel/config")
+    monkeypatch.setenv("XDG_STATE_HOME", "rel/state")
+    assert config.config_dir() == home / ".config" / "housekeeping"
+    assert config.state_dir() == home / ".local/state" / "housekeeping"

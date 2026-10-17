@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from housekeeping.state import State
 from housekeeping.units import Group
 
@@ -63,6 +65,15 @@ def test_unreadable_state_loads_empty(tmp_path, capsys):
     target.unlink()
     target.mkdir()  # a directory cannot be read as a file
     assert State.load(target).last_used("u") is None
+
+
+@pytest.mark.parametrize("raw", ["9" * 400, "1e400", "-1e400", "NaN", "Infinity", "-Infinity"])
+def test_non_finite_or_huge_time_loads_empty(tmp_path, capsys, raw):
+    target = path(tmp_path)
+    target.parent.mkdir()
+    target.write_text('{"version": 1, "units": {"u": ' + raw + "}}")
+    assert State.load(target).last_used("u") is None
+    assert capsys.readouterr().err.count("invalid shape") == 1
 
 
 def test_deeply_nested_state_loads_empty(tmp_path, capsys):

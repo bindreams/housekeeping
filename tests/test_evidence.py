@@ -1,6 +1,8 @@
 import errno
 import os
+import resource
 import stat
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -431,17 +433,97 @@ def test_subdirectory_without_search_permission_counts_by_its_own_times(
     assert "hidden cannot be searched, so its contents are skipped" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("mode", [0, 0o444])
-def test_unreadable_top_directory_still_raises(tmp_path, mode, file_system):
+@pytest.mark.parametrize("mode", [0, 0o100, 0o200, 0o300, 0o444])
+def test_unreadable_unit_root_counts_by_its_own_times(tmp_path, mode, file_system, capsys):
     unit = tmp_path / "unit"
     unit.mkdir()
-    (unit / "f").write_text("x")
+    (unit / "f").write_text("xyz")
     unit.chmod(mode)
     try:
-        with pytest.raises(PermissionError):
-            look(unit, now=time.time() + 10, reset=False)
+        stamp = unit.lstat().st_ctime  # the chmod made this the newest time
+        seen = look(unit, now=stamp, reset=False)
     finally:
         unit.chmod(0o755)
+    assert seen == Seen(stamp, 0, True, False)
+    assert "unit cannot be" in capsys.readouterr().err
+
+
+def open_fds():
+    return len(os.listdir("/dev/fd"))
+
+
+def deep_chain(root: Path, depth: int) -> None:
+    """Make root/d/d/... below it, with a file at the bottom. Holds one fd at a time."""
+    root.mkdir()
+    fd = os.open(root, os.O_RDONLY)
+    for _ in range(depth):
+        os.mkdir("d", dir_fd=fd)
+        child = os.open("d", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    with open("f", "w", opener=lambda name, flags: os.open(name, flags, 0o644, dir_fd=fd)) as out:
+        out.write("xyz")
+    os.close(fd)
+
+
+def frames() -> int:
+    count, frame = 0, sys._getframe()
+    while frame is not None:
+        count, frame = count + 1, frame.f_back
+    return count
+
+
+def test_tree_deeper_than_the_recursion_limit_is_walked(tmp_path):
+    unit = tmp_path / "unit"
+    deep_chain(unit, 300)
+    before, limit = open_fds(), sys.getrecursionlimit()
+    sys.setrecursionlimit(frames() + 60)
+    try:
+        seen = look(unit, now=time.time() + 10, reset=False)
+    finally:
+        sys.setrecursionlimit(limit)
+    assert seen.size == 3
+    assert open_fds() == before
+
+
+def test_walk_avoids_os_fwalk(tmp_path, monkeypatch):
+    """Older Python 3.12 releases implement fwalk with recursion. Newer ones do not."""
+
+    def recursive(*args, **kwargs):
+        raise AssertionError("os.fwalk is recursive on some supported Pythons")
+
+    monkeypatch.setattr(os, "fwalk", recursive)
+    touch(tmp_path / "unit" / "a" / "f", atime=1_000_030, mtime=1_000_030)
+    assert look(tmp_path / "unit", now=NOW, reset=False).last_used == 1_000_030
+
+
+def test_deep_chain_holds_no_more_than_a_few_fds(tmp_path):
+    unit = tmp_path / "unit"
+    deep_chain(unit, 300)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (open_fds() + 30, hard))
+    try:
+        seen = look(unit, now=time.time() + 10, reset=False)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert seen.size == 3
+
+
+def test_every_fd_is_closed_on_each_path(tmp_path, file_system):
+    unit = tmp_path / "unit"
+    touch(unit / "a" / "b" / "f", atime=1_000_030, mtime=1_000_030)
+    touch(unit / "c" / "f", atime=1_000_030, mtime=1_000_030)
+    (unit / "locked").mkdir()
+    (unit / "locked").chmod(0)
+    (unit / "d" / "e").mkdir(parents=True)
+    (unit / "d").chmod(0o444)
+    before = open_fds()
+    try:
+        look(unit, now=time.time() + 10, reset=False)
+    finally:
+        (unit / "locked").chmod(0o755)
+        (unit / "d").chmod(0o755)
+    assert open_fds() == before
 
 
 # last_used -----

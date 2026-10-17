@@ -56,6 +56,15 @@ def test_missing_parent_yields_true_and_creates_nothing(tmp_path, create):
     assert not path.parent.exists()
 
 
+@pytest.mark.parametrize("create", [True, False])
+def test_parent_that_is_a_regular_file_yields_true_like_a_missing_parent(tmp_path, create):
+    parent = tmp_path / "file"
+    parent.write_text("x")
+    with try_lock(parent / "lock", "flock", create=create) as got:
+        assert got is True
+    assert parent.read_text() == "x"
+
+
 def test_missing_file_without_create_creates_nothing(tmp_path):
     path = tmp_path / "lock"
     with try_lock(path, "fcntl", create=False) as got:

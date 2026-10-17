@@ -77,12 +77,26 @@ def test_ipch_file_is_kept(home, root, now):
     assert plain.exists()
 
 
-def test_symlinked_root_is_never_followed(home, root, now, tmp_path):
-    target = make_dir(tmp_path / "target" / "aa")
-    root.symlink_to(tmp_path / "target")
+def test_symlinked_root_is_followed_and_a_symlink_below_it_is_skipped(home, root, now, tmp_path):
+    real = tmp_path / "real"
+    old = make_dir(real / "0123abcd")
+    old_ipch = make_dir(tmp_path / "ipch-target" / "aa")
+    (real / "ipch").symlink_to(tmp_path / "ipch-target")
+    root.symlink_to(real)
     result = nights(home, now, root=root)
-    assert root.is_symlink() and (target / "data").exists()
-    assert result.stderr.count(f"{root} is a symlink") == 1
+    assert root.is_symlink() and not old.exists()
+    assert (old_ipch / "data").exists()  # `ipch` is a symlink below the root
+    assert result.stderr.count(f"{real / 'ipch'} is a symlink") == 1
+    assert f"{root} resolves to {real}" in result.stderr
+    assert str(real / "0123abcd") in state_units(CHORE)
+
+
+def test_symlinked_root_cleans_the_real_ipch(home, root, now, tmp_path):
+    real = tmp_path / "real"
+    old_ipch = make_dir(real / "ipch" / "aa")
+    root.symlink_to(real)
+    nights(home, now, root=root)
+    assert not old_ipch.exists() and (real / "ipch").is_dir()
 
 
 def test_symlinked_unit_is_removed_not_followed(home, root, now, tmp_path):

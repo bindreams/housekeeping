@@ -4,6 +4,7 @@ import time
 
 import pytest
 from conftest import run_chore, simulate_now, stamp
+from dirfixtures import read_tree, snapshot
 
 from housekeeping import config
 from housekeeping.state import VERSION
@@ -76,11 +77,15 @@ def state_json():
     return json.loads(state_file().read_text())
 
 
-def write_checkouts(entries):
+def write_state(units, entries):
     state_file().parent.mkdir(parents=True, exist_ok=True)
     state_file().write_text(
-        json.dumps({"version": VERSION, "units": {}, "extras": {"checkouts": entries}})
+        json.dumps({"version": VERSION, "units": units, "extras": {"checkouts": entries}})
     )
+
+
+def write_checkouts(entries):
+    write_state({}, entries)
 
 
 def test_dev_run_reaped_per_checkout(home, tmp_path, bazel_root, now):
@@ -204,6 +209,44 @@ def test_tool_caches_reaped(home, jetbrains, now):
         assert not old.exists() and new.exists()
         assert (jetbrains / tool / "v1").is_dir()
     assert not any(path.exists() for path in flat)
+
+
+@pytest.mark.parametrize(
+    "tool", ["monorepo-tools", "analyzer", "monorepo-bazelisk", "java-cmd", "Qodana"]
+)
+def test_symlinked_tool_directory_is_followed(home, tmp_path, jetbrains, now, tool):
+    real = tmp_path / "real"
+    deep = tool in ("monorepo-tools", "analyzer")
+    old = make_dir(real / "v1" / "old") if deep else make_dir(real / "old")
+    jetbrains.mkdir(parents=True)
+    (jetbrains / tool).symlink_to(real)
+    assert chore(home, None, now).returncode == 0
+    result = chore(home, None, now + 3 * DAY)
+    assert result.returncode == 0, result.stderr
+    assert not old.exists()
+    assert f"{jetbrains / tool} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
+    assert str(old) in state_json()["units"]
+
+
+def test_symlinked_bazel_root_is_followed_and_symlinks_below_it_are_skipped(
+    home, tmp_path, bazel_root, now
+):
+    real = tmp_path / "real-bazel"
+    checkout = make_checkout(tmp_path, out=("dev-data", "dev-run"))
+    make_base(real, checkout / "community")
+    old = make_dir(checkout / "out" / "dev-run" / "old")
+    linked = make_dir(tmp_path / "elsewhere" / "IU" / "system" / "x")
+    product = checkout / "out" / "dev-data" / "linked-product"
+    product.symlink_to(tmp_path / "elsewhere" / "IU")
+    bazel_root.symlink_to(real)
+    assert chore(home, bazel_root, now).returncode == 0
+    result = chore(home, bazel_root, now + 3 * DAY)
+    assert result.returncode == 0, result.stderr
+    assert not old.exists() and linked.exists()
+    assert f"{bazel_root} resolves to {real}" in result.stderr
+    assert result.stderr.count(f"{product} is a symlink, so the chore skips it") == 1
+    assert state_json()["extras"]["checkouts"] == [str(checkout)]
 
 
 def test_default_bazel_root_is_monorepo_bazel(home, tmp_path, jetbrains, now):
@@ -353,16 +396,77 @@ def test_jetbrains_monorepo_dry_run_changes_nothing(home, tmp_path, bazel_root, 
     make_base(bazel_root, first / "community")
     unit = make_dir(first / "out" / "dev-run" / "a")
     tool = make_dir(jetbrains / "Qodana" / "entry")
-    assert chore(home, bazel_root, now).returncode == 0
-    second = make_checkout(tmp_path, "second")
+    second = make_checkout(tmp_path, "second")  # a checkout that the state does not know yet
     make_base(bazel_root, second / "community", 2)
+    write_state({str(unit): now - 100 * DAY, str(tool): now - 100 * DAY}, [str(first)])
+    for path in (unit, tool):
+        read_tree(path)
     before = state_file().read_text()
+    trees = [home, first, second, bazel_root]
+    snapshots = [snapshot(tree) for tree in trees]
     result = chore(home, bazel_root, now + 3 * DAY, {"HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr
-    assert "would delete" in result.stderr
-    assert unit.exists() and tool.exists()
+    assert result.stderr.count("would delete") == 2, result.stderr
     assert state_file().read_text() == before
     assert state_json()["extras"]["checkouts"] == [str(first)]
+    assert [snapshot(tree) for tree in trees] == snapshots
+
+
+# lstat errors =====
+
+
+@pytest.fixture
+def unsearchable():
+    """chmod 0 on a directory, undone at the end of the test."""
+    changed = []
+
+    def lock(path):
+        path.chmod(0)
+        changed.append(path)
+
+    yield lock
+    for path in changed:
+        path.chmod(0o755)
+
+
+def test_remembered_checkout_with_an_unsearchable_out_stays_remembered(
+    home, tmp_path, bazel_root, now, unsearchable
+):
+    checkout = make_checkout(tmp_path)
+    make_dir(checkout / "out" / "dev-run" / "a")
+    write_checkouts([str(checkout)])
+    unsearchable(checkout / "out")
+    result = chore(home, bazel_root, now)
+    assert result.returncode == 1
+    assert str(checkout / "out" / "dev-run") in result.stderr
+    assert "dropped checkout" not in result.stderr
+    assert state_json()["extras"]["checkouts"] == [str(checkout)]
+
+
+def test_checkout_found_through_a_base_with_an_unsearchable_out_is_an_error(
+    home, tmp_path, bazel_root, now, unsearchable
+):
+    checkout = make_checkout(tmp_path)
+    make_base(bazel_root, checkout / "community")
+    unsearchable(checkout / "out")
+    result = chore(home, bazel_root, now)
+    assert result.returncode == 1
+    assert result.stderr.count("ERROR:") == 1, result.stderr
+    assert str(checkout / "out" / "dev-run") in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_unsearchable_product_directory_is_an_error_and_keeps_the_checkout(
+    home, tmp_path, bazel_root, now, unsearchable
+):
+    checkout = make_checkout(tmp_path, out=("dev-data",))
+    (checkout / "out" / "dev-data" / "IU").mkdir()
+    write_checkouts([str(checkout)])
+    unsearchable(checkout / "out" / "dev-data" / "IU")
+    result = chore(home, bazel_root, now)
+    assert result.returncode == 1
+    assert str(checkout / "out" / "dev-data" / "IU" / "system") in result.stderr
+    assert state_json()["extras"]["checkouts"] == [str(checkout)]
 
 
 def test_symlinked_dev_data_is_never_walked(home, tmp_path, bazel_root, now):
@@ -486,3 +590,38 @@ def test_workspace_file_with_a_nul_names_no_workspace(home, tmp_path, bazel_root
     assert result.returncode == 0, result.stderr
     assert "Traceback" not in result.stderr
     assert state_json()["extras"]["checkouts"] == []
+
+
+def garbage_workspace(tmp_path, kind):
+    """A workspace text whose lstat fails with ENAMETOOLONG or ELOOP."""
+    if kind == "too-long":
+        return str(tmp_path / ("a" * 300) / "community")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    return str(tmp_path / "loop" / "community")
+
+
+@pytest.mark.parametrize("kind", ["too-long", "symlink-loop"])
+def test_workspace_that_the_os_cannot_look_up_is_no_checkout(home, tmp_path, bazel_root, now, kind):
+    base = bazel_root / f"{1:032x}"
+    base.mkdir(parents=True)
+    (base / "DO_NOT_BUILD_HERE").write_text(garbage_workspace(tmp_path, kind))
+    result = chore(home, bazel_root, now)
+    assert result.returncode == 0, result.stderr
+    assert "ERROR" not in result.stderr and "Traceback" not in result.stderr
+    assert "DEBUG:" in result.stderr and "names no usable workspace" in result.stderr
+    assert state_json()["extras"]["checkouts"] == []
+
+
+def test_a_bad_bazel_root_still_cleans_the_remembered_checkouts(home, tmp_path, bazel_root, now):
+    """The Bazel root only finds new checkouts. A bad one stops that search, and nothing else."""
+    checkout = make_checkout(tmp_path)
+    unit = make_dir(checkout / "out" / "dev-run" / "old")
+    write_checkouts([str(checkout)])
+    bazel_root.write_text("x")
+    for night in (now, now + 3 * DAY):
+        result = chore(home, bazel_root, night)
+        assert result.returncode == 1, result.stderr
+        assert f"{bazel_root} is not a directory" in result.stderr
+        assert "Traceback" not in result.stderr, result.stderr
+    assert not unit.exists()
+    assert state_json()["extras"]["checkouts"] == [str(checkout)]

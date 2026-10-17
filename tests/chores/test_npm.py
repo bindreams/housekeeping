@@ -286,7 +286,7 @@ def registry(tarball):
 
 @pytest.mark.npm
 def test_content_gone_but_index_kept_registry_install_fails_once(home, tmp_path, registry, now):
-    """The accepted case with a registry, like the real one: its answers stay fresh for 300 s.
+    """The accepted case with a registry, like the real one: its answers stay fresh for one year.
 
     npm uses the fresh index entry, finds no content and fails with ENOENT. It makes no request.
     The next command fetches the package again and works.
@@ -490,15 +490,38 @@ def test_symlinked_bucket_skipped_and_warned_once(home, tmp_path, now, name):
     assert result.stderr.count(f"{cache / name} is a symlink") == 1
 
 
-def test_symlinked_root_skipped(home, tmp_path, now):
-    target = tmp_path / "elsewhere"
-    stale = put(target, "index-v5", "aa", "bb", "rest")
+def test_symlinked_root_is_followed_and_a_symlink_below_it_is_skipped(home, tmp_path, now):
+    real = tmp_path / "elsewhere"
+    stale = put(real, "index-v5", "aa", "bb", "rest")
+    kept = put(tmp_path / "other", "sha512", "aa", "bb", "rest")
+    (real / "content-v2").symlink_to(tmp_path / "other")
     root = tmp_path / "_cacache"
-    root.symlink_to(target)
+    root.symlink_to(real)
     result = nights(home, now, root=root)
     assert result.returncode == 0, result.stderr
-    assert stale.exists()
-    assert f"{root} is a symlink" in result.stderr
+    assert not stale.exists() and kept.exists()
+    assert f"{root} resolves to {real}" in result.stderr
+    assert result.stderr.count(f"{real / 'content-v2'} is a symlink") == 1
+
+
+@pytest.mark.parametrize("what", ["cache", "_cacache"])
+def test_symlinked_npm_cache_or_cacache_from_npm_is_followed(home, tmp_path, now, what):
+    real = tmp_path / "real"
+    cache = tmp_path / "npm-cache"
+    if what == "cache":
+        stale = put(real, "_cacache", "index-v5", "aa", "bb", "rest")
+        link = cache
+        cache.symlink_to(real)
+    else:
+        stale = put(real, "index-v5", "aa", "bb", "rest")
+        link = cache / "_cacache"
+        cache.mkdir()
+        link.symlink_to(real)
+    result = nights(home, now, exe=fake_npm(tmp_path, cache))
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+    assert f"{link} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
 
 
 def test_missing_root_is_no_error(home, tmp_path, now):

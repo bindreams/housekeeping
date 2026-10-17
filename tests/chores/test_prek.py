@@ -405,15 +405,67 @@ def test_symlinked_uv_cache_skipped_and_warned(home, tmp_path, now):
     assert result.stderr.count(f"{root / 'cache' / 'uv'} is a symlink") == 1, result.stderr
 
 
-def test_symlinked_root_skipped(home, tmp_path, now):
-    target = tmp_path / "elsewhere"
-    stale = put(target, "repos", "x")
+def test_symlinked_archive_bucket_skipped_and_warned_once(home, tmp_path, now):
     root = tmp_path / "prek"
-    root.symlink_to(target)
+    target = tmp_path / "elsewhere"
+    kept = put(target, "a1", "data").parent
+    stamp(kept, now - 100 * DAY)
+    (root / "cache" / "uv").mkdir(parents=True)
+    (uv_dir(root) / "archive-v0").symlink_to(target)
     result = nights(home, now, root=root)
     assert result.returncode == 0, result.stderr
-    assert stale.exists()
-    assert f"{root} is a symlink" in result.stderr
+    assert kept.exists()
+    assert result.stderr.count(f"{uv_dir(root) / 'archive-v0'} is a symlink") == 1, result.stderr
+
+
+@pytest.mark.parametrize("scan", ["uv", "archive-v0"])
+def test_a_failing_uv_scan_is_one_error(home, tmp_path, now, scan):
+    root = tmp_path / "prek"
+    archive(root, "a1", now)
+    directory = uv_dir(root) if scan == "uv" else uv_dir(root) / scan
+    directory.chmod(0o300)  # no read permission: the listing fails
+    try:
+        result = chore(home, now, root=root)
+    finally:
+        directory.chmod(0o755)
+    assert result.returncode == 1
+    assert "freed 0 bytes in 0 units, 1 errors" in result.stderr, result.stderr
+
+
+def test_symlinked_root_is_followed_and_a_symlink_below_it_is_skipped(home, tmp_path, now):
+    real = tmp_path / "real"
+    stale = put(real, "repos", "x")
+    kept = put(tmp_path / "elsewhere", "x", "f")
+    (real / "hooks").symlink_to(tmp_path / "elsewhere")
+    root = tmp_path / "prek"
+    root.symlink_to(real)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists() and kept.exists()
+    assert f"{root} resolves to {real}" in result.stderr
+    assert result.stderr.count(f"{real / 'hooks'} is a symlink") == 1
+
+
+def test_symlinked_root_keeps_the_archives_that_links_name(home, tmp_path, now):
+    """A hook venv links to archives by the real path or by the path through the symlink."""
+    real = tmp_path / "real"
+    root = tmp_path / "prek"
+    root.symlink_to(real)
+    by_real = archive(real, "a1", now)
+    by_link = archive(real, "a2", now)
+    pointed = archive(real, "a4", now)
+    orphan = archive(real, "a3", now)
+    venv = venv_in(real)
+    link(venv, "lib/real", by_real / "data")
+    link(venv, "lib/alias", uv_dir(root) / "archive-v0" / "a2" / "data")
+    unit = pointer(real, "url", pointed)
+    for path in (venv, unit, *unit.rglob("*")):
+        stamp(path, now + 2 * DAY)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert by_real.exists() and by_link.exists() and pointed.exists()
+    assert not orphan.exists()
+    assert REFERENCES not in result.stderr
 
 
 def test_symlink_unit_is_removed_not_followed(home, tmp_path, now):
@@ -652,7 +704,15 @@ def doubt_unreadable_pointer_directory(root, venv, tmp_path, now):
     return lambda: hidden.chmod(0o755)
 
 
+def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
+    hidden = put(uv_dir(root), "environments-v2", "g", "h", "f").parent
+    stamp(hidden.parent, now + 2 * DAY)
+    hidden.chmod(0)
+    return lambda: hidden.chmod(0o755)
+
+
 DOUBTS = [
+    doubt_unreadable_environments_entry,
     doubt_pointer_to_elsewhere,
     doubt_pointer_bucket_that_is_a_file,
     doubt_pointer_bucket_that_is_a_symlink,
@@ -688,6 +748,11 @@ def prek_context():
     return SimpleNamespace(errors=[])
 
 
+def references_of(prekchore, root):
+    ctx = prek_context()
+    return prekchore.references(ctx, root, lambda: prekchore.list_archives(ctx, uv_dir(root)))
+
+
 def test_prek_archive_named_in_another_spelling_is_a_doubt(
     home, tmp_path, monkeypatch, prekchore, capsys
 ):
@@ -699,9 +764,9 @@ def test_prek_archive_named_in_another_spelling_is_a_doubt(
     monkeypatch.setattr(prekchore, "canonical", os.path.realpath)  # the volume spells `A1` as given
     real = os.path.lexists
     monkeypatch.setattr(os.path, "lexists", lambda p: not str(p).endswith("/A1") and real(p))
-    assert prekchore.references(prek_context(), root) is not None  # a dangling link: no doubt
+    assert references_of(prekchore, root) is not None  # a dangling link: no doubt
     monkeypatch.setattr(os.path, "lexists", lambda p: str(p).endswith("/A1") or real(p))
-    assert prekchore.references(prek_context(), root) is None
+    assert references_of(prekchore, root) is None
     assert capsys.readouterr().err.count(REFERENCES) == 1
 
 
@@ -747,7 +812,7 @@ def test_prek_readlink_error_is_a_doubt(home, tmp_path, monkeypatch, prekchore, 
         raise OSError(errno.EIO, "boom")
 
     monkeypatch.setattr(os, "readlink", fail)
-    assert prekchore.references(prek_context(), root) is None
+    assert references_of(prekchore, root) is None
     assert capsys.readouterr().err.count(REFERENCES) == 1
 
 
@@ -760,6 +825,6 @@ def test_prek_references_resolve_the_real_path_of_the_target(home, tmp_path, pre
     alias.symlink_to(real)
     link(venv, "lib/p", alias / "prek" / "cache" / "uv" / "archive-v0" / "a1" / "data")
     relative(venv, "lib/q", held / "data")
-    assert prekchore.references(prek_context(), real / "prek") == {held}
+    assert references_of(prekchore, real / "prek") == {held}
     through_alias = alias / "prek" / "cache" / "uv" / "archive-v0" / "a1"
-    assert prekchore.references(prek_context(), alias / "prek") == {through_alias}
+    assert references_of(prekchore, alias / "prek") == {through_alias}

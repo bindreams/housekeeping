@@ -23,7 +23,11 @@ _ENTRY_NAME = re.compile(r"[0-9a-f]{16}")
 
 
 class MountInUnit(OSError):
-    """The unit holds a mount point. Nothing changed."""
+    """The unit holds a mount point.
+
+    The check before the delete changes nothing. The in-place walk stops at the mount,
+    and the files that it passed can be gone.
+    """
 
 
 class Leftover(OSError):
@@ -173,7 +177,8 @@ def _rename_once(unit: Path, target: Path) -> bool:
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
-# The parent of the top path is only a dir_fd. Search permission is enough for that.
+# The parent of the top path is only a dir_fd. O_SEARCH and O_PATH need search permission
+# only. The fallback O_RDONLY (macOS) also needs read permission on the parent.
 _OPEN_ROOT = (
     (getattr(os, "O_SEARCH", None) or getattr(os, "O_PATH", None) or os.O_RDONLY)
     | os.O_DIRECTORY
@@ -195,8 +200,8 @@ def _delete(top: Path, *, in_trash: bool) -> None:
     """Delete the tree bottom up, relative to open directory fds.
 
     It never follows a symlink and never crosses a file system. A failure raises
-    Leftover in the trash and a plain OSError in place. A mode fix never reaches
-    above the top path in place.
+    Leftover (MountInTrash for a mount) in the trash. In place it raises _InPlaceFailure
+    (MountInUnit for a mount). A mode fix never reaches above the top path in place.
     """
     fail = Leftover if in_trash else _InPlaceFailure
     mount_error = MountInTrash if in_trash else MountInUnit
@@ -207,7 +212,6 @@ def _delete(top: Path, *, in_trash: bool) -> None:
     except OSError as error:
         raise fail(error.errno, f"{top.parent}: {error.strerror}") from error
     stack: list[_Dir] = []
-    dev = os.fstat(root).st_dev  # the top path must be on the same file system as its parent
 
     def visit(parent: int, name: str, path: Path, grant_parent: bool) -> None:
         """Delete a non-directory. Open a directory and push it."""
@@ -233,6 +237,7 @@ def _delete(top: Path, *, in_trash: bool) -> None:
         stack.append(_Dir(fd, name, path, parent, grant_parent, children))
 
     try:
+        dev = os.fstat(root).st_dev  # the top path must be on the same file system as its parent
         visit(root, top.name, top, in_trash)
         while stack:
             current = stack[-1]

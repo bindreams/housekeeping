@@ -19,7 +19,7 @@ CACHE = "Library/Caches" if sys.platform == "darwin" else ".cache"
 CASES = {
     "huggingface": Case(".cache/huggingface", ("hub/models--org--x", "xet/x")),
     "bazelisk": Case(f"{CACHE}/bazelisk", ("downloads/sha256/x",), "BAZELISK_HOME"),
-    "diffoci": Case(f"{CACHE}/diffoci", ("",), "DIFFOCI_LOCAL_CACHE"),
+    "diffoci": Case(f"{CACHE}/diffoci", ("blobs",), "DIFFOCI_LOCAL_CACHE"),
     "cargo-xwin": Case(f"{CACHE}/cargo-xwin", ("xwin",), "XWIN_CACHE_DIR"),
     "vscode-cpptools": Case(f"{CACHE}/vscode-cpptools", ("aa",)),
 }

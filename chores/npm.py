@@ -25,7 +25,7 @@ from pathlib import Path
 from housekeeping import TRACKED, log
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Unit, at_depth, children
+from housekeeping.units import Unit, at_depth, children, resolve_root
 
 
 def main() -> None:
@@ -36,16 +36,23 @@ def main() -> None:
         finish(ctx)
     if root is None:
         try:
-            root = default_root(tool("npm", ctx.section().get("executable")))
+            cache = cache_dir(tool("npm", ctx.section().get("executable")))
         except (ToolNotFound, ToolFailed, ValueError) as error:
             ctx.fail(f"npm: {error}")
             finish(ctx)
+        cache = resolve_root(cache)
+        if not ctx.check_roots(cache):
+            finish(ctx)
+        root = cache / "_cacache"
+    root = resolve_root(root)
+    if not ctx.check_roots(root):
+        finish(ctx)
     reap(ctx, cache_units(ctx, root), idle=TRACKED, log_units=False)
     finish(ctx)
 
 
-def default_root(exe: Path) -> Path:
-    """The `_cacache` directory of the npm cache.
+def cache_dir(exe: Path) -> Path:
+    """The npm cache directory, which holds `_cacache`.
 
     Every npm command writes a debug log and deletes the oldest ones beyond 10. The logs of
     this command go to a private directory, so the user's logs stay as they are. Every npm
@@ -59,7 +66,7 @@ def default_root(exe: Path) -> Path:
     cache = result.stdout.strip()
     if not cache or not os.path.isabs(cache):
         raise ValueError(f"npm gave no absolute cache path: {cache!r}")
-    return Path(cache) / "_cacache"
+    return Path(cache)
 
 
 def cache_units(ctx: Context, root: Path) -> list[Unit]:

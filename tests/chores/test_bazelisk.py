@@ -69,19 +69,27 @@ def test_symlinked_unit_is_removed_not_followed(home, root, now, tmp_path):
     assert (target / "data").exists()
 
 
-@pytest.mark.parametrize("level", ["root", "downloads", "sha256"])
+def test_symlinked_root_is_followed_and_a_symlink_below_it_is_skipped(home, root, now, tmp_path):
+    real = tmp_path / "real"
+    old = make_dir(real / "downloads" / "sha256" / "old")
+    elsewhere = make_dir(tmp_path / "elsewhere" / "x")
+    (real / "downloads" / "metadata").symlink_to(tmp_path / "elsewhere")
+    root.symlink_to(real)
+    result = nights(home, now, env=env_of(root))
+    assert root.is_symlink() and not old.exists()
+    assert (elsewhere / "data").exists()
+    assert result.stderr.count(f"{real / 'downloads' / 'metadata'} is a symlink") == 1
+    assert f"{root} resolves to {real}" in result.stderr
+    assert str(real / "downloads" / "sha256" / "old") in state_units(CHORE)
+
+
+@pytest.mark.parametrize("level", ["downloads", "sha256"])
 def test_symlinked_directory_is_never_followed(home, root, now, tmp_path, level):
     target = tmp_path / "target"
     make_dir(target / "downloads" / "sha256" / "old")
-    link = {"root": root, "downloads": root / "downloads", "sha256": root / "downloads" / "sha256"}[
-        level
-    ]
+    link = {"downloads": root / "downloads", "sha256": root / "downloads" / "sha256"}[level]
     link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(
-        {"root": target, "downloads": target / "downloads"}.get(
-            level, target / "downloads" / "sha256"
-        )
-    )
+    link.symlink_to({"downloads": target / "downloads"}.get(level, target / "downloads" / "sha256"))
     result = nights(home, now, env=env_of(root))
     assert link.is_symlink()
     assert len(list(target.rglob("data"))) == 1

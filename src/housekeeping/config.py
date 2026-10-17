@@ -23,7 +23,9 @@ class ConfigError(ValueError):
 
 def _xdg(variable: str, fallback: str) -> Path:
     base = os.environ.get(variable)
-    return (Path(base) if base else Path.home() / fallback) / _APP
+    if not base or not os.path.isabs(base):  # the XDG spec: ignore a relative value
+        base = str(Path.home() / fallback)
+    return Path(base) / _APP
 
 
 def config_dir() -> Path:
@@ -45,9 +47,14 @@ def expand(value: str) -> str:
 
 def _expand_at(value: str, where: str) -> str:
     try:
-        return expand(value)
+        expanded = expand(value)
     except expandvars.ExpandvarsException as error:
         raise ConfigError(f"'{where}' has the invalid value {value!r}: {error}") from error
+    if "\0" in expanded:
+        raise ConfigError(
+            f"'{where}' has the invalid value {value!r}: it contains a NUL character."
+        )
+    return expanded
 
 
 def _expand_deep(value: Any, where: str) -> Any:
@@ -92,6 +99,10 @@ def _read(path: Path) -> dict[str, Any]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
+    except UnicodeDecodeError as error:
+        raise ConfigError(f"{path} is not valid UTF-8: {error.reason}.") from error
+    except OSError as error:
+        raise ConfigError(f"cannot read {path}: {error.strerror or error}.") from error
     try:
         data = YAML(typ="safe").load(text)
     except MarkedYAMLError as error:
@@ -102,6 +113,8 @@ def _read(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path} is not valid YAML: {error}") from error
     except RecursionError as error:
         raise ConfigError(f"{path} is not valid YAML: it is nested too deeply.") from error
+    except ValueError as error:  # e.g. an integer of more than 4300 digits
+        raise ConfigError(f"{path} is not valid YAML: {error}") from error
     if data is None:
         return {}
     if not isinstance(data, dict):

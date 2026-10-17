@@ -126,22 +126,40 @@ def test_brew_symlink_in_downloads_is_removed_not_followed(home, tmp_path, now):
     assert target.exists()
 
 
-@pytest.mark.parametrize("what", ["cache", "downloads"])
-def test_brew_symlinked_directory_skipped_and_warned_once(home, tmp_path, now, what):
+def test_brew_symlinked_downloads_skipped_and_warned_once(home, tmp_path, now):
     real = tmp_path / "real"
-    stale = put(real, "downloads", "aaa--foo") if what == "cache" else put(real, "aaa--foo")
+    stale = put(real, "aaa--foo")
     cache = tmp_path / "Homebrew"
-    if what == "cache":
-        cache.symlink_to(real)
-        link = cache
-    else:
-        cache.mkdir()
-        link = cache / "downloads"
-        link.symlink_to(real)
+    cache.mkdir()
+    link = cache / "downloads"
+    link.symlink_to(real)
     result = chore(home, now + 15 * DAY, fake_brew(tmp_path, cache))
     assert result.returncode == 0, result.stderr
     assert stale.exists()
     assert result.stderr.count(f"{link} is a symlink") == 1
+
+
+def test_brew_symlinked_cache_is_followed_and_downloads_below_it_is_still_skipped(
+    home, tmp_path, now
+):
+    real = tmp_path / "real"
+    stale = put(real, "downloads", "aaa--foo")
+    cache = tmp_path / "Homebrew"
+    cache.symlink_to(real)
+    exe = fake_brew(tmp_path, cache)
+    result = chore(home, now + 15 * DAY, exe)
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+    assert f"{cache} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
+    elsewhere = tmp_path / "elsewhere"
+    kept = put(elsewhere, "aaa--bar")
+    stale.parent.rmdir()
+    (real / "downloads").symlink_to(elsewhere)
+    again = chore(home, now + 30 * DAY, exe)
+    assert again.returncode == 0, again.stderr
+    assert kept.exists()
+    assert again.stderr.count(f"{real / 'downloads'} is a symlink") == 1
 
 
 @pytest.mark.parametrize("what", ["no-cache", "no-downloads"])

@@ -22,10 +22,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from housekeeping import RESCUE, TRACKED, log, trash
+from housekeeping.inuse import canonical
 from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
 from housekeeping.reap import Context, finish, reap
-from housekeeping.units import Unit, children
+from housekeeping.units import Unit, children, resolve_root
 
 
 def main() -> None:
@@ -36,7 +37,10 @@ def main() -> None:
         finish(ctx)
     if root is None:
         root = default_root(ctx)
-    if root is None or not real_dir(ctx, root):
+    if root is None:
+        finish(ctx)
+    root = resolve_root(root)
+    if not ctx.check_roots(root) or not real_dir(ctx, root):
         finish(ctx)
     with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
         if not free:
@@ -126,16 +130,31 @@ def forgetter(ctx: Context, db: Path) -> Callable[[Unit], bool | str]:
 def drop_rows(ctx: Context, db: Path, unit: Path) -> str | None:
     """Delete the rows of `unit`. Return None if the unit may go, else the reason to keep it.
 
-    pre-commit stores real paths, so the match is on the real path of the unit, taken before
-    any rename. `mode=rw` never creates the file, and `timeout=0` never waits for a lock.
+    A row may hold a spelling of the path that differs from the unit's (the cache was once
+    reached through a symlink, or in another case). So both sides compare by canonical real
+    path, the unit's taken before any rename, in one transaction. `mode=rw` never creates the
+    file, and `timeout=0` never waits for a lock.
     """
+    target = real_form(str(unit))
     try:
         uri = db.as_uri() + "?mode=rw"
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
-            conn.execute("DELETE FROM repos WHERE path = ?", (os.path.realpath(unit),))
+            rows = conn.execute("SELECT rowid, path FROM repos").fetchall()
+            stale = [(rowid,) for rowid, path in rows if target and real_form(path) == target]
+            conn.executemany("DELETE FROM repos WHERE rowid = ?", stale)
     except sqlite3.Error as error:
         return judge(ctx, db, unit, error)
     return None
+
+
+def real_form(path: object) -> str | None:
+    """The canonical real path, or None for a database value that is no usable path."""
+    if not isinstance(path, str):
+        return None
+    try:
+        return canonical(os.path.realpath(path))
+    except ValueError:  # an embedded NUL
+        return None
 
 
 def judge(ctx: Context, db: Path, unit: Path, error: sqlite3.Error) -> str | None:

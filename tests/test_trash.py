@@ -703,6 +703,24 @@ def test_mount_at_the_top_in_place_is_caught_by_fstat(unit, monkeypatch):
     assert (unit / "a" / "b" / "file").exists()
 
 
+def test_root_fd_is_closed_when_fstat_of_the_root_fails(unit, monkeypatch):
+    before = len(os.listdir("/dev/fd"))
+    real = os.fstat
+    calls = []
+
+    def fake(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise OSError(errno.EIO, "fstat failed")
+        return real(fd)
+
+    monkeypatch.setattr(os, "fstat", fake)
+    with pytest.raises(OSError, match="fstat failed"):
+        trash._delete(unit, in_trash=False)
+    assert len(os.listdir("/dev/fd")) == before
+    assert (unit / "a" / "b" / "file").exists()
+
+
 def test_in_place_log_comes_after_the_delete(unit, monkeypatch, capsys):
     deny_unlink_of_file(monkeypatch)
     with pytest.raises(OSError):

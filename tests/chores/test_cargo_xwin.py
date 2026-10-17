@@ -67,12 +67,15 @@ def test_windows_msvc_sysroot_is_a_unit(home, root, now):
     assert not old.exists()
 
 
-def test_symlinked_root_is_never_followed(home, root, now, tmp_path):
-    target = make_dir(tmp_path / "target" / "xwin")
-    root.symlink_to(tmp_path / "target")
+def test_symlinked_root_is_followed(home, root, now, tmp_path):
+    real = tmp_path / "real"
+    old = make_dir(real / "xwin")
+    root.symlink_to(real)
     result = nights(home, now, env=env_of(root))
-    assert root.is_symlink() and (target / "data").exists()
-    assert result.stderr.count(f"{root} is a symlink") == 1
+    assert root.is_symlink() and real.is_dir() and not old.exists()
+    assert f"{root} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
+    assert str(real / "xwin") in state_units(CHORE)
 
 
 def test_missing_root_is_no_error(home, root, now):

@@ -180,20 +180,21 @@ def test_hub_variables_are_expanded_and_the_xet_variable_is_not(home, monkeypatc
     module = load_chore(CHORE)
     monkeypatch.setenv("HF_SUB", "mid")
     monkeypatch.setenv("HF_HUB_CACHE", "~/a/$HF_SUB")
-    assert module.cache_dirs(None)[0] == (home / "a" / "mid",)
+    assert module.cache_dirs(None)[0] == home / "a" / "mid"
     monkeypatch.delenv("HF_HUB_CACHE")
     monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", "~/b/$HF_SUB")
-    assert module.cache_dirs(None)[0] == (home / "b" / "mid",)
+    assert module.cache_dirs(None)[0] == home / "b" / "mid"
     monkeypatch.setenv("HF_XET_CACHE", "/x/$HF_SUB")
-    assert module.cache_dirs(None)[1] == (Path("/x/$HF_SUB"),)
+    assert module.cache_dirs(None)[1] == Path("/x/$HF_SUB")
 
 
 def test_cache_dirs_without_variables_follow_hf_home(home, monkeypatch):
     module = load_chore(CHORE)
     hf = home / ".cache" / "huggingface"
-    assert module.cache_dirs(None) == ((hf, hf / "hub"), (hf, hf / "xet"))
+    assert module.cache_dirs(None) == (hf / "hub", hf / "xet")
     monkeypatch.setenv("HF_HOME", "/h")
-    assert module.cache_dirs(None) == ((Path("/h"), Path("/h/hub")), (Path("/h"), Path("/h/xet")))
+    assert module.cache_dirs(None) == (Path("/h/hub"), Path("/h/xet"))
+    assert module.cache_dirs(Path("/r")) == (Path("/r/hub"), Path("/r/xet"))
 
 
 @pytest.mark.parametrize("name", ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_XET_CACHE"])
@@ -242,30 +243,36 @@ def test_a_cache_that_holds_the_other_is_no_error(home, hf, now):
 
 
 @pytest.mark.parametrize("variable", ["HF_HUB_CACHE", "HF_XET_CACHE"])
-def test_symlinked_cache_variable_is_never_followed(home, now, tmp_path, variable):
-    target = make_dir(tmp_path / "target" / "models--org--old")
+def test_symlinked_cache_variable_is_followed(home, now, tmp_path, variable):
+    real = tmp_path / "real"
+    old = make_dir(real / "models--org--old")
     link = tmp_path / "link"
-    link.symlink_to(tmp_path / "target")
+    link.symlink_to(real)
     result = nights(home, now, env={variable: str(link)})
-    assert link.is_symlink() and (target / "data").exists()
-    assert result.stderr.count(f"{link} is a symlink") == 1
+    assert link.is_symlink() and not old.exists()
+    assert f"{link} resolves to {real}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
+    assert str(old) in state_units(CHORE)
 
 
 # Symlinks =====
 
 
 @pytest.mark.parametrize("level", ["", "hub", "xet"])
-def test_symlinked_directory_is_never_followed(home, hf, now, tmp_path, level):
+def test_symlinked_hf_home_hub_and_xet_are_followed(home, hf, now, tmp_path, level):
     target = tmp_path / "target"
-    make_dir(target / "hub" / "models--org--old")
-    make_dir(target / "xet" / "old")
+    old_hub = make_dir(target / "hub" / "models--org--old")
+    old_xet = make_dir(target / "xet" / "old")
     link = hf / level if level else hf
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target / level if level else target)
     result = nights(home, now)
+    reached = {"": [old_hub, old_xet], "hub": [old_hub], "xet": [old_xet]}[level]
     assert link.is_symlink()
-    assert len(list(target.rglob("data"))) == 2
-    assert result.stderr.count(f"{link} is a symlink") == 1
+    assert not any(path.exists() for path in reached)
+    assert len(list(target.rglob("data"))) == 2 - len(reached)
+    assert f"{link} resolves to {target / level}" in result.stderr
+    assert "is a symlink, so" not in result.stderr
 
 
 def test_symlinked_hub_entry_is_removed_not_followed(home, hf, now, tmp_path):
