@@ -12,7 +12,7 @@ import psutil
 import pytest
 
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
-from housekeeping.platform import _linux, _macos
+from housekeeping.platform import _linux, _lsof, _macos
 
 
 @pytest.fixture
@@ -450,12 +450,12 @@ def test_linux_not_dumpable_process_of_this_user_is_skipped_and_logged(tmp_path,
 def lsof_lists(tmp_path, monkeypatch, *pids: int):
     """Make lsof list this process and `pids`."""
     quoted = " ".join(f"'p{pid}'" for pid in (os.getpid(), *pids))
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, f"printf '%s\\n' {quoted}")))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, f"printf '%s\\n' {quoted}")))
 
 
 def test_lsof_pids_are_returned(tmp_path, monkeypatch):
     lsof_lists(tmp_path, monkeypatch, 7, 8)
-    assert _macos._lsof_paths()[1] == {os.getpid(), 7, 8}
+    assert _lsof.paths()[1] == {os.getpid(), 7, 8}
 
 
 @pytest.mark.macos  # canonical() binds the macOS libc for the absolute argument
@@ -730,55 +730,55 @@ def fake_lsof(tmp_path: Path, body: str) -> Path:
 
 
 def test_lsof_without_own_pid_raises(tmp_path, monkeypatch):
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, "echo p1; echo n/x")))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, "echo p1; echo n/x")))
     with pytest.raises(InUseUnknown, match="did not list this process"):
-        _macos._lsof_paths()
+        _lsof.paths()
 
 
 def test_lsof_non_zero_exit_with_a_full_looking_listing_raises(tmp_path, monkeypatch):
     body = f"echo p{os.getpid()}; echo n/a/b; echo 'lsof: killed' >&2; exit 1"
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
     with pytest.raises(InUseUnknown, match="exit.*1.*lsof: killed"):
-        _macos._lsof_paths()
+        _lsof.paths()
 
 
 def test_lsof_empty_output_raises(tmp_path, monkeypatch):
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, "exit 0")))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, "exit 0")))
     with pytest.raises(InUseUnknown):
-        _macos._lsof_paths()
+        _lsof.paths()
 
 
 def test_lsof_missing_raises(tmp_path, monkeypatch):
-    monkeypatch.setattr(_macos, "_LSOF", str(tmp_path / "no-such-lsof"))
+    monkeypatch.setattr(_lsof, "_LSOF", str(tmp_path / "no-such-lsof"))
     with pytest.raises(InUseUnknown):
-        _macos._lsof_paths()
+        _lsof.paths()
 
 
 def test_lsof_names_are_filtered(tmp_path, monkeypatch):
     body = f"echo p{os.getpid()}; echo n/a/b; echo 'n*:80'; echo 'n->0xabc'"
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
-    assert _macos._lsof_paths()[0] == {"/a/b"}
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
+    assert _lsof.paths()[0] == {"/a/b"}
 
 
 def test_lsof_does_not_inherit_stdin(tmp_path, monkeypatch):
     body = f"printf 'p{os.getpid()}\\nn/%s\\n' \"$(cat)\""
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
     with conftest.stdin_with(b"from-the-parent"):
-        assert "/from-the-parent" not in _macos._lsof_paths()[0]
+        assert "/from-the-parent" not in _lsof.paths()[0]
 
 
 def test_lsof_gets_utf8_locale(tmp_path, monkeypatch):
     body = f"printf 'p{os.getpid()}\\nn/%s\\n' \"$LC_ALL\""
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
     monkeypatch.setenv("LC_ALL", "C")
-    assert "/en_US.UTF-8" in _macos._lsof_paths()[0]
+    assert "/en_US.UTF-8" in _lsof.paths()[0]
 
 
 def lsof_names(tmp_path, monkeypatch, raw: str) -> set[str]:
     """Names parsed from a fake lsof that prints `raw` as one name field."""
     body = f"printf '%s\\n' 'p{os.getpid()}' 'n{raw}'"
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
-    return _macos._lsof_paths()[0]
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
+    return _lsof.paths()[0]
 
 
 @pytest.mark.parametrize(
@@ -1124,8 +1124,8 @@ def test_file_held_deeper_than_maxpathlen_makes_the_check_unknown(tmp_path, held
 def lsof_output(tmp_path, monkeypatch, *lines: str) -> set[str]:
     """Names parsed from a fake lsof that prints `lines` after the own `p` line."""
     quoted = " ".join(f"'{line}'" for line in (f"p{os.getpid()}", *lines))
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, f"printf '%s\\n' {quoted}")))
-    return _macos._lsof_paths()[0]
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, f"printf '%s\\n' {quoted}")))
+    return _lsof.paths()[0]
 
 
 def long_file(tmp_path: Path, name: str = "d" * 250) -> Path:
@@ -1133,7 +1133,7 @@ def long_file(tmp_path: Path, name: str = "d" * 250) -> Path:
     held_file = tmp_path.joinpath("unit", *[name] * 3, "held.txt")
     held_file.parent.mkdir(parents=True)
     held_file.write_text("x")
-    assert len(os.fsencode(held_file)) >= _macos.TRUNCATED_NAME_LENGTH
+    assert len(os.fsencode(held_file)) >= _lsof.TRUNCATED_NAME_LENGTH
     return held_file
 
 
@@ -1145,7 +1145,7 @@ def device_inode(path: Path) -> tuple[str, str]:
 @pytest.mark.macos
 def test_file_held_at_a_path_of_about_800_bytes_is_in_use_by_its_real_inode(tmp_path, held):
     held_file = long_file(tmp_path)
-    assert _macos.TRUNCATED_NAME_LENGTH <= len(os.fsencode(held_file)) < 1024  # real lsof, no cut
+    assert _lsof.TRUNCATED_NAME_LENGTH <= len(os.fsencode(held_file)) < 1024  # real lsof, no cut
     held(f"{OPEN}; {WAIT}", path=held_file)
     paths = used_paths()  # real lsof prints D and i; a wrong parse raises InUseUnknown here
     assert in_use(tmp_path / "unit", paths)
@@ -1155,8 +1155,8 @@ def test_file_held_at_a_path_of_about_800_bytes_is_in_use_by_its_real_inode(tmp_
 def test_lsof_asks_for_device_and_inode(tmp_path, monkeypatch):
     log = tmp_path / "args"
     body = f'echo "$@" > {log}; echo p{os.getpid()}'
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
-    _macos._lsof_paths()
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
+    _lsof.paths()
     args = log.read_text().split()
     assert set("pDin") <= set(args[args.index("-F") + 1])
 
@@ -1252,15 +1252,15 @@ def test_short_lsof_name_needs_no_device_or_inode(tmp_path, monkeypatch):
 def test_missing_long_lsof_name_makes_the_check_unknown(tmp_path, monkeypatch):
     missing = "/" + "/".join(["d" * 250] * 4)
     body = f"printf '%s\\n' 'p{os.getpid()}' 'n{missing}'"
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
     with pytest.raises(InUseUnknown):
-        _macos._lsof_paths()
+        _lsof.paths()
 
 
 def test_missing_short_lsof_name_is_ignored(tmp_path, monkeypatch):
     body = f"printf '%s\\n' 'p{os.getpid()}' 'n/no/such/file'"
-    monkeypatch.setattr(_macos, "_LSOF", str(fake_lsof(tmp_path, body)))
-    assert _macos._lsof_paths()[0] == {"/no/such/file"}
+    monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
+    assert _lsof.paths()[0] == {"/no/such/file"}
 
 
 # A psutil call that raises SystemError (macOS proc_cmdline) counts as denied -----
@@ -1317,7 +1317,7 @@ def test_system_error_from_the_name_and_command_line_is_reported_as_unreadable(m
 @pytest.mark.parametrize("call", ["status", "create_time"])
 def test_system_error_while_checking_what_lsof_omitted_logs_the_process(monkeypatch, capsys, call):
     fake_processes(monkeypatch, FakeProc(pid=40, name="login", **{call: SystemError("boom")}))
-    monkeypatch.setattr(_macos, "_lsof_paths", lambda: (set(), set()))
+    monkeypatch.setattr(_lsof, "paths", lambda: (set(), set()))
     _macos.used_paths()
     [line] = blind_lines(capsys)
     assert "process 40 (login)" in line
