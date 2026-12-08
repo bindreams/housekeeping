@@ -223,7 +223,7 @@ def paused_in_hook(argv, env, cwd, *, before_hook=None):
 
     The test holds both ends of each FIFO, so no open blocks and no read sees an end of file.
     `before_hook(child, ready)` runs once the tool has started, with the read end of
-    `$HK_READY`. The bound fails the test when the hook does not start.
+    `$HK_READY`. The bound fails the test after FAILURE_BOUND of silence from the tool.
 
     On a failure the tool and its hook, one process group, are killed while the FIFO ends are
     still open: a hook that opened a FIFO after the test closed its end would block forever.
