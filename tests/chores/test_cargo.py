@@ -276,13 +276,20 @@ def test_cargo_chore_dry_run_real(home, tmp_path, now):
     assert snapshot(cargo_home) == untouched
 
     # A cargo home that cargo used: the dry run changes nothing and cargo reports its plan.
+    # Cargo's dry run reads its database, so under relatime its atime may move.
+    def unchanged(cargo_home):
+        found = snapshot(cargo_home)
+        database = str(cargo_home / ".global-cache")
+        found[database] = found[database][:-1]
+        return found
+
     cargo("-Zgc", "clean", "gc", "--max-download-age=2days")  # cargo makes its state here
-    used = snapshot(cargo_home)
+    used = unchanged(cargo_home)
     result = chore(home, now, exe=exe, env={**env, "HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr
     assert "no files deleted due to --dry-run" in result.stderr
     assert crate.exists()
-    assert snapshot(cargo_home) == used
+    assert unchanged(cargo_home) == used
 
     # A real night on a cargo home without state: cargo runs and makes its own state.
     fresh = tmp_path / "fresh-cargo-home"
