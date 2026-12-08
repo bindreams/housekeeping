@@ -1,4 +1,3 @@
-import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,8 +6,6 @@ import pytest
 from conftest import run_chore, simulate_now
 
 pytest_plugins = ["dirplugin"]  # the fixtures home and now
-
-CACHE = "Library/Caches" if sys.platform == "darwin" else ".cache"
 
 
 def fake_tool(tmp_path: Path, name: str, printed: Path) -> Path:
@@ -68,16 +65,7 @@ CASES = {
     "cargo-xwin-key": case("cargo-xwin", key=ROOT),
     "cargo-xwin-env": case("cargo-xwin", env={"XWIN_CACHE_DIR": "$FILE"}),
     "vscode-cpptools-key": case("vscode-cpptools", key=ROOT),
-    "jetbrains-dotnet-share": case("jetbrains-dotnet", "home/.local/share/JetBrains"),
-    "jetbrains-monorepo-bazel-root": case("jetbrains-monorepo", key={"bazel-root": "$FILE"}),
-    **{
-        f"jetbrains-monorepo-{tool}": case("jetbrains-monorepo", f"home/{CACHE}/JetBrains/{tool}")
-        for tool in ("monorepo-tools", "analyzer", "monorepo-bazelisk", "java-cmd", "Qodana")
-    },
 }
-if sys.platform == "darwin":
-    support = "home/Library/Application Support/JetBrains"
-    CASES["jetbrains-dotnet-support"] = case("jetbrains-dotnet", support)
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -126,7 +114,6 @@ def apart(chore, bad, good, *, key=None, env=None, good_root=""):
     return Apart(chore, bad, good, key or {}, env or {}, good_root)
 
 
-JB = f"home/{CACHE}/JetBrains"
 APART = {
     "huggingface-hub-is-file": apart(
         "huggingface",
@@ -160,28 +147,7 @@ APART = {
         env={"HF_HOME": "$BAD", "HF_XET_CACHE": "$GOOD_ROOT"},
         good_root="other/xet",
     ),
-    "jetbrains-monorepo-flat-tool-is-file": apart(
-        "jetbrains-monorepo", f"{JB}/java-cmd", f"{JB}/Qodana/old/data"
-    ),
-    "jetbrains-monorepo-deep-tool-is-file": apart(
-        "jetbrains-monorepo", f"{JB}/monorepo-tools", f"{JB}/analyzer/a/old/data"
-    ),
-    "jetbrains-monorepo-bazel-root-is-file": apart(
-        "jetbrains-monorepo",
-        "bazel-file",
-        f"{JB}/monorepo-bazelisk/old/data",
-        key={"bazel-root": "$BAD"},
-    ),
 }
-if sys.platform == "darwin":
-    share = "home/.local/share/JetBrains"
-    support = "home/Library/Application Support/JetBrains"
-    APART["jetbrains-dotnet-share-is-file"] = apart(
-        "jetbrains-dotnet", share, f"{support}/BuildCache/a/old/data"
-    )
-    APART["jetbrains-dotnet-support-is-file"] = apart(
-        "jetbrains-dotnet", support, f"{share}/BuildCache/a/old/data"
-    )
 
 
 @pytest.mark.parametrize("name", APART)

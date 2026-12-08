@@ -17,7 +17,7 @@ A chore can delete a cache one day too early or one day too late.
 - A chore follows a symlink at a root. It resolves the root once, and logs the debug line `<root> resolves to <target>`. All other rules apply below the resolved path.
 - A chore does not follow a symlink below a root. It skips it and logs one warning for each run. A symlink that is a unit is removed as a link.
 - A symlink to a missing path counts as a missing root. A missing root is not an error.
-- A root that exists and is not a directory is an error. This includes a symlink to a file. The chore reports each bad root and skips it. It skips each root inside a bad root too. (The `jetbrains-monorepo` chore does not clean its Bazel root. A bad Bazel root stops only the search for new checkouts.) It cleans its other roots as usual, and it exits with 1.
+- A root that exists and is not a directory is an error. This includes a symlink to a file. The chore reports each bad root and skips it. It skips each root inside a bad root too. It cleans its other roots as usual, and it exits with 1.
 
 The idle rule deletes units from the third or fourth night, because of the first-sighting rule.
 
@@ -234,8 +234,6 @@ The release commit and D differ only in the pin lines.
 | Chore | What it cleans | Config keys |
 |---|---|---|
 | `uv` | The uv cache: environments, archives, built wheels, git checkouts and interpreters. It never runs `uv cache prune`. | `root`: the cache directory, default `uv cache dir`. `executable`: the uv binary. |
-| `jetbrains-monorepo` | The `out/dev-run` and `out/dev-data/*/system` caches of the JetBrains monorepo checkouts. It also cleans the tool caches `monorepo-tools`, `analyzer`, `monorepo-bazelisk`, `java-cmd` and `Qodana` in `<cache>/JetBrains`. It never touches `out/dev-data/*/config`, or `LocalHistory`, `fileHistory`, `plugins` and `log` in `system`. | `bazel-root`: the Bazel root, default `<cache>/JetBrains/MonorepoBazel`. |
-| `jetbrains-dotnet` | The .NET caches of the JetBrains tools: `dotnet-cmd`, `TestTools`, `Transient`, `BuildCache` and `~/NugetLocalRestore`. On macOS, it also cleans `Local/Transient`, `Local/~/NugetLocalRestore` and `BuildCache` in `~/Library/Application Support/JetBrains`. It never touches `Local/Shared`, `Local/InspectCode`, `Local/ReSharper`, `Local/Tests` or the IDE directories. | None. |
 | `npm` | The npm cache `_cacache`: the content files, the index files and the `tmp` entries. It never runs `npm cache verify`. | `root`: the `_cacache` directory, default `<npm config get cache>/_cacache`. `executable`: the npm binary. The chore uses it only when `root` is not set. |
 | `prek` | The prek cache: the entries of `repos`, `hooks`, `scratch` and `tools`, the entries two levels below `cache`, the archives and the idle entries two levels below `cache/uv`, and the files in `patches`. It never runs `prek`, and it never touches the logs. | `root`: the cache directory, default `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`. |
 | `pre-commit` | The pre-commit cache: the `repo*` directories with their rows in `db.db`, and the `patch*` files. It never runs `pre-commit`, and it never runs `pre-commit gc`. | `root`: the cache directory, default `$PRE_COMMIT_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/pre-commit`. |
@@ -266,36 +264,6 @@ The release commit and D differ only in the pin lines.
 - Put `UV_LINK_MODE` into the scheduler file. Also put `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `UV_CONFIG_FILE` there, each one that you set.
   The scheduler does not read the shell profile, and the chore reads these variables from its own environment.
 - When the chore cannot find every symlink that points into an archive, it deletes no archive that night.
-
-### jetbrains-monorepo
-
-- The chore reads the Bazel root only to find the checkouts. The `bazel` chore cleans the Bazel caches.
-- When the Bazel root is not a directory, the chore reports an error. It then skips only the search for new checkouts. It still cleans the remembered checkouts, because they are not inside the Bazel root.
-- The chore never touches `out/dev-data/*/config` and `out/dev-data/*/system/{LocalHistory,fileHistory,plugins,log}`.
-- The chore follows a symlink at the Bazel root, and at `monorepo-tools`, `analyzer`, `monorepo-bazelisk`, `java-cmd` or `Qodana` in `<cache>/JetBrains`.
-- The chore skips a symlinked `out`, `out/dev-run` or `out/dev-data`, and logs a warning. It also skips a symlinked product directory or `system` directory in `out/dev-data`, and logs one warning for each.
-- When the chore cannot look at a path of a checkout, for example `out` that you cannot search, it reports an error. The checkout stays in the list of remembered checkouts.
-- The system can fail to look up a path from `DO_NOT_BUILD_HERE` because the name is too long (`ENAMETOOLONG`) or has a symlink loop (`ELOOP`). Such a path names no checkout, and the chore logs a debug line. Any other failure to look up the path is an error.
-- The chore remembers the checkouts that it found in its state file. A checkout stays in the list while it has a real `out/dev-run` or `out/dev-data`, also when no Bazel entry names it any more.
-- The chore reads each `DO_NOT_BUILD_HERE` and tries to keep its atime.
-  On Linux, the chore cannot open a file that you do not own without a change to the atime. For such a file, the atime can change.
-  On macOS, the chore sets the atime back after the read. If it cannot, it logs a warning.
-- The chore skips a `DO_NOT_BUILD_HERE` that is not a regular file, or that is larger than 1 MiB.
-
-### jetbrains-dotnet
-
-- The chore reads `~/.local/share/JetBrains` on macOS and on Linux. On macOS, it also reads `~/Library/Application Support/JetBrains`.
-- Each entry of `dotnet-cmd` and `TestTools` is one unit.
-- Each directory two levels below `BuildCache` is one unit. A file there is no unit.
-- A `Transient` entry three levels deep is one unit, for example `Transient/Rider/v251/ShellCaches`.
-- Each entry of `SolutionCaches` is a unit. So an open solution does not keep the caches of other solutions.
-- In each `NugetLocalRestore`, a package directory and its `<package>.LocalPackageMeta.v1.sexp` file are one unit. The chore deletes the file first. A lone file or a lone directory is a unit.
-- A `NugetLocalRestore` or `SolutionCaches` directory in `Transient` can be one, two or three levels deep. The rules above apply to each one.
-  A directory that is below a three-level entry is part of that entry. The chore deletes the entry as one unit.
-  A file with one of these names is a unit when it is three levels deep. At one or two levels, the chore skips it, as it skips each file there.
-- A `NugetLocalRestore` is also the directory `NugetLocalRestore` in the directory `~` of the JetBrains directory. `~` is a directory name here, not your home directory.
-- The chore does not see a use through an APFS clone. .NET `File.Copy` can make such a clone.
-- The chore follows a symlink at a JetBrains directory. It never follows another symlink. It logs one warning for each symlink at a directory that holds units, at a product or version directory of `Transient`, or at a `NugetLocalRestore` or `SolutionCaches` in `Transient`.
 
 ### npm
 
