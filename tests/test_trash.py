@@ -10,6 +10,7 @@ import pytest
 
 from housekeeping import trash
 from housekeeping.config import Config
+from housekeeping.platform import _posix
 from housekeeping.trash import Leftover, MountInTrash, MountInUnit, purge, remove
 
 HEX16 = "0123456789abcdef"
@@ -560,6 +561,20 @@ def swapped_for_symlink(monkeypatch, victim: str, outside: Path):
 
 
 @pytest.mark.parametrize("via", ["trash", "in place"])
+def test_directory_swapped_for_another_directory_is_not_entered(tmp_path, base, monkeypatch, via):
+    outside = make_tree(tmp_path / "outside")
+    unit = tmp_path / "cache" / "unit"
+    victim = make_tree(unit / "victim")
+    swapped_for_symlink(monkeypatch, "victim", outside)  # lstat describes another directory
+    config = make_config(base) if via == "trash" else make_config()
+    with pytest.raises(Leftover if via == "trash" else OSError):
+        remove(unit, config)
+    remaining = victim if via == "in place" else entries(base)[0] / "victim"
+    assert (remaining / "a" / "b" / "file").read_text() == "x"
+    assert (outside / "a" / "b" / "file").read_text() == "x"
+
+
+@pytest.mark.parametrize("via", ["trash", "in place"])
 def test_directory_swapped_for_symlink_never_deletes_outside(tmp_path, base, monkeypatch, via):
     outside = make_tree(tmp_path / "outside")
     unit = tmp_path / "cache" / "unit"
@@ -605,25 +620,6 @@ def test_chmod_of_a_symlink_unit_is_skipped_without_lchmod(tmp_path, base, monke
     assert stat.S_IMODE(target.stat().st_mode) == 0o500
 
 
-def test_chmod_by_name_without_lchmod_skips_symlinks_and_fails_closed(tmp_path, monkeypatch):
-    target = make_tree(tmp_path / "target")
-    target.chmod(0o500)
-    (tmp_path / "link").symlink_to(target)
-    (tmp_path / "locked").mkdir()
-    (tmp_path / "locked").chmod(0o000)
-    monkeypatch.setattr(os, "supports_follow_symlinks", set())
-    monkeypatch.delattr(os, "O_PATH", raising=False)
-    fd = os.open(tmp_path, os.O_RDONLY)
-    try:
-        trash._grant_by_name(fd, "link")
-        with pytest.raises(PermissionError):
-            trash._grant_by_name(fd, "locked")
-    finally:
-        os.close(fd)
-    assert stat.S_IMODE(target.stat().st_mode) == 0o500
-    assert stat.S_IMODE((tmp_path / "locked").stat().st_mode) == 0o000
-
-
 def test_unit_chmod_without_lchmod_fails_closed(tmp_path, base, monkeypatch):
     unit = make_tree(tmp_path / "cache" / "unit")
     unit.chmod(0o555)
@@ -650,7 +646,7 @@ def test_a_failed_grant_is_a_failure_even_for_enoent(tmp_path, base, monkeypatch
     def vanished(*args):
         raise FileNotFoundError(errno.ENOENT, "no such file", "/proc/self/fd/9")
 
-    monkeypatch.setattr(trash, grant, vanished)
+    monkeypatch.setattr(_posix, grant, vanished)
     config = make_config(base) if via == "trash" else make_config()
     with pytest.raises(Leftover if via == "trash" else OSError) as raised:
         remove(unit, config)
@@ -698,7 +694,7 @@ def test_mount_at_the_top_in_place_is_caught_by_fstat(unit, monkeypatch):
         return with_device(result) if result.st_ino == inode else result
 
     monkeypatch.setattr(os, "fstat", fake)
-    with pytest.raises(MountInUnit):
+    with pytest.raises(OSError, match="was replaced"):
         remove(unit, make_config())
     assert (unit / "a" / "b" / "file").exists()
 

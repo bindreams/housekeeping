@@ -1,0 +1,258 @@
+"""The POSIX Dir and the per-platform atime drivers."""
+
+import errno
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from housekeeping import platform
+from housekeeping.platform import _linux, _macos, _posix
+
+pytestmark = pytest.mark.posix
+
+
+def chmod_calls(monkeypatch) -> list[object]:
+    """Record every chmod and fchmod, then let it through."""
+    calls: list[object] = []
+    real_chmod, real_fchmod = os.chmod, os.fchmod
+
+    def spy_chmod(path, mode, **kwargs):
+        calls.append(path)
+        return real_chmod(path, mode, **kwargs)
+
+    def spy_fchmod(fd, mode):
+        calls.append(fd)
+        return real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "chmod", spy_chmod)
+    monkeypatch.setattr(os, "fchmod", spy_fchmod)
+    monkeypatch.setattr(os, "supports_follow_symlinks", {*os.supports_follow_symlinks, spy_chmod})
+    monkeypatch.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, spy_chmod})
+    return calls
+
+
+@pytest.fixture
+def locked(tmp_path):
+    """A 0o500 directory that holds a file and a subdirectory."""
+    path = tmp_path / "locked"
+    (path / "sub").mkdir(parents=True)
+    (path / "f").write_text("x")
+    path.chmod(0o500)
+    yield path
+    path.chmod(0o700)
+
+
+# Dir.open =====
+
+
+@pytest.mark.parametrize("replacement", ["directory", "symlink", "file"])
+def test_open_returns_none_for_swapped_dir(tmp_path, replacement):
+    (tmp_path / "sub").mkdir()
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        seen = parent.lstat("sub")
+        (tmp_path / "sub").rename(tmp_path / "moved")
+        if replacement == "directory":
+            (tmp_path / "sub").mkdir()
+        elif replacement == "symlink":
+            (tmp_path / "sub").symlink_to(tmp_path / "moved")
+        else:
+            (tmp_path / "sub").write_text("x")
+        assert parent.open("sub", seen) is None
+
+
+def test_open_raises_for_vanished(tmp_path):
+    (tmp_path / "sub").mkdir()
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        seen = parent.lstat("sub")
+        (tmp_path / "sub").rmdir()
+        with pytest.raises(FileNotFoundError):
+            parent.open("sub", seen)
+
+
+def test_open_gives_the_child_by_path(tmp_path):
+    (tmp_path / "sub" / "deeper").mkdir(parents=True)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        child = parent.open("sub", parent.lstat("sub"))
+        assert child is not None
+        with child:
+            assert child.path == tmp_path / "sub"
+            assert child.names() == ["deeper"]
+            assert child.stat().st_ino == (tmp_path / "sub").stat().st_ino
+
+
+# Grants =====
+
+
+def test_unlink_grants_grantable_parent_once(locked, monkeypatch):
+    grants = []
+    real = _posix._fgrant
+    monkeypatch.setattr(_posix, "_fgrant", lambda fd: grants.append(fd) or real(fd))
+    with platform.open_dir(locked, grantable=True) as parent:
+        parent.unlink("f")
+        parent.rmdir("sub")
+    assert len(grants) == 1
+    assert stat.S_IMODE(locked.stat().st_mode) == 0o700
+    assert list(locked.iterdir()) == []
+
+
+def test_non_grantable_dir_is_never_chmodded(locked, monkeypatch):
+    calls = chmod_calls(monkeypatch)
+    with platform.open_dir(locked, grantable=False) as parent:
+        with pytest.raises(PermissionError):
+            parent.unlink("f")
+        with pytest.raises(PermissionError):
+            parent.rmdir("sub")
+        parent.grant()
+    assert calls == []
+    assert stat.S_IMODE(locked.stat().st_mode) == 0o500
+
+
+def test_grant_by_name_reaches_an_entry_of_a_non_grantable_dir(tmp_path):
+    (tmp_path / "sub").mkdir(mode=0o000)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        parent.grant("sub")
+    assert stat.S_IMODE((tmp_path / "sub").stat().st_mode) == 0o700
+
+
+def test_failed_grant_never_reads_as_a_vanished_entry(locked, monkeypatch):
+    def vanished(fd):
+        raise FileNotFoundError(errno.ENOENT, "no such file", f"/proc/self/fd/{fd}")
+
+    monkeypatch.setattr(_posix, "_fgrant", vanished)
+    with platform.open_dir(locked, grantable=True) as parent, pytest.raises(OSError) as raised:
+        parent.unlink("f")
+    assert not isinstance(raised.value, FileNotFoundError)
+    assert raised.value.errno == errno.ENOENT
+
+
+def test_chmod_by_name_without_lchmod_skips_symlinks_and_fails_closed(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir(mode=0o500)
+    (tmp_path / "link").symlink_to(target)
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "locked").chmod(0o000)
+    monkeypatch.setattr(os, "supports_follow_symlinks", set())
+    monkeypatch.delattr(os, "O_PATH", raising=False)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        _posix._grant_by_name(fd, "link")
+        with pytest.raises(PermissionError):
+            _posix._grant_by_name(fd, "locked")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o500
+        assert stat.S_IMODE((tmp_path / "locked").stat().st_mode) == 0o000
+    finally:
+        os.close(fd)
+        (tmp_path / "locked").chmod(0o700)
+        target.chmod(0o700)
+
+
+# atime =====
+
+
+def touch(path: Path, *, atime: float, mtime: float) -> Path:
+    path.write_text("x")
+    os.utime(path, (atime, mtime))
+    return path
+
+
+@pytest.mark.macos
+def test_rearm_atime_lowers_atime_on_macos_only(tmp_path):
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    low = touch(tmp_path / "low", atime=1_000_010, mtime=1_000_050)
+    before = os.lstat(file)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        assert parent.rearm_atime("f", parent.lstat("f"))
+        assert parent.rearm_atime("low", parent.lstat("low"))
+    after = os.lstat(file)
+    assert after.st_atime_ns == before.st_mtime_ns - 1_000_000_000
+    assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
+    assert os.lstat(low).st_atime_ns == 1_000_010 * 1_000_000_000
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.EROFS])
+def test_rearm_atime_that_is_refused_is_false(tmp_path, monkeypatch, code):
+    def refuse(path, ns, dir_fd=None):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(_macos, "set_atime", refuse)
+    touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        assert not parent.rearm_atime("f", parent.lstat("f"))
+
+
+@pytest.mark.macos
+def test_rearm_atime_lets_other_errors_through(tmp_path, monkeypatch):
+    def fail(path, ns, dir_fd=None):
+        raise OSError(errno.EIO, "io")
+
+    monkeypatch.setattr(_macos, "set_atime", fail)
+    touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    with platform.open_dir(tmp_path, grantable=False) as parent, pytest.raises(OSError):
+        parent.rearm_atime("f", parent.lstat("f"))
+
+
+@pytest.mark.macos
+def test_rearm_atime_of_mtime_at_epoch_is_false(tmp_path):
+    file = tmp_path / "f"
+    file.write_text("x")
+    os.utime(file, ns=(0, 0))
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        assert not parent.rearm_atime("f", parent.lstat("f"))
+
+
+@pytest.mark.macos
+def test_set_atime_relative_to_dir_fd(tmp_path):
+    touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        _macos.set_atime("f", 1_000_010 * 1_000_000_000, dir_fd=fd)
+    finally:
+        os.close(fd)
+    assert os.lstat(tmp_path / "f").st_atime_ns == 1_000_010 * 1_000_000_000
+
+
+@pytest.mark.macos
+def test_set_atime_leaves_mtime_and_ctime(tmp_path):
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    _macos.set_atime(file, 1_000_010 * 1_000_000_000 + 7)
+    after = os.lstat(file)
+    assert after.st_atime_ns == 1_000_010 * 1_000_000_000 + 7
+    assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
+
+
+@pytest.mark.linux
+def test_rearm_atime_on_linux_leaves_the_file(tmp_path):
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        assert parent.rearm_atime("f", parent.lstat("f"))
+    assert os.lstat(file).st_atime_ns == before.st_atime_ns
+
+
+def test_noatime_detected(monkeypatch, tmp_path):
+    monkeypatch.setattr(_macos, "_statfs_flags", lambda path: _macos.MNT_NOATIME | 1)
+    assert not _macos.atime_tracked(tmp_path)
+    monkeypatch.setattr(_macos, "_statfs_flags", lambda path: 0x4000)
+    assert _macos.atime_tracked(tmp_path)
+    monkeypatch.setattr(os, "ST_NOATIME", 1024, raising=False)
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=1024 | 1))
+    assert not _linux.atime_tracked(tmp_path)
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=1))
+    assert _linux.atime_tracked(tmp_path)
+
+
+@pytest.mark.macos
+def test_statfs_layout_is_sane(tmp_path):
+    flags = _macos._statfs_flags(tmp_path)
+    assert flags & 0x1000  # MNT_LOCAL: the temp dir is on a local volume
+    assert _macos.atime_tracked(tmp_path)
+
+
+@pytest.mark.linux
+def test_atime_tracked_runs_on_linux(tmp_path):
+    assert _linux.atime_tracked(tmp_path) is True

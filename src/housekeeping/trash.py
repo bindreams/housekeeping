@@ -15,8 +15,10 @@ from pathlib import Path
 
 import psutil
 
-from housekeeping import inuse, log
+from housekeeping import inuse, log, platform
 from housekeeping.config import Config
+from housekeeping.platform import Dir
+from housekeeping.platform._posix import _chmod_nofollow
 
 TRASH_NAME = ".housekeeping-trash"
 _ENTRY_NAME = re.compile(r"[0-9a-f]{16}")
@@ -164,29 +166,16 @@ def _rename_once(unit: Path, target: Path) -> bool:
     return True
 
 
-_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
-# The parent of the top path is only a dir_fd. O_SEARCH and O_PATH need search permission
-# only. The fallback O_RDONLY (macOS) also needs read permission on the parent.
-_OPEN_ROOT = (
-    (getattr(os, "O_SEARCH", None) or getattr(os, "O_PATH", None) or os.O_RDONLY)
-    | os.O_DIRECTORY
-    | _CLOEXEC
-)
-
-
 @dataclass
-class _Dir:
-    fd: int
+class _Open:
+    dir: Dir
     name: str
-    path: Path  # for messages only
-    parent: int
-    grant_parent: bool
+    parent: Dir
     children: list[str]
 
 
 def _delete(top: Path, *, in_trash: bool) -> None:
-    """Delete the tree bottom up, relative to open directory fds.
+    """Delete the tree bottom up, relative to open directories.
 
     It never follows a symlink and never crosses a file system. A failure raises
     Leftover (MountInTrash for a mount) in the trash. In place it raises _InPlaceFailure
@@ -195,77 +184,73 @@ def _delete(top: Path, *, in_trash: bool) -> None:
     fail = Leftover if in_trash else _InPlaceFailure
     mount_error = MountInTrash if in_trash else MountInUnit
     try:
-        root = os.open(top.parent, _OPEN_ROOT)
+        root = platform.open_dir(top.parent, grantable=in_trash)
     except FileNotFoundError:
         return
     except OSError as error:
         raise fail(error.errno, f"{top.parent}: {error.strerror}") from error
-    stack: list[_Dir] = []
+    stack: list[_Open] = []
 
-    def visit(parent: int, name: str, path: Path, grant_parent: bool) -> None:
+    def visit(parent: Dir, name: str) -> None:
         """Delete a non-directory. Open a directory and push it."""
-        parent_grant = (lambda: _fgrant(parent)) if grant_parent else None
+        path = parent.path / name
         try:
-            info = _attempt(lambda: os.lstat(name, dir_fd=parent), path, parent_grant, fail)
+            info = _attempt(lambda: parent.lstat(name), path, parent.grant, fail)
             if not stat.S_ISDIR(info.st_mode):
-                _attempt(lambda: os.unlink(name, dir_fd=parent), path, parent_grant, fail)
+                _attempt(lambda: parent.unlink(name), path, None, fail)
                 return
             if info.st_dev != dev:
                 raise mount_error(errno.EBUSY, f"{path} is a mount point")
-            own_grant = lambda: _grant_by_name(parent, name)
-            fd = _attempt(lambda: os.open(name, _OPEN_DIR, dir_fd=parent), path, own_grant, fail)
+            own_grant = lambda: parent.grant(name)
+            child = _attempt(lambda: parent.open(name, info), path, own_grant, fail)
         except FileNotFoundError:
             return
+        if child is None:
+            raise fail(f"{path} was replaced during the delete")
         try:
-            if os.fstat(fd).st_dev != dev:
-                raise mount_error(errno.EBUSY, f"{path} is a mount point")
-            children = _attempt(lambda: _list(fd), path, lambda: _fgrant(fd), fail)
+            children = _attempt(child.names, path, child.grant, fail)
         except BaseException:
-            os.close(fd)
+            child.close()
             raise
-        stack.append(_Dir(fd, name, path, parent, grant_parent, children))
+        stack.append(_Open(child, name, parent, children))
 
-    try:
-        dev = os.fstat(root).st_dev  # the top path must be on the same file system as its parent
-        visit(root, top.name, top, in_trash)
-        while stack:
-            current = stack[-1]
-            if current.children:
-                name = current.children.pop()
-                visit(current.fd, name, current.path / name, True)
-                continue
-            stack.pop()
-            os.close(current.fd)
-            grant = (lambda d=current: _fgrant(d.parent)) if current.grant_parent else None
-            with suppress(FileNotFoundError):
-                _attempt(
-                    lambda d=current: os.rmdir(d.name, dir_fd=d.parent),
-                    current.path, grant, fail,
-                )  # fmt: skip
-    finally:
-        for left in stack:
-            os.close(left.fd)
-        os.close(root)
-
-
-def _list(fd: int) -> list[str]:
-    with os.scandir(fd) as entries:
-        return [entry.name for entry in entries]
+    with root:
+        try:
+            dev = root.stat().st_dev  # the top path must be on the same file system as its parent
+            visit(root, top.name)
+            while stack:
+                current = stack[-1]
+                if current.children:
+                    visit(current.dir, current.children.pop())
+                    continue
+                stack.pop()
+                current.dir.close()
+                with suppress(FileNotFoundError):
+                    _attempt(
+                        lambda d=current: d.parent.rmdir(d.name),
+                        current.dir.path, None, fail,
+                    )  # fmt: skip
+        finally:
+            for left in stack:
+                left.dir.close()
 
 
 def _attempt[T](op: Callable[[], T], path: Path, grant: Callable[[], None] | None, fail) -> T:
-    """Run op. On PermissionError, run grant and retry once. Other errors become fail."""
+    """Run op. With a grant, a PermissionError runs it and retries once. Errors become fail.
+
+    FileNotFoundError from op passes through: the entry vanished.
+    """
     try:
         return op()
-    except PermissionError:
-        pass
     except FileNotFoundError:
         raise
+    except PermissionError as error:
+        if grant is None:
+            raise fail(error.errno, f"{path}: {error.strerror}") from error
     except OSError as error:
         raise fail(error.errno, f"{path}: {error.strerror}") from error
     try:
-        if grant is not None:
-            grant()
+        grant()
     except OSError as error:  # a failed grant is a failure, even for ENOENT
         raise fail(error.errno, f"{path}: {error.strerror}") from error
     try:
@@ -274,41 +259,3 @@ def _attempt[T](op: Callable[[], T], path: Path, grant: Callable[[], None] | Non
         raise
     except OSError as error:
         raise fail(error.errno, f"{path}: {error.strerror}") from error
-
-
-def _fgrant(fd: int) -> None:
-    """Add S_IRWXU to an open directory."""
-    mode = stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_IRWXU
-    try:
-        os.fchmod(fd, mode)
-    except OSError as error:
-        if error.errno != errno.EBADF or not hasattr(os, "O_PATH"):
-            raise
-        os.chmod(f"/proc/self/fd/{fd}", mode)  # an O_PATH fd cannot take fchmod
-
-
-def _grant_by_name(parent: int, name: str) -> None:
-    """Add S_IRWXU to a directory that cannot be opened."""
-    info = os.lstat(name, dir_fd=parent)
-    if not stat.S_ISLNK(info.st_mode):
-        _chmod_nofollow(name, stat.S_IMODE(info.st_mode) | stat.S_IRWXU, dir_fd=parent)
-
-
-def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -> None:
-    """Chmod the path itself. Never touch a symlink, and fail closed if that is not possible."""
-    if stat.S_ISLNK(os.lstat(path, dir_fd=dir_fd).st_mode):
-        return
-    if os.chmod in os.supports_follow_symlinks and (
-        dir_fd is None or os.chmod in os.supports_dir_fd
-    ):
-        os.chmod(path, mode, dir_fd=dir_fd, follow_symlinks=False)
-    elif hasattr(os, "O_PATH"):
-        # Linux: chmod through the magic link of an O_PATH fd, which pins the inode.
-        pinned = os.open(path, os.O_PATH | os.O_NOFOLLOW | _CLOEXEC, dir_fd=dir_fd)
-        try:
-            if not stat.S_ISLNK(os.fstat(pinned).st_mode):
-                os.chmod(f"/proc/self/fd/{pinned}", mode)
-        finally:
-            os.close(pinned)
-    else:
-        raise PermissionError(errno.EPERM, "cannot change a mode without following a symlink")

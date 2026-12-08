@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from housekeeping import log
-from housekeeping.evidence import set_atime_fd
+from housekeeping.platform._macos import set_atime_fd
 
 _FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
 _NOATIME = getattr(os, "O_NOATIME", 0)  # Linux only
