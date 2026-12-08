@@ -300,7 +300,7 @@ The release commit and D differ only in the pin lines.
 - It is in doubt when a symlink in a pointer bucket points to no archive.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.
-- The chore skips the night when prek holds `<root>/.lock`. prek holds it while it clones a repository.
+- The chore skips the night when prek holds `<root>/.lock`. prek 0.5.12 and newer hold it while any prek command runs. Older prek holds it while it clones a repository.
 - The chore follows a symlink at the root. A symlink in a hook venv that points into the archives counts as a reference, by the real path or by the path through the symlinked root.
 - The chore skips a symlink at `repos`, `hooks`, `scratch`, `tools`, `cache`, `cache/uv` or `patches`, and logs a warning.
   A symlink that is a unit is removed. The chore does not follow it.

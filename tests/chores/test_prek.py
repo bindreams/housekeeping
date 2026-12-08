@@ -10,14 +10,15 @@ from conftest import CHORES, run_chore, simulate_now, stamp
 from hookfixtures import (
     hold_flock,
     make_hook_repo,
+    make_pausing_project,
     make_project,
     make_python_project,
+    paused_in_hook,
     put,
     run,
     seed_state,
     snapshot,
     tool_env,
-    tool_waits_for_lock,
     without,
 )
 from uvfixtures import make_wheel
@@ -220,14 +221,21 @@ def test_prek_pointer_keeps_its_archive_and_prek_recovers(home, tmp_path, now):
 
 
 @pytest.mark.prek
-def test_prek_lock_kind(home, tmp_path, project):
-    """prek waits on a held flock of `<cache>/.lock`, so the chore takes the same kind."""
-    env, work = project
+def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
+    """prek holds a shared flock on `<cache>/.lock` while it runs, and the chore's exclusive
+    flock of the same file finds it busy."""
+    env = tool_env(tmp_path, home)
+    env |= {"HK_READY": str(tmp_path / "ready"), "HK_RELEASE": str(tmp_path / "release")}
+    work = make_pausing_project(env, tmp_path / "project")
     root = Path(env["PREK_HOME"])
-    output = tool_waits_for_lock(
-        ["prek", "run", "--all-files"], env, work, root / ".lock", "Waiting to acquire lock"
-    )
-    assert "Passed" in output, output
+    patch = put(root, "patches", "p")
+    stamp(patch, now - 100 * DAY)
+    with paused_in_hook(["prek", "run", "--all-files"], env, work):
+        result = chore(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert "prek holds the cache lock" in result.stderr and patch.exists()
+    assert chore(home, now, root=root).returncode == 0
+    assert not patch.exists()
 
 
 @pytest.mark.prek

@@ -159,6 +159,77 @@ def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
     return (output + rest).decode(errors="replace")
 
 
+PAUSING_CONFIG = """\
+repos:
+  - repo: local
+    hooks:
+      - id: pause
+        name: pause
+        entry: sh -c 'echo > "$HK_READY"; read line < "$HK_RELEASE"'
+        language: system
+        pass_filenames: false
+        always_run: true
+"""
+
+
+def make_pausing_project(env, directory: Path) -> Path:
+    """A project whose hook writes a line to the FIFO `$HK_READY`, then waits for a line from
+    the FIFO `$HK_RELEASE`. No network."""
+    make_repo(env, directory)
+    (directory / ".pre-commit-config.yaml").write_text(PAUSING_CONFIG)
+    git(env, directory, "add", ".")
+    git(env, directory, "commit", "-q", "-m", "init")
+    return directory
+
+
+@contextmanager
+def paused_in_hook(argv, env, cwd):
+    """Run the tool on a `make_pausing_project` until its hook starts. The block runs while
+    the hook waits. Then the hook goes on, and the tool must pass.
+
+    The test holds both ends of each FIFO, so no open blocks and no read sees an end of file.
+    The 60 s bound fails the test when the tool stops before its hook starts.
+    """
+    for name in ("HK_READY", "HK_RELEASE"):
+        os.mkfifo(env[name])
+    fds = [
+        os.open(env[name], mode | os.O_NONBLOCK)
+        for name in ("HK_READY", "HK_RELEASE")
+        for mode in (os.O_RDONLY, os.O_WRONLY)  # a FIFO opens for writing once it has a reader
+    ]
+    ready, release = fds[0], fds[3]
+    child = subprocess.Popen(
+        argv,
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    output = b""
+    try:
+        out = child.stdout.fileno()
+        while True:
+            readable, _, _ = select.select([ready, out], [], [], FAILURE_BOUND)
+            assert readable, f"the hook did not start in {FAILURE_BOUND} s: {output!r}"
+            if ready in readable:
+                break
+            chunk = os.read(out, 4096)
+            assert chunk, f"the tool ended before its hook started: {output!r}"
+            output += chunk
+        yield
+        os.write(release, b"\n")
+        rest, _ = child.communicate(timeout=FAILURE_BOUND)
+    except BaseException:
+        child.kill()
+        raise
+    finally:
+        child.stdout.close()
+        for fd in fds:
+            os.close(fd)
+    assert child.returncode == 0, (output + rest).decode(errors="replace")
+
+
 # Trees -----
 
 
