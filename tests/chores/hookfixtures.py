@@ -193,8 +193,7 @@ def hook_started(ready: int) -> bool:
 def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: int) -> None:
     """Wait until `/proc/locks` shows `child` blocked on a flock of `lock`. Linux only.
 
-    Fail when the hook of `paused_in_hook` starts or the child ends first. The 60 s bound fails
-    the test when the child does neither.
+    Fail when the hook of `paused_in_hook` starts or the child ends first, or after FAILURE_BOUND.
     """
     inode = os.stat(lock).st_ino
     deadline = time.monotonic() + FAILURE_BOUND
@@ -202,7 +201,7 @@ def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: int) -> No
         assert not hook_started(ready), "the hook started without waiting on the lock"
         assert child.poll() is None, "the tool ended without waiting on the lock"
         assert time.monotonic() < deadline, f"no wait on the lock in {FAILURE_BOUND} s"
-        time.sleep(0.01)  # a pause between checks, not a proof
+        time.sleep(0.01)
 
 
 def blocked_on_flock(pid: int, inode: int) -> bool:
@@ -224,7 +223,7 @@ def paused_in_hook(argv, env, cwd, *, before_hook=None):
 
     The test holds both ends of each FIFO, so no open blocks and no read sees an end of file.
     `before_hook(child, ready)` runs once the tool has started, with the read end of
-    `$HK_READY`. The 60 s bound fails the test when the tool stops before its hook starts.
+    `$HK_READY`. The bound fails the test when the hook does not start.
 
     On a failure the tool and its hook, one process group, are killed while the FIFO ends are
     still open: a hook that opened a FIFO after the test closed its end would block forever.

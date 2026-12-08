@@ -11,7 +11,7 @@ the debug log of the last real run. It never touches the logs.
 
 Config key: `root` (the cache directory). Default: `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`.
 prek 0.5.12 and newer hold a shared flock on `<root>/.lock` while a command runs; older prek
-holds an flock on it while it clones a repository.
+holds it while it clones a repository.
 
 prek runs uv with only `UV_CACHE_DIR` set (source v0.5.5 and v0.3.6), so a `UV_LINK_MODE` or a
 `link-mode` in a `uv.toml` reaches it. prek makes a venv only below `<root>/hooks` (`uv venv` and
