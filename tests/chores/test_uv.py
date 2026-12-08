@@ -146,6 +146,12 @@ def names(path):
     return sorted(p.name for p in path.iterdir()) if path.exists() else []
 
 
+def bucket(cache, name):
+    """The `<name>-v*` bucket that uv made. Its version changes between uv releases."""
+    (found,) = cache.glob(f"{name}-v*")
+    return found
+
+
 @pytest.fixture
 def cache(tmp_path):
     return tmp_path / "cache"
@@ -163,11 +169,11 @@ def test_aged_cache_reaped_and_uv_recovers(home, cache, work, find_links, now):
     make_env(cache, find_links, work, "foo", "bar")
     make_venv(cache, find_links, work / "old", "foo", "bar", cwd=work)
     assert chore(home, cache, now).returncode == 0
-    assert names(cache / "environments-v2") != []
+    assert names(bucket(cache, "environments")) != []
     result = chore(home, cache, now + 15 * DAY)
     assert result.returncode == 0, result.stderr
-    assert names(cache / "environments-v2") == []
-    assert list((cache / "wheels-v7").glob("*/*")) == []
+    assert names(bucket(cache, "environments")) == []
+    assert list(bucket(cache, "wheels").glob("*/*")) == []
     make_venv(cache, find_links, work / "new", "foo", "bar", cwd=work)
     assert imports(work / "new", "foo") == "1"
     assert imports(work / "old", "bar") == "1"
@@ -177,9 +183,9 @@ def test_aged_cache_reaped_and_uv_recovers(home, cache, work, find_links, now):
 def test_cached_environment_used_today_kept(home, cache, work, find_links, now):
     make_env(cache, find_links, work, "foo")
     assert chore(home, cache, now).returncode == 0
-    (group,) = (cache / "environments-v2").iterdir()
-    (link,) = group.iterdir()
-    archive = cache / "archive-v0" / os.readlink(link).rsplit("/", 1)[1]
+    (group,) = bucket(cache, "environments").iterdir()
+    (link,) = [path for path in group.iterdir() if path.is_symlink()]
+    archive = bucket(cache, "archive") / os.readlink(link).rsplit("/", 1)[1]
     stamp_tree(archive, now + 15 * DAY - 3600)
     stamp(link, now + 15 * DAY - 3600)
     assert chore(home, cache, now + 15 * DAY).returncode == 0
@@ -191,12 +197,13 @@ def test_cached_environment_used_today_kept(home, cache, work, find_links, now):
 def test_archive_behind_fresh_wheel_pointer_kept(home, cache, work, find_links, now):
     make_venv(cache, find_links, work / "v", "foo", cwd=work)
     assert chore(home, cache, now).returncode == 0
-    pointers = [p for p in (cache / "wheels-v7").rglob("*") if p.is_symlink()]
+    wheels = bucket(cache, "wheels")
+    pointers = [p for p in wheels.rglob("*") if p.is_symlink()]
     assert len(pointers) == 1
     pointer = pointers[0]
-    archive = cache / "archive-v0" / os.readlink(pointer).rsplit("/", 1)[1]
+    archive = bucket(cache, "archive") / os.readlink(pointer).rsplit("/", 1)[1]
     for parent in pointer.parents:
-        if parent == cache / "wheels-v7":
+        if parent == wheels:
             break
         stamp(parent, now + 14 * DAY)
     stamp(pointer, now + 14 * DAY)
@@ -214,12 +221,13 @@ def test_git_and_sdist_caches_reaped_and_uv_recovers(home, cache, work, find_lin
     python = str(work / "v" / "bin" / "python")
     args = ["pip", "install", "--python", python, "--no-index", "--find-links", str(find_links)]
     uv(cache, *args, "bar", requirement, cwd=work)
-    assert names(cache / "git-v1" / "checkouts") and names(cache / "git-v1" / "db")
+    git_cache = bucket(cache, "git")
+    assert names(git_cache / "checkouts") and names(git_cache / "db")
     assert chore(home, cache, now).returncode == 0
     result = chore(home, cache, now + 15 * DAY)
     assert result.returncode == 0, result.stderr
-    assert names(cache / "git-v1" / "checkouts") == [] and names(cache / "git-v1" / "db") == []
-    assert list((cache / "sdists-v10").glob("*/*")) == []
+    assert names(git_cache / "checkouts") == [] and names(git_cache / "db") == []
+    assert list(bucket(cache, "sdists").glob("*/*")) == []
     make_venv(cache, find_links, work / "new", "bar", cwd=work)
     assert imports(work / "new", "bar") == "1"
 
