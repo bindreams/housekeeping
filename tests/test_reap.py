@@ -121,6 +121,17 @@ def test_group_kept_when_any_member_in_use(tmp_path, cycle, used):
     assert ctx.state.last_used(group) == NOW + 3 * DAY
 
 
+def test_group_takes_evidence_only_from_the_members_that_show_use(tmp_path, cycle):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    group = Group((first, second))
+    measured = sum(reap_module.look(p, now=NOW, reset=False).size for p in (first, second))
+    cycle(NOW, [group], shows_use=lambda unit: (first,))
+    os.utime(second / "data", (NOW + 2 * DAY, NOW + 2 * DAY))
+    ctx, result = cycle(NOW + 3 * DAY, [group], shows_use=lambda unit: (first,))
+    assert result == [group] and not first.exists() and not second.exists()
+    assert ctx.freed == measured
+
+
 @pytest.mark.parametrize("window", [TRACKED, UNTRACKED, RESCUE])
 def test_boundaries_exactly_2_14_90_days_kept(tmp_path, cycle, window):
     unit = make_unit(tmp_path)

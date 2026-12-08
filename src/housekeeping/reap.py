@@ -4,7 +4,7 @@ import os
 import stat
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -138,14 +138,19 @@ def reap(
     size: Callable[[Unit], int] | None = None,
     keep: Callable[[Unit], str | None] | None = None,
     log_units: bool = True,
+    shows_use: Callable[[Unit], Sequence[Path]] = members,
 ) -> list[Unit]:
-    """Delete the units that the rule selects. Return the deleted ones, or the would-be ones."""
+    """Delete the units that the rule selects. Return the deleted ones, or the would-be ones.
+
+    Without `evidence`, the idle rule looks for use only in the members that `shows_use` returns.
+    """
     units = list(dict.fromkeys(units))  # a unit listed twice counts once
     if (idle is None) == (age is None):
         raise ValueError("Give exactly one of idle and age.")
     if any(isinstance(unit, str) for unit in units) and (evidence is None or delete is None):
         raise ValueError("A str unit needs both evidence and delete.")
-    return _Reap(ctx, idle, age, evidence, delete, size, keep, log_units).run(units)
+    reaper = _Reap(ctx, idle, age, evidence, delete, size, keep, log_units, shows_use)
+    return reaper.run(units)
 
 
 @dataclass
@@ -158,6 +163,7 @@ class _Reap:
     size: Callable[[Unit], int] | None
     keep: Callable[[Unit], str | None] | None
     log_units: bool
+    shows_use: Callable[[Unit], Sequence[Path]]
 
     def __post_init__(self) -> None:
         self.window = (self.idle if self.idle is not None else self.age).total_seconds()
@@ -195,9 +201,9 @@ class _Reap:
             self.mark_in_use(unit)
             return _KEEP
         if self.idle is not None:
-            due, parts = self.idle_rule(unit, paths)
+            due, sizes = self.idle_rule(unit, paths)
         else:
-            due, parts = self.age_rule(unit, present), None
+            due, sizes = self.age_rule(unit, present), {}
         if not due:
             return _KEEP
         reason = self.keep(unit) if self.keep else None
@@ -206,32 +212,35 @@ class _Reap:
             return _KEEP
         if self.size:
             return _Plan(self.size(unit), None)
-        if parts is None and paths:
-            parts = tuple(look(p, now=self.ctx.now, reset=False).size for p in paths)
-        return _Plan(None if parts is None else sum(parts), parts)
+        if not paths:
+            return _Plan(None, None)
+        parts = tuple(
+            sizes[p] if p in sizes else look(p, now=self.ctx.now, reset=False).size for p in paths
+        )
+        return _Plan(sum(parts), parts)
 
-    def idle_rule(self, unit: Unit, paths: tuple[Path, ...]) -> tuple[bool, tuple[int, ...] | None]:
-        """Return whether the unit is due, and the member sizes if the evidence look found them."""
+    def idle_rule(self, unit: Unit, paths: tuple[Path, ...]) -> tuple[bool, dict[Path, int]]:
+        """Return whether the unit is due, and the member sizes that its evidence look measured."""
         now = self.ctx.now
-        known = None
+        sizes: dict[Path, int] = {}
         if self.evidence:
             found = self.evidence(unit)
             if found is not None and found > now:
                 found = None  # a future time is unknown
         else:
-            looks = [look(path, now=now, reset=not self.dry) for path in paths]
-            found, tracked = last_used(looks, now=now)
+            seen = {path: look(path, now=now, reset=not self.dry) for path in self.shows_use(unit)}
+            found, tracked = last_used(seen.values(), now=now)
             if not tracked:
                 log.info(f"kept {key(unit)}: atime is not tracked on this file system")
-                return False, None
-            known = tuple(seen.size for seen in looks)
+                return False, {}
+            sizes = {path: result.size for path, result in seen.items()}
         before = self.ctx.state.last_used(unit, now)
         if before is None:
             last = now  # the first sighting counts as used now
         else:
             last = before if found is None else max(found, before)
         self.ctx.state.record(unit, last)
-        return now - last > self.window, known
+        return now - last > self.window, sizes
 
     def age_rule(self, unit: Unit, present: tuple[Path, ...]) -> bool:
         now = self.ctx.now
