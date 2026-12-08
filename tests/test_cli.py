@@ -681,6 +681,7 @@ def test_file_limit_raised_for_runner_and_chores(env):
 
 
 @pytest.mark.uv
+@pytest.mark.network
 def test_real_uv_runs_chore(tmp_path, monkeypatch):
     repo = Path(__file__).resolve().parents[1]
     clone = tmp_path / "clone"

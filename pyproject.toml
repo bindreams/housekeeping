@@ -36,6 +36,7 @@ markers = [
     "rustup: needs the real rustup",
     "macos: needs macOS",
     "linux: needs Linux",
+    "network: needs network access (PyPI)",
 ]
 
 [tool.ruff]
