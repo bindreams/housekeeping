@@ -452,6 +452,7 @@ def test_lsof_pids_are_returned(tmp_path, monkeypatch):
     assert inuse._lsof_paths()[1] == {os.getpid(), 7, 8}
 
 
+@pytest.mark.macos  # canonical() binds the macOS libc for the absolute argument
 def test_process_that_lsof_does_not_list_is_logged(tmp_path, monkeypatch, capsys):
     lsof_lists(tmp_path, monkeypatch, 7)
     fake_processes(
