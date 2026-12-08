@@ -255,6 +255,7 @@ The release commit and D differ only in the pin lines.
 - The chore skips a symlink at `builds-v*`, `git-v*`, `interpreter-v*`, `python-v*`, `binaries-v*`, `osv-v*`, `archive-v*`, `simple-v*` or `flat-index-v*` in the root, and logs a warning.
 - The chore skips the night when uv holds the cache lock. A long-running uv process, such as a `uvx` MCP server, blocks the cleanup for as long as it runs.
 - An archive that no symlink points to goes after 14 days. Other entries go after 2 days without use.
+- A cached environment goes with its build lock `<hash>.lock`. This is safe: the chore holds the uv cache lock `<root>/.lock` exclusively while it deletes.
 - The chore keeps every archive when it finds the symlink link mode.
   It reads `UV_LINK_MODE`, and `link-mode` or `[pip] link-mode` in each `uv.toml` that uv reads at the user and system level.
 - The chore cannot see a `uv.toml` or a `pyproject.toml` with `[tool.uv]` in the working directory of uv or a parent directory, such as `~/uv.toml`. It also cannot see the `--link-mode` flag.

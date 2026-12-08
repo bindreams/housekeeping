@@ -301,6 +301,54 @@ def test_emptied_env_group_dir_removed(home, cache, tmp_path, now):
     assert fresh.parent.exists() and fresh_archive.exists()
 
 
+# Build locks -----
+
+
+def build_lock(link):
+    """The `<link>.lock` that uv 0.13.8+ leaves beside an environment link it built."""
+    lock = link.with_name(f"{link.name}.lock")
+    lock.write_text("")
+    return lock
+
+
+def test_env_group_with_its_build_lock_is_removed(home, cache, tmp_path, now):
+    link, archive = link_archive(cache, "g", "l")
+    build_lock(link)
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert not link.parent.exists() and not archive.exists()
+
+
+def test_build_lock_is_paired_with_its_link_by_name(home, cache, tmp_path, now):
+    stale, _ = link_archive(cache, "g", "a", "a1")
+    fresh, fresh_archive = link_archive(cache, "g", "a-b", "a2")  # lists between `a` and `a.lock`
+    build_lock(stale)
+    build_lock(fresh)
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp_tree(fresh_archive, now + 3 * DAY)
+    stamp(fresh, now + 3 * DAY)
+    result = chore(home, cache, now + 3 * DAY + 1, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert names(stale.parent) == ["a-b", "a-b.lock"]
+
+
+@pytest.mark.parametrize("env", [{}, {"UV_LINK_MODE": "symlink"}], ids=["copy", "symlink"])
+def test_lone_build_lock_is_an_idle_unit(home, cache, tmp_path, now, env):
+    group = cache / "environments-v2" / "g"
+    group.mkdir(parents=True)
+    lock = group / "h.lock"
+    lock.write_text("")
+    exe = fake_uv(tmp_path)
+    assert chore(home, cache, now, uv_exe=exe, env=env).returncode == 0
+    assert lock.exists()
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe, env=env)
+    assert result.returncode == 0, result.stderr
+    assert not group.exists()
+
+
 def test_orphan_archive_ages_out_after_pointer_gone(home, cache, tmp_path, now):
     archive = make_dir(cache / "archive-v0" / "a1")
     stamp(archive, now)
@@ -949,6 +997,22 @@ def test_env_link_with_recently_read_shared_archive_kept(home, cache, tmp_path, 
     assert link.is_symlink() and pointer.exists() and archive.exists()
     assert chore(home, cache, now + 6 * DAY, uv_exe=exe).returncode == 0
     assert not link.is_symlink() and not pointer.exists()
+
+
+def test_env_link_and_build_lock_take_the_evidence_of_the_link(home, cache, tmp_path, now):
+    link, archive = link_archive(cache, "g", "l", "a1")
+    lock = build_lock(link)
+    pointer = make_dir(cache / "wheels-v7" / "index" / "h")
+    (pointer / "p").symlink_to("../../../archive-v0/a1")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp_tree(archive, now + 2 * DAY)
+    assert chore(home, cache, now + 3 * DAY, uv_exe=exe).returncode == 0
+    assert link.is_symlink() and lock.exists()
+    stamp(lock, now + 5 * DAY)  # uv opens the lock only to build: it is no use of the environment
+    result = chore(home, cache, now + 6 * DAY, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert not link.parent.exists() and archive.exists()
 
 
 def test_pointer_kept_only_by_recent_archive_read(home, cache, tmp_path, now):

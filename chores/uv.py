@@ -278,7 +278,7 @@ class Cache:
     def environment_units(
         self, refs: dict[Path, list[Path]] | None, symlinks: bool
     ) -> tuple[list[Unit], list[Unit], set[Path]]:
-        """Return venvs and env groups, the link-only units, and the group directories."""
+        """Return venvs, env groups and lone build locks, the link units, and the group dirs."""
         plain: list[Unit] = []
         linked: list[Unit] = []
         group_dirs: set[Path] = set()
@@ -288,9 +288,15 @@ class Cache:
                     plain.append(entry)
                     continue
                 group_dirs.add(entry)
+                listed = children(entry, errors=self.ctx.errors)
+                names = {path.name for path in listed}
+                links = [path for path in listed if not path.name.endswith(".lock")]
+                # uv builds `<h>` under the lock `<h>.lock` and never removes it.
+                # A lock without its `<h>` is left from a failed build.
+                plain += [p for p in listed if p.name.endswith(".lock") and p.stem not in names]
                 if symlinks or refs is None:
                     continue  # an archive may have a user that the walk cannot see
-                for link in children(entry, errors=self.ctx.errors):
+                for link in links:
                     try:
                         archive = self.links.archive_of(link)
                     except OSError as error:
@@ -298,10 +304,12 @@ class Cache:
                         continue
                     if archive is None:
                         continue
+                    lock = entry / f"{link.name}.lock"
+                    beside = (lock,) if lock.name in names else ()
                     if refs.get(archive) == [link]:
-                        plain.append(Group((link, archive)))
+                        plain.append(Group((link, archive, *beside)))
                     else:
-                        linked.append(link)
+                        linked.append(Group((link, *beside)))
         return plain, linked, group_dirs
 
     def entries(self, pattern: str) -> list[Path]:
@@ -346,7 +354,7 @@ class Cache:
             return seen[archive]
 
         def evidence(unit: Unit) -> float | None:
-            (path,) = members(unit)
+            path = members(unit)[0]  # a build lock is no use: uv opens it only to build
             links = [path] if path.is_symlink() else self.symlinks_in(path)
             archives = dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
             looks = [look(path, now=self.ctx.now, reset=not dry_run())]
@@ -369,7 +377,7 @@ def clean(ctx: Context, root: Path) -> None:
     done = reap(ctx, plain, idle=TRACKED)
     done += reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
     if not dry_run():
-        remove_empty(ctx, {members(unit)[0].parent for unit in done} & group_dirs)
+        remove_empty(ctx, {path.parent for unit in done for path in members(unit)} & group_dirs)
     if symlinks:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
