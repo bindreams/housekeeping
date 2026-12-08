@@ -149,6 +149,8 @@ def reap(
         raise ValueError("Give exactly one of idle and age.")
     if any(isinstance(unit, str) for unit in units) and (evidence is None or delete is None):
         raise ValueError("A str unit needs both evidence and delete.")
+    if shows_use is not members and (evidence is not None or idle is None):
+        raise ValueError("shows_use needs the idle rule without evidence.")
     reaper = _Reap(ctx, idle, age, evidence, delete, size, keep, log_units, shows_use)
     return reaper.run(units)
 
@@ -228,7 +230,10 @@ class _Reap:
             if found is not None and found > now:
                 found = None  # a future time is unknown
         else:
-            seen = {path: look(path, now=now, reset=not self.dry) for path in self.shows_use(unit)}
+            shown = self.shows_use(unit)
+            if not shown:
+                raise ValueError(f"shows_use gave no member of {key(unit)}.")
+            seen = {path: look(path, now=now, reset=not self.dry) for path in shown}
             found, tracked = last_used(seen.values(), now=now)
             if not tracked:
                 log.info(f"kept {key(unit)}: atime is not tracked on this file system")

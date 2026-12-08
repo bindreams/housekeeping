@@ -306,6 +306,18 @@ def test_preconditions_raise(tmp_path, begin):
         reap(ctx, ["key"], idle=TRACKED, evidence=lambda unit: None)
     with pytest.raises(ValueError):
         reap(ctx, ["key"], age=TRACKED, delete=lambda unit: True)
+    with pytest.raises(ValueError):
+        reap(ctx, [unit], idle=TRACKED, evidence=lambda unit: None, shows_use=lambda unit: ())
+    with pytest.raises(ValueError):
+        reap(ctx, [unit], age=TRACKED, shows_use=lambda unit: ())
+
+
+def test_a_unit_with_no_member_that_shows_use_raises(tmp_path, begin):
+    unit = make_unit(tmp_path)
+    ctx = begin(NOW)
+    with pytest.raises(ValueError, match=str(unit)):
+        reap(ctx, [unit], idle=TRACKED, shows_use=lambda unit: ())
+    assert unit.exists()
 
 
 def test_opaque_unit_needs_callbacks(tmp_path, cycle, monkeypatch, used, capsys):
