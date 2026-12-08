@@ -196,22 +196,25 @@ def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: int) -> No
     Fail when the hook of `paused_in_hook` starts or the child ends first. The 60 s bound fails
     the test when the child does neither.
     """
-    info = os.stat(lock)
-    file = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    inode = os.stat(lock).st_ino
     deadline = time.monotonic() + FAILURE_BOUND
-    while not blocked_on_flock(child.pid, file):
+    while not blocked_on_flock(child.pid, inode):
         assert not hook_started(ready), "the hook started without waiting on the lock"
         assert child.poll() is None, "the tool ended without waiting on the lock"
         assert time.monotonic() < deadline, f"no wait on the lock in {FAILURE_BOUND} s"
         time.sleep(0.01)  # a pause between checks, not a proof
 
 
-def blocked_on_flock(pid: int, file: str) -> bool:
-    """Whether `/proc/locks` has a waiter line such as `8: -> FLOCK ADVISORY READ <pid> <file>
-    0 EOF`, where `file` is `<major>:<minor>:<inode>` with the device numbers in hex."""
+def blocked_on_flock(pid: int, inode: int) -> bool:
+    """Whether `/proc/locks` has a waiter line such as `8: -> FLOCK ADVISORY READ <pid>
+    00:59:<inode> 0 EOF`.
+
+    The device is left out: `/proc/locks` prints the device of the superblock, which differs
+    from `st_dev` on a btrfs subvolume and on some overlayfs setups. The pid pins the waiter.
+    """
     with open("/proc/locks") as locks:
         waiters = [line.split() for line in locks if line.split()[1:3] == ["->", "FLOCK"]]
-    return any(int(f[5]) == pid and f[6] == file for f in waiters)
+    return any(int(f[5]) == pid and int(f[6].rsplit(":", 1)[1]) == inode for f in waiters)
 
 
 @contextmanager
@@ -260,7 +263,11 @@ def paused_in_hook(argv, env, cwd, *, before_hook=None):
         os.write(release, b"\n")
         rest, _ = child.communicate(timeout=FAILURE_BOUND)
     except BaseException:
-        os.killpg(child.pid, signal.SIGKILL)
+        if child.returncode is None:  # once reaped, the group id may name another group
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # the whole group has ended
         child.wait()
         raise
     finally:
