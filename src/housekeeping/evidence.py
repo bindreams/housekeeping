@@ -2,8 +2,9 @@
 
 import os
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from housekeeping import log, platform
@@ -70,18 +71,22 @@ class _Walk:
                 self.newest = value
 
     def top(self, path: Path, info: os.stat_result) -> None:
-        """Look at a regular file or a directory that lstat found, through its parent."""
-        try:
+        """Look at a regular file or a directory that lstat found."""
+        if stat.S_ISDIR(info.st_mode):
+            opening = lambda: platform.open_dir(path, grantable=False, seen=info)
+            top = self.open_dir(path, info, opening)
+            if top is not None:
+                self.tree(top)
+            return
+        if not self.reset:
+            self.count(info)
+            return
+        try:  # the re-arm reaches the file through its parent
             parent = platform.open_dir(path.parent, grantable=False)
         except (FileNotFoundError, NotADirectoryError):  # the unit vanished with its parent
             return
         with parent:
-            if stat.S_ISREG(info.st_mode):
-                self.file(parent, path.name, info)
-                return
-            top = self.open_dir(parent, path.name, info)
-        if top is not None:
-            self.tree(top)
+            self.file(parent, path.name, info)
 
     def tree(self, top: Dir) -> None:
         """Walk relative to open directories, without recursion. Never enter a swapped-in symlink.
@@ -100,7 +105,9 @@ class _Walk:
                     frame.dir.close()
                     continue
                 name, info = frame.pending.pop()
-                child = self.open_dir(frame.dir, name, info)
+                child = self.open_dir(
+                    frame.dir.path / name, info, partial(frame.dir.open, name, info)
+                )
                 if not frame.pending:
                     stack.pop()
                     frame.dir.close()
@@ -110,15 +117,17 @@ class _Walk:
             for frame in stack:
                 frame.dir.close()
 
-    def open_dir(self, parent: Dir, name: str, info: os.stat_result) -> Dir | None:
+    def open_dir(
+        self, path: Path, info: os.stat_result, opening: Callable[[], Dir | None]
+    ) -> Dir | None:
         """Open a directory that lstat found. None if it vanished, was swapped or is unreadable."""
         try:
-            return parent.open(name, info)
+            return opening()
         except FileNotFoundError:
             return None
         except PermissionError:
             self.note(info.st_mtime, info.st_ctime)  # the parent did this, but the top has none
-            log.debug(f"{parent.path / name} cannot be read, so its contents are skipped")
+            log.debug(f"{path} cannot be read, so its contents are skipped")
             return None
 
     def enter(self, stack: list[_Frame], current: Dir) -> None:
@@ -164,6 +173,9 @@ class _Walk:
                 self.unresettable = True
         except FileNotFoundError:
             return
+        self.count(info)
+
+    def count(self, info: os.stat_result) -> None:
         self.size += info.st_size
         self.note(info.st_atime, info.st_mtime)
 

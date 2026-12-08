@@ -409,6 +409,22 @@ def test_unreadable_unit_root_counts_by_its_own_times(tmp_path, mode, file_syste
     assert "unit cannot be" in capsys.readouterr().err
 
 
+@pytest.mark.posix
+@pytest.mark.parametrize("reset", [False, True])
+def test_unit_under_a_search_only_parent_is_walked(tmp_path, reset):
+    parent = tmp_path / "parent"
+    unit = parent / "unit"
+    touch(unit / "sub" / "f", atime=1_000_030, mtime=1_000_080, text="12")
+    os.utime(unit / "sub", (1_000_010, 1_000_010))
+    os.utime(unit, (1_000_010, 1_000_010))
+    parent.chmod(0o100)
+    try:
+        seen = look(unit, now=NOW, reset=reset)
+    finally:
+        parent.chmod(0o755)
+    assert seen.last_used == 1_000_080 and seen.size == 2
+
+
 def open_fds():
     return len(os.listdir("/dev/fd"))
 

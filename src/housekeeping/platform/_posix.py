@@ -11,7 +11,7 @@ from housekeeping.platform._common import GrantFailed
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
-# A walk enters through the parent of its top, which is only a dir_fd. O_SEARCH and O_PATH
+# The trash walk enters through the parent of its top, only a dir_fd. O_SEARCH and O_PATH
 # need search permission only. The fallback O_RDONLY (macOS) also needs read permission.
 _OPEN_ROOT = (
     (getattr(os, "O_SEARCH", None) or getattr(os, "O_PATH", None) or os.O_RDONLY)
@@ -32,9 +32,15 @@ class FdDir:
         self.grantable = grantable
 
     @classmethod
-    def at(cls, path: Path, *, grantable: bool) -> Self:
-        """Open the path, following links in it. On Linux the fd can reach entries but not list."""
-        return cls(os.open(path, _OPEN_ROOT), Path(path), grantable=grantable)
+    def at(cls, path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> Self | None:
+        """Open the path. Without `seen`, follow links in it; on Linux the fd cannot list.
+
+        With `seen`, as Dir.open: the path itself, never followed, and None unless it is
+        the directory that `seen` describes.
+        """
+        if seen is None:
+            return cls(os.open(path, _OPEN_ROOT), Path(path), grantable=grantable)
+        return cls._verified(path, seen, Path(path), dir_fd=None, grantable=grantable)
 
     def stat(self) -> os.stat_result:
         return os.fstat(self.fd)
@@ -47,8 +53,21 @@ class FdDir:
         return os.lstat(name, dir_fd=self.fd)
 
     def open(self, name: str, seen: os.stat_result) -> Self | None:
+        return self._verified(name, seen, self.path / name, dir_fd=self.fd, grantable=True)
+
+    @classmethod
+    def _verified(
+        cls,
+        name: str | Path,
+        seen: os.stat_result,
+        path: Path,
+        *,
+        dir_fd: int | None,
+        grantable: bool,
+    ) -> Self | None:
+        """Open a directory without following it. None unless it is the one `seen` describes."""
         try:
-            fd = os.open(name, _OPEN_DIR, dir_fd=self.fd)
+            fd = os.open(name, _OPEN_DIR, dir_fd=dir_fd)
         except NotADirectoryError:
             return None
         except OSError as error:
@@ -63,7 +82,7 @@ class FdDir:
         if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
             os.close(fd)  # swapped for another directory
             return None
-        return type(self)(fd, self.path / name, grantable=True)
+        return cls(fd, path, grantable=grantable)
 
     def unlink(self, name: str) -> None:
         self._granting(lambda: os.unlink(name, dir_fd=self.fd))

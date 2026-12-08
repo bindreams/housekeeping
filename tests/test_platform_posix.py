@@ -48,8 +48,16 @@ def locked(tmp_path):
 # Dir.open =====
 
 
+def open_checked(via, parent, name, seen):
+    """Dir.open, or open_dir with `seen` on the same path."""
+    if via == "Dir.open":
+        return parent.open(name, seen)
+    return platform.open_dir(parent.path / name, grantable=False, seen=seen)
+
+
+@pytest.mark.parametrize("via", ["Dir.open", "open_dir"])
 @pytest.mark.parametrize("replacement", ["directory", "symlink", "file"])
-def test_open_returns_none_for_swapped_dir(tmp_path, replacement):
+def test_open_returns_none_for_swapped_dir(tmp_path, replacement, via):
     (tmp_path / "sub").mkdir()
     with platform.open_dir(tmp_path, grantable=False) as parent:
         seen = parent.lstat("sub")
@@ -60,16 +68,17 @@ def test_open_returns_none_for_swapped_dir(tmp_path, replacement):
             (tmp_path / "sub").symlink_to(tmp_path / "moved")
         else:
             (tmp_path / "sub").write_text("x")
-        assert parent.open("sub", seen) is None
+        assert open_checked(via, parent, "sub", seen) is None
 
 
-def test_open_raises_for_vanished(tmp_path):
+@pytest.mark.parametrize("via", ["Dir.open", "open_dir"])
+def test_open_raises_for_vanished(tmp_path, via):
     (tmp_path / "sub").mkdir()
     with platform.open_dir(tmp_path, grantable=False) as parent:
         seen = parent.lstat("sub")
         (tmp_path / "sub").rmdir()
         with pytest.raises(FileNotFoundError):
-            parent.open("sub", seen)
+            open_checked(via, parent, "sub", seen)
 
 
 def test_open_gives_the_child_by_path(tmp_path):

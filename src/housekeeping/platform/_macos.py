@@ -66,8 +66,8 @@ class MacDir(FdDir):
         return True
 
 
-def open_dir(path: Path, *, grantable: bool) -> MacDir:
-    return MacDir.at(path, grantable=grantable)
+def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> MacDir | None:
+    return MacDir.at(path, grantable=grantable, seen=seen)
 
 
 def atime_tracked(path: Path) -> bool:

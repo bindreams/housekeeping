@@ -1,7 +1,10 @@
 """Everything that differs by platform. The rest of the runtime never asks which one it is on.
 
-open_dir(path, *, grantable): the Dir at a path, links in the path followed; a walk enters
-through it. Only a grantable Dir may have its own mode changed.
+open_dir(path, *, grantable, seen=None): the Dir at a path, where a walk enters. Only a
+grantable Dir may have its own mode changed. Without `seen`, links in the path are followed
+and the Dir may be unable to list. With `seen` (from lstat), the path itself is opened as
+Dir.open opens an entry: FileNotFoundError when it vanished, None when another object stands
+there. Without `seen` it never returns None.
 atime_tracked(path): whether the file system that holds the path records reads.
 """
 

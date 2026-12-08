@@ -12,8 +12,8 @@ class LinuxDir(FdDir):
         return True
 
 
-def open_dir(path: Path, *, grantable: bool) -> LinuxDir:
-    return LinuxDir.at(path, grantable=grantable)
+def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> LinuxDir | None:
+    return LinuxDir.at(path, grantable=grantable, seen=seen)
 
 
 def atime_tracked(path: Path) -> bool:
