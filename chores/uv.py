@@ -39,6 +39,7 @@ from housekeeping.units import (
     Unreadable,
     at_depth,
     children,
+    key,
     members,
     resolve_root,
     warn_symlink,
@@ -202,6 +203,7 @@ class Cache:
         self.dirs: dict[str, list[Path]] = defaultdict(list)  # bucket pattern -> directories
         self.tmp: list[Path] = []
         self.doubts: list[str] = []
+        self.build_locks: set[Path] = set()  # the locks that environment_units paired with a link
         self._archives: list[Path] | None = None
 
     def scan_root(self) -> None:
@@ -277,9 +279,10 @@ class Cache:
 
     def environment_units(
         self, refs: dict[Path, list[Path]] | None, symlinks: bool
-    ) -> tuple[list[Unit], list[Unit], set[Path]]:
-        """Return venvs, env groups and lone build locks, the link units, and the group dirs."""
+    ) -> tuple[list[Unit], list[Unit], list[Unit], set[Path]]:
+        """Return venvs and lone build locks, archive-owning groups, link units, and group dirs."""
         plain: list[Unit] = []
+        groups: list[Unit] = []
         linked: list[Unit] = []
         group_dirs: set[Path] = set()
         for bucket in self.dirs["environments-v*"]:
@@ -306,11 +309,12 @@ class Cache:
                         continue
                     lock = entry / f"{link.name}.lock"
                     beside = (lock,) if lock.name in names else ()
+                    self.build_locks.update(beside)
                     if refs.get(archive) == [link]:
-                        plain.append(Group((link, archive, *beside)))
+                        groups.append(Group((link, archive, *beside)))
                     else:
                         linked.append(Group((link, *beside)))
-        return plain, linked, group_dirs
+        return plain, groups, linked, group_dirs
 
     def entries(self, pattern: str) -> list[Path]:
         return [
@@ -329,16 +333,40 @@ class Cache:
 
     def idle_units(
         self, refs: dict[Path, list[Path]] | None, symlinks: bool
-    ) -> tuple[list[Unit], list[Unit], set[Path]]:
-        """Return the plain units, the units that use an archive's evidence, and group dirs."""
-        plain, linked, group_dirs = self.environment_units(refs, symlinks)
+    ) -> tuple[list[Unit], list[Unit], list[Unit], set[Path]]:
+        """Return the plain units, archive-owning groups, archive-evidence units, and group dirs."""
+        plain, groups, linked, group_dirs = self.environment_units(refs, symlinks)
         plain += self.deep(_DEPTH_BUCKETS) + self.tmp
         for bucket in self.dirs["git-v*"]:
             for part in ("checkouts", "db"):
                 plain += children(bucket / part, errors=self.ctx.errors)
         for pattern in _ENTRY_BUCKETS:
             plain += self.entries(pattern)
-        return plain, linked + self.deep(_POINTER_BUCKETS), group_dirs
+        return plain, groups, linked + self.deep(_POINTER_BUCKETS), group_dirs
+
+    def shows_use(self, unit: Unit) -> list[Path]:
+        """The members of the unit whose times show a use of it."""
+        # Every member but a build lock: uv opens one only to build, so it shows no use.
+        return [path for path in members(unit) if path not in self.build_locks]
+
+    def newest(self, unit: Unit, looks: list[Seen]) -> float | None:
+        """The last use over the looks. Untracked atime counts as a use now."""
+        found, tracked = last_used(looks, now=self.ctx.now)
+        if not tracked:
+            log.info(f"kept {key(unit)}: atime is not tracked on this file system")
+            return self.ctx.now
+        return found
+
+    def group_evidence(self) -> Callable[[Unit], float | None]:
+        """Evidence for a group that owns its archive: the times of its link and archive."""
+
+        def evidence(unit: Unit) -> float | None:
+            reset = not dry_run()
+            return self.newest(
+                unit, [look(p, now=self.ctx.now, reset=reset) for p in self.shows_use(unit)]
+            )
+
+        return evidence
 
     def linked_evidence(self) -> Callable[[Unit], float | None]:
         """Evidence for a unit that points into archives: its own times and the archives' times.
@@ -354,16 +382,16 @@ class Cache:
             return seen[archive]
 
         def evidence(unit: Unit) -> float | None:
-            path = members(unit)[0]  # a build lock is no use: uv opens it only to build
-            links = [path] if path.is_symlink() else self.symlinks_in(path)
+            paths = self.shows_use(unit)
+            links = [
+                link
+                for path in paths
+                for link in ([path] if path.is_symlink() else self.symlinks_in(path))
+            ]
             archives = dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
-            looks = [look(path, now=self.ctx.now, reset=not dry_run())]
+            looks = [look(path, now=self.ctx.now, reset=not dry_run()) for path in paths]
             looks += [archive_look(archive) for archive in archives]
-            found, tracked = last_used(looks, now=self.ctx.now)
-            if not tracked:
-                log.info(f"kept {path}: atime is not tracked on this file system")
-                return self.ctx.now
-            return found
+            return self.newest(unit, looks)
 
         return evidence
 
@@ -373,8 +401,9 @@ def clean(ctx: Context, root: Path) -> None:
     cache = Cache(ctx, root)
     cache.scan_root()
     refs = cache.references()
-    plain, linked, group_dirs = cache.idle_units(refs, symlinks)
+    plain, groups, linked, group_dirs = cache.idle_units(refs, symlinks)
     done = reap(ctx, plain, idle=TRACKED)
+    done += reap(ctx, groups, idle=TRACKED, evidence=cache.group_evidence())
     done += reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
     if not dry_run():
         remove_empty(ctx, {path.parent for unit in done for path in members(unit)} & group_dirs)

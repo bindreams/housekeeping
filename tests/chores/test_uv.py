@@ -1015,6 +1015,17 @@ def test_env_link_and_build_lock_take_the_evidence_of_the_link(home, cache, tmp_
     assert not link.parent.exists() and archive.exists()
 
 
+def test_env_group_and_build_lock_take_the_evidence_of_link_and_archive(home, cache, tmp_path, now):
+    link, archive = link_archive(cache, "g", "l", "a1")
+    lock = build_lock(link)
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp(lock, now + 2 * DAY)  # uv opens the lock only to build: it is no use of the environment
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert not link.parent.exists() and not archive.exists()
+
+
 def test_pointer_kept_only_by_recent_archive_read(home, cache, tmp_path, now):
     archive = make_dir(cache / "archive-v0" / "a1")
     pointer = make_dir(cache / "wheels-v7" / "index" / "h")
