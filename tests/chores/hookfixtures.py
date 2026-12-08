@@ -6,6 +6,7 @@ import os
 import select
 import stat
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -182,13 +183,42 @@ def make_pausing_project(env, directory: Path) -> Path:
     return directory
 
 
+def hook_started(ready: int) -> bool:
+    """Whether the `make_pausing_project` hook wrote to `$HK_READY`, whose read end is `ready`."""
+    readable, _, _ = select.select([ready], [], [], 0)
+    return bool(readable)
+
+
+def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: int) -> None:
+    """Wait until `/proc/locks` shows `child` blocked on a flock of `lock`. Linux only.
+
+    Fail when the hook of `paused_in_hook` starts or the child ends first. The 60 s bound fails
+    the test when the child does neither.
+    """
+    inode = os.stat(lock).st_ino
+    deadline = time.monotonic() + FAILURE_BOUND
+    while not blocked_on_flock(child.pid, inode):
+        assert not hook_started(ready), "the hook started without waiting on the lock"
+        assert child.poll() is None, "the tool ended without waiting on the lock"
+        assert time.monotonic() < deadline, f"no wait on the lock in {FAILURE_BOUND} s"
+
+
+def blocked_on_flock(pid: int, inode: int) -> bool:
+    """Whether `/proc/locks` has a waiter line such as `8: -> FLOCK ADVISORY READ <pid>
+    00:59:<inode> 0 EOF`."""
+    with open("/proc/locks") as locks:
+        waiters = [line.split() for line in locks if line.split()[1:3] == ["->", "FLOCK"]]
+    return any(int(f[5]) == pid and int(f[6].rsplit(":", 1)[1]) == inode for f in waiters)
+
+
 @contextmanager
-def paused_in_hook(argv, env, cwd):
+def paused_in_hook(argv, env, cwd, *, before_hook=None):
     """Run the tool on a `make_pausing_project` until its hook starts. The block runs while
     the hook waits. Then the hook goes on, and the tool must pass.
 
     The test holds both ends of each FIFO, so no open blocks and no read sees an end of file.
-    The 60 s bound fails the test when the tool stops before its hook starts.
+    `before_hook(child, ready)` runs once the tool has started, with the read end of
+    `$HK_READY`. The 60 s bound fails the test when the tool stops before its hook starts.
     """
     for name in ("HK_READY", "HK_RELEASE"):
         os.mkfifo(env[name])
@@ -208,6 +238,8 @@ def paused_in_hook(argv, env, cwd):
     )
     output = b""
     try:
+        if before_hook:
+            before_hook(child, ready)
         out = child.stdout.fileno()
         while True:
             readable, _, _ = select.select([ready, out], [], [], FAILURE_BOUND)

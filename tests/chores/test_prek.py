@@ -9,6 +9,7 @@ import pytest
 from conftest import CHORES, run_chore, simulate_now, stamp
 from hookfixtures import (
     hold_flock,
+    hook_started,
     make_hook_repo,
     make_pausing_project,
     make_project,
@@ -19,6 +20,7 @@ from hookfixtures import (
     seed_state,
     snapshot,
     tool_env,
+    wait_for_flock_waiter,
     without,
 )
 from uvfixtures import make_wheel
@@ -220,13 +222,35 @@ def test_prek_pointer_keeps_its_archive_and_prek_recovers(home, tmp_path, now):
     assert "Passed" in prek(env, work, "run", "--all-files").stdout
 
 
+def pausing_project(home, tmp_path):
+    """A `make_pausing_project` and the environment that runs prek on it."""
+    env = tool_env(tmp_path, home)
+    env |= {"HK_READY": str(tmp_path / "ready"), "HK_RELEASE": str(tmp_path / "release")}
+    return env, make_pausing_project(env, tmp_path / "project")
+
+
+@pytest.mark.prek
+@pytest.mark.linux
+def test_prek_waits_while_the_chore_holds_the_cache_lock(home, tmp_path):
+    """prek waits on the chore's exclusive flock of `<cache>/.lock` and starts no hook until
+    the chore lets go. `/proc/locks` shows prek blocked on that flock."""
+    env, work = pausing_project(home, tmp_path)
+    lock = Path(env["PREK_HOME"]) / ".lock"
+
+    def while_locked(child, ready):
+        with hold_flock(lock):
+            wait_for_flock_waiter(child, lock, ready)
+            assert not hook_started(ready), "the hook started while the chore held the lock"
+
+    with paused_in_hook(["prek", "run", "--all-files"], env, work, before_hook=while_locked):
+        pass
+
+
 @pytest.mark.prek
 def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
     """prek holds a shared flock on `<cache>/.lock` while it runs, and the chore's exclusive
     flock of the same file finds it busy."""
-    env = tool_env(tmp_path, home)
-    env |= {"HK_READY": str(tmp_path / "ready"), "HK_RELEASE": str(tmp_path / "release")}
-    work = make_pausing_project(env, tmp_path / "project")
+    env, work = pausing_project(home, tmp_path)
     root = Path(env["PREK_HOME"])
     patch = put(root, "patches", "p")
     stamp(patch, now - 100 * DAY)
