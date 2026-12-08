@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from housekeeping.evidence import Seen
 from housekeeping.inuse import InUseUnknown
 from housekeeping.reap import Context, dry_run, finish, reap
 from housekeeping.trash import Leftover, MountInUnit
-from housekeeping.units import Group, children
+from housekeeping.units import Group, children, members
 
 NOW = 1_700_000_000.0
 DAY = 86400.0
@@ -312,12 +313,25 @@ def test_preconditions_raise(tmp_path, begin):
         reap(ctx, [unit], age=TRACKED, shows_use=lambda unit: ())
 
 
-def test_a_unit_with_no_member_that_shows_use_raises(tmp_path, begin):
-    unit = make_unit(tmp_path)
+@pytest.mark.parametrize(
+    "wrong",
+    [lambda unit: (), lambda unit: iter(()), lambda unit: (unit.parent / "stranger",)],
+    ids=["empty", "empty generator", "not a member"],
+)
+def test_a_wrong_shows_use_raises_before_any_unit_is_looked_at(tmp_path, begin, wrong):
+    earlier, unit = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    data = earlier / "data"
+    os.utime(data, ns=(data.stat().st_mtime_ns,) * 2)  # a look with reset would lower the atime
     ctx = begin(NOW)
-    with pytest.raises(ValueError, match=str(unit)):
-        reap(ctx, [unit], idle=TRACKED, shows_use=lambda unit: ())
-    assert unit.exists()
+
+    def shows_use(u):
+        return wrong(u) if u == unit else members(u)
+
+    with pytest.raises(ValueError, match=re.escape(str(unit))):
+        reap(ctx, [earlier, unit], idle=TRACKED, shows_use=shows_use)
+    assert earlier.exists() and unit.exists()
+    assert data.stat().st_atime_ns == data.stat().st_mtime_ns
+    assert ctx.state.last_used(earlier) is None
 
 
 def test_opaque_unit_needs_callbacks(tmp_path, cycle, monkeypatch, used, capsys):

@@ -4,7 +4,7 @@ import os
 import stat
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -138,11 +138,12 @@ def reap(
     size: Callable[[Unit], int] | None = None,
     keep: Callable[[Unit], str | None] | None = None,
     log_units: bool = True,
-    shows_use: Callable[[Unit], Sequence[Path]] = members,
+    shows_use: Callable[[Unit], Iterable[Path]] = members,
 ) -> list[Unit]:
     """Delete the units that the rule selects. Return the deleted ones, or the would-be ones.
 
     Without `evidence`, the idle rule looks for use only in the members that `shows_use` returns.
+    It must return at least one member of each unit.
     """
     units = list(dict.fromkeys(units))  # a unit listed twice counts once
     if (idle is None) == (age is None):
@@ -151,7 +152,16 @@ def reap(
         raise ValueError("A str unit needs both evidence and delete.")
     if shows_use is not members and (evidence is not None or idle is None):
         raise ValueError("shows_use needs the idle rule without evidence.")
-    reaper = _Reap(ctx, idle, age, evidence, delete, size, keep, log_units, shows_use)
+    shown: dict[Unit, tuple[Path, ...]] = {}
+    if idle is not None and evidence is None:
+        for unit in units:  # all before the first look, so a wrong filter changes nothing
+            paths = tuple(shows_use(unit))
+            if not paths or not set(paths) <= set(members(unit)):
+                raise ValueError(
+                    f"shows_use gave {paths} for {key(unit)}, not some of its members."
+                )
+            shown[unit] = paths
+    reaper = _Reap(ctx, idle, age, evidence, delete, size, keep, log_units, shown)
     return reaper.run(units)
 
 
@@ -165,7 +175,7 @@ class _Reap:
     size: Callable[[Unit], int] | None
     keep: Callable[[Unit], str | None] | None
     log_units: bool
-    shows_use: Callable[[Unit], Sequence[Path]]
+    shown: Mapping[Unit, tuple[Path, ...]]  # the members whose looks are evidence, per unit
 
     def __post_init__(self) -> None:
         self.window = (self.idle if self.idle is not None else self.age).total_seconds()
@@ -230,10 +240,7 @@ class _Reap:
             if found is not None and found > now:
                 found = None  # a future time is unknown
         else:
-            shown = self.shows_use(unit)
-            if not shown:
-                raise ValueError(f"shows_use gave no member of {key(unit)}.")
-            seen = {path: look(path, now=now, reset=not self.dry) for path in shown}
+            seen = {path: look(path, now=now, reset=not self.dry) for path in self.shown[unit]}
             found, tracked = last_used(seen.values(), now=now)
             if not tracked:
                 log.info(f"kept {key(unit)}: atime is not tracked on this file system")
