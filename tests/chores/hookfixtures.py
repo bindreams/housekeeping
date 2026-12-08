@@ -222,6 +222,7 @@ def paused_in_hook(argv, env, cwd):
         rest, _ = child.communicate(timeout=FAILURE_BOUND)
     except BaseException:
         child.kill()
+        child.wait()
         raise
     finally:
         child.stdout.close()
