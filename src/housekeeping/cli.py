@@ -87,8 +87,8 @@ def _run(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> i
 def _exit_on_termination() -> Iterator[None]:
     """Turn each of TERMINATION_SIGNALS into an exit, so the cleanup in `chores.run` kills the chore.
 
-    The default action ends the runner at once, and the chore would outlive the lock.
-    A signal that the runner started with ignored (a background job, nohup) stays ignored.
+    The default action ends the runner at once; a chore that `kill_tree` did not reach would outlive
+    the lock. A signal that the runner started with ignored (a background job, nohup) stays ignored.
     """
 
     def handler(signum: int, frame: object) -> None:

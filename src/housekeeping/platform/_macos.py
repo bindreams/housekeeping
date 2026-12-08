@@ -4,6 +4,7 @@ import ctypes
 import errno
 import functools
 import os
+import stat
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -150,15 +151,18 @@ def _statfs_flags(path: Path) -> int:
 def read_quietly(path: Path) -> Iterator[int]:
     """An fd for reading. On exit, the atime that reads moved is set back through the fd.
 
+    Only a regular file's atime is set back; other kinds are not read.
     A failure to set it back is logged as a warning.
     """
     fd = os.open(path, READ_FLAGS)
     try:
         before = os.fstat(fd)
+        restore = stat.S_ISREG(before.st_mode)
         try:
             yield fd
         finally:
-            _restore_atime(path, fd, before)
+            if restore:
+                _restore_atime(path, fd, before)
     finally:
         os.close(fd)
 

@@ -335,3 +335,14 @@ def test_statfs_layout_is_sane(tmp_path):
 @pytest.mark.linux
 def test_atime_tracked_runs_on_linux(tmp_path):
     assert _linux.atime_tracked(tmp_path) is True
+
+
+def test_macos_read_quietly_sets_no_atime_back_on_a_fifo(tmp_path, capsys):
+    """A FIFO is never read, so its atime is left to whatever else changes it, and nothing is logged."""
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    os.utime(fifo, ns=(1_000_000_000_000_000_000, 1_500_000_000_000_000_000))
+    with _macos.read_quietly(fifo):
+        os.utime(fifo, ns=(2_000_000_000_000_000_000, 1_500_000_000_000_000_000))
+    assert os.stat(fifo).st_atime_ns == 2_000_000_000_000_000_000
+    assert capsys.readouterr().err == ""
