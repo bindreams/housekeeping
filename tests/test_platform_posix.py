@@ -167,6 +167,54 @@ def touch(path: Path, *, atime: float, mtime: float) -> Path:
     return path
 
 
+def times(*, atime_ns: int, mtime_ns: int) -> SimpleNamespace:
+    return SimpleNamespace(st_atime_ns=atime_ns, st_mtime_ns=mtime_ns)
+
+
+def test_macos_rearm_rule_targets_one_second_before_mtime():
+    set_to = []
+    info = times(atime_ns=1_000_060_000_000_000, mtime_ns=1_000_050_000_000_007)
+    assert _macos._rearm(info, set_to.append)
+    assert set_to == [1_000_049_000_000_007]
+
+
+def test_macos_rearm_rule_targets_the_epoch_for_a_subsecond_mtime():
+    set_to = []
+    assert _macos._rearm(times(atime_ns=500_000_000, mtime_ns=500_000_000), set_to.append)
+    assert set_to == [0]
+
+
+def test_macos_rearm_rule_skips_an_atime_below_the_mtime():
+    set_to = []
+    info = times(atime_ns=1_000_010_000_000_000, mtime_ns=1_000_050_000_000_000)
+    assert _macos._rearm(info, set_to.append)
+    assert set_to == []
+
+
+@pytest.mark.parametrize("mtime_ns", [0, -1_000_000_000])
+def test_macos_rearm_rule_is_false_for_an_mtime_at_or_before_the_epoch(mtime_ns):
+    set_to = []
+    assert not _macos._rearm(times(atime_ns=mtime_ns, mtime_ns=mtime_ns), set_to.append)
+    assert set_to == []
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.EROFS])
+def test_macos_rearm_rule_is_false_when_refused(code):
+    def refuse(atime_ns):
+        raise OSError(code, os.strerror(code))
+
+    assert not _macos._rearm(times(atime_ns=1_000_000_000_000, mtime_ns=1_000_000_000_000), refuse)
+
+
+def test_macos_rearm_rule_lets_other_errors_through():
+    def fail(atime_ns):
+        raise OSError(errno.EIO, "io")
+
+    with pytest.raises(OSError) as raised:
+        _macos._rearm(times(atime_ns=1_000_000_000_000, mtime_ns=1_000_000_000_000), fail)
+    assert raised.value.errno == errno.EIO
+
+
 @pytest.mark.macos
 def test_rearm_atime_lowers_atime_on_macos_only(tmp_path):
     file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
