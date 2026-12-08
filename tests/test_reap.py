@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import pytest
 
-from housekeeping import RESCUE, TRACKED, UNTRACKED, evidence, inuse, trash
+from housekeeping import RESCUE, TRACKED, UNTRACKED, evidence, inuse, platform, trash
 from housekeeping import reap as reap_module
 from housekeeping.evidence import Seen
 from housekeeping.inuse import InUseUnknown
@@ -69,7 +69,7 @@ def make_unit(root, name="u1"):
 
 
 def busy(*units):
-    return frozenset(inuse.canonical(str(unit)) for unit in units)
+    return frozenset(platform.canonical(str(unit)) for unit in units)
 
 
 def seen(last_used=None, *, tracked=True, unresettable=False):

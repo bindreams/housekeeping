@@ -19,8 +19,8 @@ from housekeeping.config import Config
 from housekeeping.errors import Errors
 from housekeeping.evidence import last_used, look
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
-from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
+from housekeeping.platform import try_lock
 from housekeeping.state import State
 from housekeeping.trash import Leftover
 from housekeeping.units import Unit, key, members
@@ -49,7 +49,7 @@ class Context:
         if not dry:
             state_dir.mkdir(parents=True, exist_ok=True)
         lock = ExitStack()
-        if not lock.enter_context(try_lock(state_dir / f"{chore}.lock", "flock", create=not dry)):
+        if not lock.enter_context(try_lock(state_dir / f"{chore}.lock", create=not dry)):
             lock.close()
             log.warning(f"{chore}: another run holds the lock, so this run stops")
             raise SystemExit(0)

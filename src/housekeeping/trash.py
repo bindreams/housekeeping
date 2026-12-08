@@ -15,7 +15,7 @@ from pathlib import Path
 
 import psutil
 
-from housekeeping import inuse, log, platform
+from housekeeping import log, platform
 from housekeeping.config import Config
 from housekeeping.platform import Dir
 from housekeeping.platform._posix import _chmod_nofollow
@@ -96,7 +96,7 @@ def purge(config: Config) -> list[str]:
 
 def check_mounts(unit: Path) -> None:
     """Refuse a unit that is, or holds, a mount point. A symlink unit counts as the link."""
-    own_path = Path(inuse.canonical(str(unit)))
+    own_path = Path(platform.canonical(str(unit)))
     for partition in psutil.disk_partitions(all=True):
         mount = Path(partition.mountpoint)
         if mount == own_path or own_path in mount.parents:

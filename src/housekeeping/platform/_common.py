@@ -1,8 +1,22 @@
-"""Types every platform shares."""
+"""Types every platform shares, and the psutil reads of the in-use snapshot."""
 
+import errno
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, Self
+
+import psutil
+
+from housekeeping import log
+
+SKIP = (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied)
+# psutil raises SystemError on macOS for a process whose command line it cannot read.
+DENIED_BY_PSUTIL = (psutil.AccessDenied, SystemError)
+
+
+class InUseUnknown(Exception):
+    """The list of used paths is not known, so the chore must delete nothing."""
 
 
 class GrantFailed(OSError):
@@ -61,3 +75,54 @@ class Dir(Protocol):
     def __enter__(self) -> Self: ...
 
     def __exit__(self, *exc: object) -> None: ...
+
+
+def call(proc: psutil.Process, method: str, denied: list[str] | None = None):
+    """Call a psutil method. A gone process gives None. A denied one also gives None and is noted."""
+    try:
+        return getattr(proc, method)()
+    except DENIED_BY_PSUTIL:
+        if denied is not None:
+            denied.append(method)
+        return None
+    except SKIP:
+        return None
+    except OSError as error:
+        if error.errno == errno.ENAMETOOLONG:  # psutil lets this through for cwd and exe
+            raise InUseUnknown(
+                f"The {method} of process {proc.pid} is too long to read."
+            ) from error
+        raise
+
+
+def argument_paths(
+    proc: psutil.Process, denied: list[str], canonical: Callable[[str], str]
+) -> set[str]:
+    """The absolute paths on the command line that exist, in the form `canonical` gives."""
+    found: set[str] = set()
+    for arg in call(proc, "cmdline", denied) or ():
+        if os.path.isabs(arg) and os.path.lexists(arg):
+            found.add(canonical(arg))
+    return found
+
+
+def _command(proc: psutil.Process) -> str:
+    """The process name, or the program of its command line. Arguments can hold secrets."""
+    try:
+        if name := proc.name():
+            return name
+    except (psutil.Error, SystemError):
+        pass
+    try:
+        if program := proc.cmdline()[:1]:
+            return program[0]
+    except (psutil.Error, SystemError):
+        pass
+    return "command not readable"
+
+
+def log_blind(proc: psutil.Process, cause: str) -> None:
+    log.info(
+        f"The in-use check cannot see the open files of process {proc.pid} "
+        f"({_command(proc)}). {cause}"
+    )

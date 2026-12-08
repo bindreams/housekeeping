@@ -7,15 +7,60 @@ Dir.open opens an entry: FileNotFoundError when it vanished, None when another o
 there. Without `seen` it never returns None.
 atime_tracked(path): whether the file system that holds the path records reads.
 rearm_atime(path, info): Dir.rearm_atime for a file reached by its path, not following a link.
+read_quietly(path): a context manager that yields an fd for reading a file this program does
+not own. The atime stays as it was where the platform can keep it.
+used_paths(): the paths that processes of this user use, without the directories above them.
+Raises InUseUnknown. A process that hides what it uses is logged.
+canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
+try_lock(path, *, create=True): a context manager that yields whether it took the lock that
+the tools take on the file, without waiting.
+ChoreProcess: a started chore whose whole tree kill_tree kills.
+TERMINATION_SIGNALS: the signals that the runner turns into an exit.
+raise_file_limit(): raise the open-file limit; returns the notes to log.
 """
 
 import sys
 
-from housekeeping.platform._common import Dir
+from housekeeping.platform._common import Dir, InUseUnknown
 
 if sys.platform == "darwin":
-    from housekeeping.platform._macos import atime_tracked, open_dir, rearm_atime
+    from housekeeping.platform._macos import (
+        TERMINATION_SIGNALS,
+        ChoreProcess,
+        atime_tracked,
+        canonical,
+        open_dir,
+        raise_file_limit,
+        read_quietly,
+        rearm_atime,
+        try_lock,
+        used_paths,
+    )
 else:
-    from housekeeping.platform._linux import atime_tracked, open_dir, rearm_atime
+    from housekeeping.platform._linux import (
+        TERMINATION_SIGNALS,
+        ChoreProcess,
+        atime_tracked,
+        canonical,
+        open_dir,
+        raise_file_limit,
+        read_quietly,
+        rearm_atime,
+        try_lock,
+        used_paths,
+    )
 
-__all__ = ["Dir", "atime_tracked", "open_dir", "rearm_atime"]
+__all__ = [
+    "TERMINATION_SIGNALS",
+    "ChoreProcess",
+    "Dir",
+    "InUseUnknown",
+    "atime_tracked",
+    "canonical",
+    "open_dir",
+    "raise_file_limit",
+    "read_quietly",
+    "rearm_atime",
+    "try_lock",
+    "used_paths",
+]

@@ -29,9 +29,8 @@ from functools import cache
 from pathlib import Path
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, log
-from housekeeping.inuse import canonical
-from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
+from housekeeping.platform import canonical, try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.references import Archives, Doubt, unless_in_doubt
 from housekeeping.units import Guard, at_depth, children, resolve_root
@@ -54,7 +53,7 @@ def main() -> None:
     guard = Guard(ctx)
     if not ctx.check_roots(root) or guard.real_dir(root) is None:
         finish(ctx)
-    with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
+    with try_lock(root / ".lock", create=not dry_run()) as free:
         if not free:
             log.info("kept: prek holds the cache lock")
             finish(ctx)
@@ -103,7 +102,7 @@ def clean_uv(ctx: Context, root: Path, uv: Path, gone: set) -> None:
     that went or, in a dry run, would go.
     """
     errors = ctx.errors
-    with try_lock(uv / ".lock", "flock", create=not dry_run()) as free:
+    with try_lock(uv / ".lock", create=not dry_run()) as free:
         if not free:
             log.info("kept cache/uv: uv holds its cache lock")
             return

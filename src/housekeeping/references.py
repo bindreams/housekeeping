@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from housekeeping import log
-from housekeeping.inuse import canonical
+from housekeeping.platform import canonical
 
 if TYPE_CHECKING:
     from housekeeping.reap import Context

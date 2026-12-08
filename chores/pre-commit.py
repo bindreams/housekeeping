@@ -22,9 +22,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from housekeeping import RESCUE, TRACKED, log, trash
-from housekeeping.inuse import canonical
-from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
+from housekeeping.platform import canonical, try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.units import Guard, Unit, Unreadable, children, resolve_root
 
@@ -43,7 +42,7 @@ def main() -> None:
     guard = Guard(ctx)
     if not ctx.check_roots(root) or not guard.real_dir(root):
         finish(ctx)
-    with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
+    with try_lock(root / ".lock", create=not dry_run()) as free:
         if not free:
             log.info("kept: pre-commit holds the cache lock")
             finish(ctx)

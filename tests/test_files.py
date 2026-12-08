@@ -6,8 +6,8 @@ import textwrap
 
 import pytest
 
-from housekeeping import files
 from housekeeping.files import read_foreign
+from housekeeping.platform import _macos
 
 LIMIT = 1024
 
@@ -102,42 +102,40 @@ def test_file_over_the_limit_is_warning(tmp_path, capsys):
     assert err.startswith("WARNING:") and f"{path} is larger than {LIMIT} bytes" in err
 
 
+@pytest.mark.linux
 def test_noatime_refusal_retries_without_it(tmp_path, monkeypatch):
     path = tmp_path / "f"
     path.write_text("x")
-    fake_noatime = 0x10000000
-    monkeypatch.setattr(files, "_NOATIME", fake_noatime)
     real_open = os.open
     flags_seen = []
 
     def refuse_noatime(target, flags, *args, **kwargs):
         if target == path:
             flags_seen.append(flags)
-            if flags & fake_noatime:
+            if flags & os.O_NOATIME:
                 raise PermissionError(errno.EPERM, "not the owner", str(target))
         return real_open(target, flags, *args, **kwargs)
 
-    monkeypatch.setattr(files.os, "open", refuse_noatime)
+    monkeypatch.setattr(os, "open", refuse_noatime)
     assert read_foreign(path, LIMIT) == "x"
-    assert [bool(flags & fake_noatime) for flags in flags_seen] == [True, False]
+    assert [bool(flags & os.O_NOATIME) for flags in flags_seen] == [True, False]
 
 
+@pytest.mark.linux
 def test_noatime_is_tried_first_and_kept_when_allowed(tmp_path, monkeypatch):
     path = tmp_path / "f"
     path.write_text("x")
-    fake_noatime = 0x10000000
-    monkeypatch.setattr(files, "_NOATIME", fake_noatime)
     real_open = os.open
     flags_seen = []
 
     def accept_noatime(target, flags, *args, **kwargs):
         if target == path:
             flags_seen.append(flags)
-        return real_open(target, flags & ~fake_noatime, *args, **kwargs)
+        return real_open(target, flags, *args, **kwargs)
 
-    monkeypatch.setattr(files.os, "open", accept_noatime)
+    monkeypatch.setattr(os, "open", accept_noatime)
     assert read_foreign(path, LIMIT) == "x"
-    assert len(flags_seen) == 1 and flags_seen[0] & fake_noatime
+    assert len(flags_seen) == 1 and flags_seen[0] & os.O_NOATIME
 
 
 @pytest.mark.macos
@@ -149,7 +147,7 @@ def test_failed_atime_restore_is_logged_and_text_is_returned(tmp_path, monkeypat
     def refuse(fd, atime_ns):
         raise OSError(errno.EPERM, "not permitted")
 
-    monkeypatch.setattr(files, "set_atime_fd", refuse)
+    monkeypatch.setattr(_macos, "set_atime_fd", refuse)
     assert read_foreign(path, LIMIT) == "x"
     err = capsys.readouterr().err
     assert err.startswith("WARNING:") and f"the atime of {path} cannot be restored" in err
@@ -167,7 +165,7 @@ def test_atime_is_restored_after_a_failed_read(tmp_path, monkeypatch):
         real_read(fd, count)  # moves the atime
         raise OSError(errno.EIO, "read failed")
 
-    monkeypatch.setattr(files.os, "read", read_then_fail)
+    monkeypatch.setattr(os, "read", read_then_fail)
     assert read_foreign(path, LIMIT) is None
     assert os.stat(path).st_atime_ns == before
 
@@ -192,7 +190,7 @@ def test_atime_restore_follows_the_fd_not_the_path(tmp_path, monkeypatch):
         os.rename(other, path)  # the path now names another inode
         return data
 
-    monkeypatch.setattr(files.os, "read", read_then_swap)
+    monkeypatch.setattr(os, "read", read_then_swap)
     assert read_foreign(path, LIMIT) == "x"
     assert os.stat(tmp_path / "orig").st_atime_ns == before
     assert os.stat(path).st_atime_ns == other_before

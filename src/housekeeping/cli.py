@@ -5,7 +5,6 @@ import errno
 import logging
 import math
 import os
-import resource
 import signal
 import sys
 import time
@@ -15,13 +14,12 @@ from pathlib import Path
 
 from housekeeping import chores, mode, pins
 from housekeeping.config import Config, ConfigError, cache_dir, config_dir, load, state_dir
-from housekeeping.locks import try_lock
+from housekeeping.platform import TERMINATION_SIGNALS, raise_file_limit, try_lock
 from housekeeping.rotate import is_due, rotate
 from housekeeping.runner_state import RunnerState
 from housekeeping.trash import purge
 
 _DEFAULT_TIMEOUT = 7200.0
-_FILE_LIMIT = 10240
 _STDERR = 2
 
 Note = tuple[str, str]  # (logger method, message), logged once the log is open
@@ -34,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--dry-run", action="store_true", help="change nothing")
     run.add_argument("--chore", metavar="NAME", help="run only this chore")
     args = parser.parse_args(argv)
-    notes = _raise_file_limit()
+    notes = raise_file_limit()
     try:
         config = load()
     except ConfigError as error:
@@ -43,19 +41,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     return _run(config, notes, dry=args.dry_run or mode.dry_run(), only=args.chore)
-
-
-def _raise_file_limit() -> list[Note]:
-    """Deep trees in the chores need many open files. Children inherit the limit."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = min(hard, _FILE_LIMIT)
-    if soft >= target:
-        return []
-    try:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-    except (ValueError, OSError) as error:
-        return [("warning", f"cannot raise the file limit to {target}: {error}")]
-    return []
 
 
 def _timeout() -> tuple[float, str | None]:
@@ -86,7 +71,7 @@ def _run(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> i
         return 1
     with ExitStack() as stack:
         try:
-            acquired = stack.enter_context(try_lock(state / "run.lock", "flock", create=not dry))
+            acquired = stack.enter_context(try_lock(state / "run.lock", create=not dry))
         except OSError as error:
             lock = state / "run.lock"
             print(f"ERROR: cannot lock {lock}: {error.strerror or error}", file=sys.stderr)
@@ -100,22 +85,20 @@ def _run(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> i
 
 @contextmanager
 def _exit_on_termination() -> Iterator[None]:
-    """Turn SIGTERM, SIGHUP and SIGINT into an exit, so the cleanup in `chores.run` kills the chore.
+    """Turn each of TERMINATION_SIGNALS into an exit, so the cleanup in `chores.run` kills the chore.
 
-    The default action ends the runner at once. The chore, in its own session, would outlive the lock.
+    The default action ends the runner at once, and the chore would outlive the lock.
     A signal that the runner started with ignored (a background job, nohup) stays ignored.
     """
 
     def handler(signum: int, frame: object) -> None:
         chores.on_termination(signum)
 
-    defaults = {
-        signal.SIGTERM: signal.SIG_DFL,
-        signal.SIGHUP: signal.SIG_DFL,
-        signal.SIGINT: signal.default_int_handler,
-    }
+    def default(number: int) -> object:
+        return signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL
+
     numbers = [
-        number for number, default in defaults.items() if signal.getsignal(number) is default
+        number for number in TERMINATION_SIGNALS if signal.getsignal(number) is default(number)
     ]
     saved = {number: signal.signal(number, handler) for number in numbers}
     try:

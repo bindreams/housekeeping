@@ -16,7 +16,7 @@ import pytest
 
 from housekeeping import cli
 from housekeeping.config import cache_dir, config_dir, state_dir
-from housekeeping.locks import try_lock
+from housekeeping.platform import try_lock
 
 _SETRLIMIT = resource.setrlimit
 FAKE_UV = f"""#!{sys.executable}
@@ -252,7 +252,7 @@ def test_termination_ends_the_runner_and_the_chore_group_and_frees_the_lock(env,
         while os.read(reader, 4096):  # EOF: no member of the chore's group survives
             pass
         gone = True
-        with try_lock(state_dir() / "run.lock", "flock", create=False) as free:
+        with try_lock(state_dir() / "run.lock", create=False) as free:
             assert free
     finally:
         # After a proof, the group id may belong to another group.
@@ -269,11 +269,11 @@ def test_termination_ends_the_runner_and_the_chore_group_and_frees_the_lock(env,
 HOLDING_CHORE = """
 import os, signal
 from housekeeping.config import state_dir
-from housekeeping.locks import try_lock
+from housekeeping.platform import try_lock
 from housekeeping.reap import Context
 
 if os.environ.get("HOLD"):
-    with try_lock(state_dir() / "a.lock", "flock") as held:
+    with try_lock(state_dir() / "a.lock") as held:
         assert held
         os.write(1, b"READY %d\\n" % os.getpid())
         signal.pause()

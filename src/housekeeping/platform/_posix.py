@@ -1,13 +1,20 @@
-"""What macOS and Linux share: directories by file descriptor."""
+"""What macOS and Linux share: directories by file descriptor, flock, sessions, the file limit."""
 
 import errno
+import fcntl
 import os
+import resource
+import signal
 import stat
-from collections.abc import Callable
+import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Self
 
-from housekeeping.platform._common import GrantFailed
+import psutil
+
+from housekeeping.platform._common import DENIED_BY_PSUTIL, SKIP, GrantFailed
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
@@ -18,6 +25,11 @@ _OPEN_ROOT = (
     | os.O_DIRECTORY
     | _CLOEXEC
 )
+# A FIFO or a device must not block the open or become the controlling terminal.
+READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
+_BUSY = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
+_FILE_LIMIT = 10240
+TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
 class FdDir:
@@ -155,3 +167,115 @@ def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -
             os.close(pinned)
     else:
         raise PermissionError(errno.EPERM, "cannot change a mode without following a symlink")
+
+
+# The in-use snapshot -----
+
+
+def _acts_as(proc: psutil.Process, uid: int, denied: list[str]) -> bool:
+    """True when the real, effective or saved uid of the process is `uid`.
+
+    A process with any of them can open this user's files. A denied read of the uids
+    counts as yes and goes to `denied`. A gone process is not open, so it counts as no.
+    """
+    try:
+        ids = proc.uids()
+    except DENIED_BY_PSUTIL:
+        denied.append("uids")
+        return True
+    except SKIP:
+        return False
+    return uid in (ids.real, ids.effective, ids.saved)
+
+
+def processes_of_user() -> Iterator[tuple[psutil.Process, list[str]]]:
+    """Each process that acts as this user, with a list that collects the sources it denies."""
+    uid = os.getuid()
+    for proc in psutil.process_iter():
+        denied: list[str] = []
+        if _acts_as(proc, uid, denied):
+            yield proc, denied
+
+
+def canonical_with(
+    path: str, realpath: Callable[[str], str], own_name: Callable[[str], str]
+) -> str:
+    """The real path. A symlink keeps its own name, in the form `own_name` gives for its path."""
+    if os.path.islink(path):
+        return os.path.join(realpath(os.path.dirname(path) or "."), own_name(path))
+    return realpath(path)
+
+
+# Locks and chore processes -----
+
+
+@contextmanager
+def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
+    """Yield False if another process holds the flock on the file, else True. Never waits.
+
+    A missing file yields True with `create=False`. With `create=True` the file is created
+    and locked. A parent that is missing or is not a directory yields True: no tool uses
+    that cache.
+    """
+    flags = os.O_RDWR | (os.O_CREAT if create else 0)
+    try:
+        fd = os.open(path, flags, 0o644)
+    except (FileNotFoundError, NotADirectoryError):
+        fd = None
+    if fd is None:
+        yield True
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in _BUSY:
+                raise
+            held = False
+        else:
+            held = True
+        yield held
+    finally:
+        os.close(fd)
+
+
+class ChoreProcess:
+    """A chore in a session of its own, so that one killpg reaches its whole tree."""
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        self._process = process
+
+    @classmethod
+    def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
+        """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError."""
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
+            start_new_session=True,
+        )  # fmt: skip
+        return cls(process)
+
+    def wait(self, timeout: float) -> int:
+        """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer."""
+        return self._process.wait(timeout=timeout)
+
+    def kill_tree(self) -> None:
+        """SIGKILL the whole session, then reap the chore."""
+        with suppress(ProcessLookupError):
+            os.killpg(self._process.pid, signal.SIGKILL)
+        self._process.wait()
+
+
+def raise_file_limit() -> list[tuple[str, str]]:
+    """Deep trees in the chores need many open files. Children inherit the limit.
+
+    Returns the notes to log, as (logger method, message).
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = min(hard, _FILE_LIMIT)
+    if soft >= target:
+        return []
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError) as error:
+        return [("warning", f"cannot raise the file limit to {target}: {error}")]
+    return []

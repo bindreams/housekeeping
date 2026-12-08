@@ -27,8 +27,8 @@ from housekeeping import TRACKED, UNTRACKED, log
 from housekeeping.errors import Errors
 from housekeeping.evidence import Seen, last_used, look
 from housekeeping.files import read_foreign
-from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
+from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.references import Archives, Doubt, unless_in_doubt
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
@@ -75,7 +75,7 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
+    with try_lock(root / ".lock", create=not dry_run()) as free:
         if not free:
             log.info("kept: uv is in use")
             finish(ctx)

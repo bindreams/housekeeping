@@ -28,7 +28,7 @@ from uvfixtures import make_wheel
 
 from housekeeping import references
 from housekeeping.errors import Errors
-from housekeeping.locks import try_lock
+from housekeeping.platform import try_lock
 
 DAY = 86400
 
@@ -240,7 +240,7 @@ def test_prek_waits_while_the_chore_holds_the_cache_lock(home, tmp_path):
     lock = Path(env["PREK_HOME"]) / ".lock"
     lock.parent.mkdir(parents=True, exist_ok=True)  # try_lock takes no lock in a missing dir
     with ExitStack() as held:  # on a failure, the lock is let go after prek is killed
-        assert held.enter_context(try_lock(lock, "flock")), "the chore's lock was busy"
+        assert held.enter_context(try_lock(lock)), "the chore's lock was busy"
 
         def release_once_prek_waits(child, ready):
             wait_for_flock_waiter(child, lock, ready)
