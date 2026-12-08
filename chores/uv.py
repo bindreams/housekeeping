@@ -23,7 +23,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
-from housekeeping import TRACKED, UNTRACKED, log
+from housekeeping import TRACKED, UNTRACKED, log, platform
 from housekeeping.errors import Errors
 from housekeeping.evidence import Seen, last_used, look
 from housekeeping.files import read_foreign
@@ -260,7 +260,9 @@ class Cache:
 
         found = []
         for where, dirs, files in os.walk(top, followlinks=False, onerror=fail):
-            found += [Path(where, n) for n in (*dirs, *files) if os.path.islink(Path(where, n))]
+            links = {n for n in (*dirs, *files) if platform.is_link(Path(where, n))}
+            found += [Path(where, n) for n in (*dirs, *files) if n in links]
+            dirs[:] = [n for n in dirs if n not in links]  # followlinks misses junctions
         return found
 
     def references(self) -> dict[Path, list[Path]] | None:
@@ -366,7 +368,7 @@ class Cache:
             links = [
                 link
                 for path in paths
-                for link in ([path] if path.is_symlink() else self.symlinks_in(path))
+                for link in ([path] if platform.is_link(path) else self.symlinks_in(path))
             ]
             archives = dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
             looks = [look(path, now=self.ctx.now, reset=not dry_run()) for path in paths]

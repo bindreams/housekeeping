@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from housekeeping import log
+from housekeeping import log, platform
 from housekeeping.errors import Errors
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ def resolve_root(root: Path) -> Path:
     resolves as far as it can, so the chore sees a missing root.
     """
     resolved = Path(os.path.realpath(root))
-    if os.path.islink(root):
+    if platform.is_link(root):
         log.debug(f"{root} resolves to {resolved}")
     return resolved
 
@@ -116,7 +116,7 @@ class _Walk:
 
     def visit(self, top: Path, depth: int) -> None:
         try:
-            with os.scandir(top) as scan:
+            with platform.scandir(top) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
         except (FileNotFoundError, NotADirectoryError):
             return
@@ -180,7 +180,7 @@ class Guard:
     ) -> tuple[int | None, bool]:
         """The mode, and whether the state is known. A missing path is known."""
         try:
-            return os.lstat(path).st_mode, True
+            return platform.lstat(path).st_mode, True
         except (FileNotFoundError, NotADirectoryError):
             return None, True
         except OSError as error:

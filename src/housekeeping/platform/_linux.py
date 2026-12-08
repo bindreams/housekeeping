@@ -15,8 +15,11 @@ from housekeeping.platform._posix import (
     ChoreProcess,
     FdDir,
     canonical_with,
+    is_link,
+    lstat,
     processes_of_user,
     raise_file_limit,
+    scandir,
     try_lock,
 )
 
@@ -25,10 +28,13 @@ __all__ = [
     "ChoreProcess",
     "atime_tracked",
     "canonical",
+    "is_link",
+    "lstat",
     "open_dir",
     "raise_file_limit",
     "read_quietly",
     "rearm_atime",
+    "scandir",
     "try_lock",
     "used_paths",
 ]

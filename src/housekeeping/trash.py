@@ -49,7 +49,7 @@ def remove(unit: Path, config: Config, *, in_place: bool = True) -> bool:
     unit = Path(unit)
     check_mounts(unit)
     try:
-        before = os.lstat(unit)
+        before = platform.lstat(unit)
     except FileNotFoundError:
         return True
     for base in config.trash_dirs:

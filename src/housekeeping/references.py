@@ -13,7 +13,7 @@ from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from housekeeping import log
+from housekeeping import log, platform
 from housekeeping.platform import canonical
 
 if TYPE_CHECKING:
@@ -81,7 +81,7 @@ class Archives:
         found = defaultdict(list) if into is None else into
         stack = list(tops)
         while stack:
-            with os.scandir(stack.pop()) as scan:
+            with platform.scandir(stack.pop()) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
             for entry in entries:
                 path = Path(entry.path)

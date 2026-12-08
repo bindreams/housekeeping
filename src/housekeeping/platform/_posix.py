@@ -8,7 +8,7 @@ import signal
 import stat
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Self
 
@@ -30,6 +30,24 @@ READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
 _BUSY = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
 _FILE_LIMIT = 10240
 TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+# Links -----
+
+
+def lstat(path: str | os.PathLike, *, dir_fd: int | None = None) -> os.stat_result:
+    return os.lstat(path, dir_fd=dir_fd)
+
+
+def scandir(path: str | os.PathLike) -> AbstractContextManager[Iterator[os.DirEntry]]:
+    return os.scandir(path)
+
+
+def is_link(path: str | os.PathLike) -> bool:
+    return os.path.islink(path)
+
+
+# Directories -----
 
 
 class FdDir:
@@ -62,7 +80,7 @@ class FdDir:
             return [entry.name for entry in entries]
 
     def lstat(self, name: str) -> os.stat_result:
-        return os.lstat(name, dir_fd=self.fd)
+        return lstat(name, dir_fd=self.fd)
 
     def open(self, name: str, seen: os.stat_result) -> Self | None:
         return self._verified(name, seen, self.path / name, dir_fd=self.fd, grantable=True)
@@ -201,7 +219,7 @@ def canonical_with(
     path: str, realpath: Callable[[str], str], own_name: Callable[[str], str]
 ) -> str:
     """The real path. A symlink keeps its own name, in the form `own_name` gives for its path."""
-    if os.path.islink(path):
+    if is_link(path):
         return os.path.join(realpath(os.path.dirname(path) or "."), own_name(path))
     return realpath(path)
 

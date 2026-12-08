@@ -1,5 +1,12 @@
 """Everything that differs by platform. The rest of the runtime never asks which one it is on.
 
+Every "is this a link?" goes through lstat, scandir or is_link. A link is a symlink, and on
+Windows any name-surrogate reparse point, such as a junction.
+lstat(path, *, dir_fd=None): os.lstat, reporting every link as S_IFLNK. Dir.lstat is the same.
+scandir(path): os.scandir. An entry's is_symlink(), and its is_dir() and stat() with
+follow_symlinks=False, apply the same rule.
+is_link(path): os.path.islink with the same rule.
+
 open_dir(path, *, grantable, seen=None): the Dir at a path, where a walk enters. Only a
 grantable Dir may have its own mode changed. Without `seen`, links in the path are followed
 and the Dir may be unable to list. With `seen` (from lstat), the path itself is opened as
@@ -29,10 +36,13 @@ if sys.platform == "darwin":
         ChoreProcess,
         atime_tracked,
         canonical,
+        is_link,
+        lstat,
         open_dir,
         raise_file_limit,
         read_quietly,
         rearm_atime,
+        scandir,
         try_lock,
         used_paths,
     )
@@ -42,10 +52,13 @@ else:
         ChoreProcess,
         atime_tracked,
         canonical,
+        is_link,
+        lstat,
         open_dir,
         raise_file_limit,
         read_quietly,
         rearm_atime,
+        scandir,
         try_lock,
         used_paths,
     )
@@ -57,10 +70,13 @@ __all__ = [
     "InUseUnknown",
     "atime_tracked",
     "canonical",
+    "is_link",
+    "lstat",
     "open_dir",
     "raise_file_limit",
     "read_quietly",
     "rearm_atime",
+    "scandir",
     "try_lock",
     "used_paths",
 ]

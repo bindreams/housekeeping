@@ -23,7 +23,7 @@ def look(path: Path, *, now: float, reset: bool) -> Seen:
     """Gather evidence for the unit. With reset, re-arm the atime of each file that was read."""
     path = Path(path)
     try:
-        top = os.lstat(path)
+        top = platform.lstat(path)
     except FileNotFoundError:
         return Seen(None, 0, True, False)
     is_link = stat.S_ISLNK(top.st_mode)

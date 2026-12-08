@@ -28,7 +28,7 @@ from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 
-from housekeeping import RESCUE, TRACKED, UNTRACKED, log
+from housekeeping import RESCUE, TRACKED, UNTRACKED, log, platform
 from housekeeping.mode import dry_run
 from housekeeping.platform import canonical, try_lock
 from housekeeping.reap import Context, finish, reap
@@ -154,7 +154,7 @@ def references(
 def _pointer_buckets(uv: Path) -> list[Path]:
     """The pointer buckets of `uv`. A bucket that is no real directory is a doubt."""
     found = []
-    with os.scandir(uv) as scan:
+    with platform.scandir(uv) as scan:
         entries = sorted(scan, key=lambda entry: entry.name)
     for entry in entries:
         if any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in _POINTER_BUCKETS):
@@ -167,7 +167,7 @@ def _pointer_buckets(uv: Path) -> list[Path]:
 def _real_hooks(hooks: Path) -> Path | None:
     """`hooks`, or None when there is no hook venv. A symlink is a doubt."""
     try:
-        mode = os.lstat(hooks).st_mode
+        mode = platform.lstat(hooks).st_mode
     except (FileNotFoundError, NotADirectoryError):
         return None
     if stat.S_ISLNK(mode):

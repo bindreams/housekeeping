@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 import humanfriendly
 
 from housekeeping import config as config_module
-from housekeeping import log, trash
+from housekeeping import log, platform, trash
 from housekeeping.config import Config
 from housekeeping.errors import Errors
 from housekeeping.evidence import last_used, look
@@ -256,7 +256,7 @@ class _Reap:
 
     def age_rule(self, unit: Unit, present: tuple[Path, ...]) -> bool:
         now = self.ctx.now
-        stamp = self.evidence(unit) if self.evidence else os.lstat(present[0]).st_mtime
+        stamp = self.evidence(unit) if self.evidence else platform.lstat(present[0]).st_mtime
         if stamp is not None and stamp > now:
             stamp = None  # a future time is unknown
         if stamp is None:
@@ -362,7 +362,7 @@ class _Reap:
         partial = False
         for index, path in enumerate(paths):
             try:
-                os.lstat(path)
+                platform.lstat(path)
             except FileNotFoundError:
                 partial = True
                 continue
@@ -398,7 +398,7 @@ def _present(paths: tuple[Path, ...]) -> tuple[Path, ...]:
     found = []
     for path in paths:
         try:
-            os.lstat(path)
+            platform.lstat(path)
         except FileNotFoundError:
             continue
         found.append(path)

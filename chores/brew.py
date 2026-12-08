@@ -20,7 +20,7 @@ the download, so the age is the newer of the two, as in Homebrew itself.
 import os
 from pathlib import Path
 
-from housekeeping import UNTRACKED
+from housekeeping import UNTRACKED, platform
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
 from housekeeping.units import Guard, Unit, children, resolve_root
@@ -55,7 +55,7 @@ def cache_dir(exe: Path) -> Path:
 
 
 def made_at(unit: Unit) -> float:
-    info = os.lstat(unit)
+    info = platform.lstat(unit)
     return max(info.st_mtime, info.st_ctime)
 
 

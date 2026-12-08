@@ -9,7 +9,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from housekeeping import log
+from housekeeping import log, platform
 from housekeeping.mode import dry_run
 from housekeeping.units import Unit, key
 
@@ -91,7 +91,7 @@ def _exists(name: str) -> bool:
     if not os.path.isabs(name):
         return False
     try:
-        os.lstat(name)
+        platform.lstat(name)
     except (FileNotFoundError, NotADirectoryError, ValueError):
         return False
     except OSError as error:

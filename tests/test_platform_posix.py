@@ -92,6 +92,51 @@ def test_open_gives_the_child_by_path(tmp_path):
             assert child.stat().st_ino == (tmp_path / "sub").stat().st_ino
 
 
+# Links =====
+
+IS_LINK = {"dir": False, "to-dir": True, "dangling": True}
+
+
+@pytest.fixture
+def links(tmp_path):
+    """A directory that holds a directory, a symlink to it and a dangling symlink."""
+    path = tmp_path / "links"
+    (path / "dir").mkdir(parents=True)
+    (path / "to-dir").symlink_to(path / "dir")
+    (path / "dangling").symlink_to(path / "missing")
+    return path
+
+
+def test_is_link(links):
+    assert {name: platform.is_link(links / name) for name in IS_LINK} == IS_LINK
+
+
+def test_lstat_by_path_and_by_dir_fd(links):
+    assert {name: stat.S_ISLNK(platform.lstat(links / name).st_mode) for name in IS_LINK} == IS_LINK
+    fd = os.open(links, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        by_fd = {name: stat.S_ISLNK(platform.lstat(name, dir_fd=fd).st_mode) for name in IS_LINK}
+    finally:
+        os.close(fd)
+    assert by_fd == IS_LINK
+
+
+def test_dir_lstat(links):
+    with platform.open_dir(links, grantable=False) as top:
+        assert {name: stat.S_ISLNK(top.lstat(name).st_mode) for name in IS_LINK} == IS_LINK
+
+
+def test_scandir_entries_report_links_without_following(links):
+    with platform.scandir(links) as scan:
+        entries = {entry.name: entry for entry in scan}
+    assert entries.keys() == IS_LINK.keys()
+    assert {name: entries[name].is_symlink() for name in IS_LINK} == IS_LINK
+    modes = {name: entries[name].stat(follow_symlinks=False).st_mode for name in IS_LINK}
+    assert {name: stat.S_ISLNK(mode) for name, mode in modes.items()} == IS_LINK
+    dirs = {name: entries[name].is_dir(follow_symlinks=False) for name in IS_LINK}
+    assert dirs == {"dir": True, "to-dir": False, "dangling": False}
+
+
 # Grants =====
 
 

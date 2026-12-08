@@ -37,7 +37,7 @@ class Dir(Protocol):
         ...
 
     def lstat(self, name: str) -> os.stat_result:
-        """An entry's stat. A link is not followed."""
+        """An entry's stat, by the rule of platform.lstat: a link is not followed."""
         ...
 
     def open(self, name: str, seen: os.stat_result) -> "Dir | None":
