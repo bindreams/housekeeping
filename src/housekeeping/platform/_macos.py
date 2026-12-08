@@ -3,6 +3,7 @@
 import ctypes
 import errno
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from housekeeping.platform._posix import FdDir
@@ -52,18 +53,27 @@ _statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Statfs)]
 
 class MacDir(FdDir):
     def rearm_atime(self, name: str, info: os.stat_result) -> bool:
-        """Lower the atime one second below the mtime, so that APFS records the next read."""
-        if info.st_atime_ns < info.st_mtime_ns:
-            return True
-        if info.st_mtime_ns <= 0:
-            return False  # APFS never updates a negative or zero atime on a read
-        try:
-            set_atime(name, max(0, info.st_mtime_ns - _NS), dir_fd=self.fd)
-        except OSError as exc:
-            if exc.errno not in _UNRESETTABLE:
-                raise
-            return False
+        return _rearm(info, lambda atime_ns: set_atime(name, atime_ns, dir_fd=self.fd))
+
+
+def rearm_atime(path: Path, info: os.stat_result) -> bool:
+    """Dir.rearm_atime for a file reached by its path. A link is not followed."""
+    return _rearm(info, lambda atime_ns: set_atime(path, atime_ns))
+
+
+def _rearm(info: os.stat_result, set_to: Callable[[int], None]) -> bool:
+    """Lower the atime one second below the mtime, so that APFS records the next read."""
+    if info.st_atime_ns < info.st_mtime_ns:
         return True
+    if info.st_mtime_ns <= 0:
+        return False  # APFS never updates a negative or zero atime on a read
+    try:
+        set_to(max(0, info.st_mtime_ns - _NS))
+    except OSError as exc:
+        if exc.errno not in _UNRESETTABLE:
+            raise
+        return False
+    return True
 
 
 def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> MacDir | None:

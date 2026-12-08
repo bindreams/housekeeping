@@ -77,16 +77,8 @@ class _Walk:
             top = self.open_dir(path, info, opening)
             if top is not None:
                 self.tree(top)
-            return
-        if not self.reset:
-            self.count(info)
-            return
-        try:  # the re-arm reaches the file through its parent
-            parent = platform.open_dir(path.parent, grantable=False)
-        except (FileNotFoundError, NotADirectoryError):  # the unit vanished with its parent
-            return
-        with parent:
-            self.file(parent, path.name, info)
+        else:
+            self.file(info, partial(platform.rearm_atime, path, info))
 
     def tree(self, top: Dir) -> None:
         """Walk relative to open directories, without recursion. Never enter a swapped-in symlink.
@@ -151,7 +143,7 @@ class _Walk:
                     self.note(entry.st_mtime, entry.st_ctime)
                     frame.pending.append((name, entry))
                 elif stat.S_ISREG(entry.st_mode):
-                    self.file(current, name, entry)
+                    self.file(entry, partial(current.rearm_atime, name, entry))
         if self.hidden:
             frame.pending.clear()
             log.debug(f"{current.path} cannot be searched, so its contents are skipped")
@@ -166,16 +158,13 @@ class _Walk:
             self.hidden = True
             return None
 
-    def file(self, parent: Dir, name: str, info: os.stat_result) -> None:
-        """Count a regular file. A file that vanished before its re-arm is skipped."""
+    def file(self, info: os.stat_result, rearm: Callable[[], bool]) -> None:
+        """Count a regular file; with reset, re-arm it first. One that vanished is skipped."""
         try:
-            if self.reset and not parent.rearm_atime(name, info):
+            if self.reset and not rearm():
                 self.unresettable = True
         except FileNotFoundError:
             return
-        self.count(info)
-
-    def count(self, info: os.stat_result) -> None:
         self.size += info.st_size
         self.note(info.st_atime, info.st_mtime)
 

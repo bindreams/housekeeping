@@ -240,7 +240,29 @@ def test_rearm_atime_on_linux_leaves_the_file(tmp_path):
     before = os.lstat(file)
     with platform.open_dir(tmp_path, grantable=False) as parent:
         assert parent.rearm_atime("f", parent.lstat("f"))
+    assert platform.rearm_atime(file, os.lstat(file))
     assert os.lstat(file).st_atime_ns == before.st_atime_ns
+
+
+@pytest.mark.macos
+def test_rearm_atime_by_path_lowers_atime(tmp_path):
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    before = os.lstat(file)
+    assert platform.rearm_atime(file, before)
+    after = os.lstat(file)
+    assert after.st_atime_ns == before.st_mtime_ns - 1_000_000_000
+    assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.EROFS])
+def test_rearm_atime_by_path_that_is_refused_is_false(tmp_path, monkeypatch, code):
+    def refuse(path, ns, dir_fd=None):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(_macos, "set_atime", refuse)
+    file = touch(tmp_path / "f", atime=1_000_050, mtime=1_000_050)
+    assert not platform.rearm_atime(file, os.lstat(file))
 
 
 def test_noatime_detected(monkeypatch, tmp_path):

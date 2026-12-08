@@ -12,6 +12,11 @@ class LinuxDir(FdDir):
         return True
 
 
+def rearm_atime(path: Path, info: os.stat_result) -> bool:
+    """Nothing to do, as in LinuxDir.rearm_atime."""
+    return True
+
+
 def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> LinuxDir | None:
     return LinuxDir.at(path, grantable=grantable, seen=seen)
 

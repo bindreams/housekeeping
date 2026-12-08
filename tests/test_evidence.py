@@ -260,9 +260,16 @@ def test_reset_rearms_each_file_that_was_read(tmp_path, monkeypatch):
         ("f", (unit / "f").stat().st_ino),
         ("g", (unit / "sub" / "g").stat().st_ino),
     ]
-    calls.clear()
-    look(unit / "f", now=NOW, reset=True)
-    assert [name for name, _ in calls] == ["f"]
+
+
+def test_reset_rearms_a_file_unit_by_its_path(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(platform, "rearm_atime", lambda path, info: calls.append(path) or False)
+    file = touch(tmp_path / "f", atime=1_000_060, mtime=1_000_050)
+    assert not look(file, now=NOW, reset=False).unresettable
+    assert calls == []
+    assert look(file, now=NOW, reset=True).unresettable
+    assert calls == [file]
 
 
 def test_unresettable_file_marks_unit(tmp_path, monkeypatch):
@@ -407,6 +414,19 @@ def test_unreadable_unit_root_counts_by_its_own_times(tmp_path, mode, file_syste
         unit.chmod(0o755)
     assert seen == Seen(stamp, 0, True, False)
     assert "unit cannot be" in capsys.readouterr().err
+
+
+@pytest.mark.posix
+@pytest.mark.parametrize("reset", [False, True])
+def test_file_unit_under_a_search_only_parent_is_counted(tmp_path, reset):
+    parent = tmp_path / "parent"
+    file = touch(parent / "f", atime=1_000_080, mtime=1_000_080, text="12")
+    parent.chmod(0o100)
+    try:
+        seen = look(file, now=NOW, reset=reset)
+    finally:
+        parent.chmod(0o755)
+    assert seen == Seen(1_000_080, 2, True, False)
 
 
 @pytest.mark.posix
