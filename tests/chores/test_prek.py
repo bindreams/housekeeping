@@ -2,6 +2,7 @@ import importlib.util
 import os
 import shutil
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -236,14 +237,17 @@ def test_prek_waits_while_the_chore_holds_the_cache_lock(home, tmp_path):
     the chore lets go. `/proc/locks` shows prek blocked on that flock."""
     env, work = pausing_project(home, tmp_path)
     lock = Path(env["PREK_HOME"]) / ".lock"
+    with ExitStack() as held:  # on a failure, the lock is let go after prek is killed
+        held.enter_context(hold_flock(lock))
 
-    def while_locked(child, ready):
-        with hold_flock(lock):
+        def release_once_prek_waits(child, ready):
             wait_for_flock_waiter(child, lock, ready)
             assert not hook_started(ready), "the hook started while the chore held the lock"
+            held.close()
 
-    with paused_in_hook(["prek", "run", "--all-files"], env, work, before_hook=while_locked):
-        pass
+        argv = ["prek", "run", "--all-files"]
+        with paused_in_hook(argv, env, work, before_hook=release_once_prek_waits):
+            pass
 
 
 @pytest.mark.prek
