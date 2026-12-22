@@ -55,6 +55,17 @@ The idle rule deletes units from the third or fourth night, because of the first
 - A chore does not delete a unit inside a directory tree deeper than the open-file limit. The chore reports an error for that unit.
 - A chore cannot read some subdirectories. For such a subdirectory, the chore uses the times of the subdirectory itself. The chore skips its contents.
 
+### General temp directories
+
+By default, housekeeping deletes nothing from a general temp directory such as `/tmp` or `%TEMP%`.
+
+A chore for one tool knows which files are its cache, how the tool locks them, and that the tool can make them again.
+For a file in a general temp directory, nothing tells a cleaner which program made it or who still needs it.
+A program can read such a file once a month, and crash when the file is gone.
+It does not have to keep the file open in between, so the in-use check does not see it, and no age limit is long enough to be safe.
+This limit applies to every cleaner that works by age, for example `tmpreaper`.
+So housekeeping cleans up after each tool by name.
+
 ## Installation
 
 1. Install the runner:
