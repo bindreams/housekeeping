@@ -24,11 +24,10 @@ import psutil
 from housekeeping import log, platform, sibling_dirs
 from housekeeping.config import Config
 from housekeeping.platform import Dir, InUse
-from housekeeping.units import Group, members
+from housekeeping.units import SIBLING_PREFIX, Group, is_sibling, members
 
 TRASH_NAME = ".housekeeping-trash"
-SIBLING_PREFIX = f"{TRASH_NAME}-"
-_HEX16 = re.compile(r"[0-9a-f]{16}")
+_ENTRY_NAME = re.compile(r"[0-9a-f]{16}")
 
 
 class MountInUnit(OSError):
@@ -193,7 +192,7 @@ def purge(config: Config) -> list[str]:
 
 def _purge_directory(directory: Path, errors: list[str], record: Path | None = None) -> None:
     """Delete the own entries of a trash dir, or with a record, the siblings in a directory."""
-    prefix = "" if record is None else SIBLING_PREFIX
+    prefix, is_own = ("", _ENTRY_NAME.fullmatch) if record is None else (SIBLING_PREFIX, is_sibling)
     grantable = record is None
     try:
         names = os.listdir(directory)
@@ -205,7 +204,7 @@ def _purge_directory(directory: Path, errors: list[str], record: Path | None = N
         errors.append(str(error) if record is None else f"{error}, recorded in {record}")
         return
     for name in sorted(names):
-        if not (name.startswith(prefix) and _HEX16.fullmatch(name.removeprefix(prefix))):
+        if not is_own(name):
             continue
         claimed = directory / f"{prefix}{secrets.token_hex(8)}"
         try:

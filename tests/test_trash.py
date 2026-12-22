@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import psutil
 import pytest
+from conftest import spy_on_sync
 
 from housekeeping import platform, trash
 from housekeeping.config import Config, state_dir
@@ -1093,6 +1094,27 @@ def test_purge_empties_a_trash_dir_without_write_permission(unit, base, monkeypa
     assert entries(base) == []
 
 
+def test_a_rollback_during_a_refused_claim_restores_the_units_own_mode(unit, base, monkeypatch):
+    unit.chmod(0o555)
+    strand(unit, make_config(base), monkeypatch)
+    [entry] = entries(base)
+    entry.parent.chmod(0o500)
+    refused = []
+
+    def roll_back():
+        REAL_CHMOD(entry.parent, 0o700)  # another purge has granted it
+        platform.move_back(entry, unit)
+
+    def second_try(src, dst):
+        refused.append(src)
+        return len(refused) == 2
+
+    before(monkeypatch, os, "rename", roll_back, when=second_try)
+    assert purge(make_config(base)) == []
+    assert is_whole(unit) and entries(base) == []
+    assert stat.S_IMODE(unit.stat().st_mode) == 0o555
+
+
 # Siblings and the recorded directories =====
 
 
@@ -1118,13 +1140,8 @@ def test_in_place_unit_goes_through_sibling(unit, base, monkeypatch, capsys):
 
 def test_the_record_is_durable_before_the_first_rename(tmp_path, monkeypatch):
     calls = []
-    fsync, replace, move = os.fsync, os.replace, platform.move
-
-    def spy_fsync(fd):
-        fsync(fd)
-        calls.append(os.fstat(fd).st_ino)
-
-    monkeypatch.setattr(os, "fsync", spy_fsync)
+    replace, move = os.replace, platform.move
+    spy_on_sync(monkeypatch, calls.append)
     monkeypatch.setattr(os, "replace", lambda *a: (replace(*a), calls.append("replace")))
     monkeypatch.setattr(platform, "move", lambda *a: (calls.append("move"), move(*a)))
     parent = tmp_path / "cache"
@@ -1260,6 +1277,17 @@ def test_a_damaged_record_is_reported_and_leads_nowhere(tmp_path, monkeypatch, d
     lookalike = make_tree(tmp_path / f".housekeeping-trash-{HEX16}")
     [message] = purge(make_config())
     assert str(record) in message and is_whole(lookalike)
+
+
+@pytest.mark.parametrize("data", [b"", b"/elsewhere"])
+def test_a_damaged_record_is_written_again_before_the_next_sibling(unit, monkeypatch, data):
+    remove(make_tree(unit.parent / "first"), make_config())
+    [record] = records()
+    record.write_bytes(data)
+    strand(unit, make_config(), monkeypatch)
+    assert record.read_bytes() == os.fsencode(unit.parent)
+    assert purge(make_config()) == []
+    assert siblings(unit.parent) == []
 
 
 def test_purge_ignores_the_temporary_file_of_a_killed_writer():

@@ -374,10 +374,11 @@ def clean(ctx: Context, root: Path) -> None:
     cache.scan_root()
     refs = cache.references()
     plain, linked, group_dirs = cache.idle_units(refs, symlinks)
-    done = reap(ctx, plain, idle=TRACKED, shows_use=cache.shows_use)
-    done += reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
+    reap(ctx, plain, idle=TRACKED, shows_use=cache.shows_use)
+    reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
     if not dry_run():
-        remove_empty(ctx, {path.parent for unit in done for path in members(unit)} & group_dirs)
+        # Also one that an earlier night emptied, when a leftover of its unit was still inside.
+        remove_empty(ctx, {path for path in group_dirs if not children(path, errors=ctx.errors)})
     if symlinks:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
@@ -391,7 +392,7 @@ def remove_empty(ctx: Context, directories: set[Path]) -> None:
         except FileNotFoundError:
             continue
         except OSError as error:
-            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):  # a kept unit is still inside
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):  # an entry is still inside
                 ctx.fail(f"{directory}: {error}", directory)
             continue
         log.info(f"deleted {directory} (empty)")

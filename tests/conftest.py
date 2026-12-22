@@ -1,4 +1,6 @@
+import fcntl
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -8,7 +10,9 @@ from pathlib import Path
 import pytest
 from ruamel.yaml import YAML
 
-from housekeeping import units
+from housekeeping import sibling_dirs, units
+from housekeeping.config import Config
+from housekeeping.trash import purge
 
 _PREFIXES = (
     "XDG_", "UV_", "BAZELISK_", "npm_config_", "NPM_CONFIG_", "HOMEBREW_", "RUSTUP_",
@@ -66,6 +70,60 @@ def stdin_with(data: bytes):
         os.dup2(saved, 0)
         os.close(read)
         os.close(saved)
+
+
+def spy_on_sync(monkeypatch, note):
+    """Call note(inode) after each sync that reaches the drive itself.
+
+    Where fcntl has F_FULLFSYNC (macOS), fsync leaves the data in the drive's cache and does not count.
+    """
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    owner, name = (os, "fsync") if full is None else (fcntl, "fcntl")
+    real = getattr(owner, name)
+
+    def spy(fd, *args):
+        result = real(fd, *args)
+        if full is None or args[:1] == (full,):
+            note(os.fstat(fd).st_ino)
+        return result
+
+    monkeypatch.setattr(owner, name, spy)
+
+
+# Siblings that cannot be deleted =====
+
+_STUCK_DEPTH = 100
+
+
+def stuck_sibling(parent, *targets):
+    """A sibling in the recorded directory `parent`, too deep for the purge of `purge_in_vain`.
+
+    At its bottom it holds a symlink to each target.
+    """
+    sibling_dirs.remember(Path(os.path.realpath(parent)))
+    bottom = parent.joinpath(".housekeeping-trash-0123456789abcdef", *["d"] * _STUCK_DEPTH)
+    bottom.mkdir(parents=True)
+    for index, target in enumerate(targets):
+        (bottom / f"link{index}").symlink_to(target)
+
+
+def siblings_in(parent):
+    return sorted(parent.glob(".housekeeping-trash-*"))
+
+
+def purge_in_vain():
+    """A purge that claims every sibling and can delete none. Return its messages.
+
+    The delete holds one open file for each level, so a low limit makes the system refuse it.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = max(int(fd) for fd in os.listdir("/dev/fd")) + 20
+    assert limit <= _STUCK_DEPTH
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    try:
+        return purge(Config(trash_dirs=(), log_path=None, log_count=5, log_age=None, log_size=None))
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 # Chore test helpers =====

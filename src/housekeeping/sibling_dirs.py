@@ -24,9 +24,11 @@ def remember(parent: Path) -> None:
     """Record the directory, given by its real path. On return the record survives a power loss."""
     path = os.fsencode(parent)
     record = _directory() / _name(path)
-    if not record.exists():
+    try:
+        recorded(record)
+    except OSError:  # missing, or damaged, which would hide the sibling from every purge
         write_atomically(record, path)
-    # Also for a record that exists: the run that wrote it may not have synced it yet.
+    # Also for a valid record: the run that wrote it may not have synced it yet.
     for changed in (_directory(), state_dir()):
         with platform.open_dir(changed, grantable=False) as opened:
             opened.sync()

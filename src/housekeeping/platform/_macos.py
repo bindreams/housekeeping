@@ -2,6 +2,7 @@
 
 import ctypes
 import errno
+import fcntl
 import functools
 import os
 import stat
@@ -49,6 +50,7 @@ __all__ = [
     "read_quietly",
     "rearm_atime",
     "scandir",
+    "sync_file",
     "try_lock",
     "used_paths",
 ]
@@ -60,6 +62,7 @@ MNT_NOATIME = 0x10000000
 _NS = 1_000_000_000
 _UNRESETTABLE = (errno.EPERM, errno.EACCES, errno.EROFS)
 _PATH_BUFFER = 4096
+_NO_FULL_SYNC = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL)
 
 
 class _Timespec(ctypes.Structure):
@@ -97,7 +100,22 @@ _statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs  # Intel macs: 
 _statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Statfs)]
 
 
+def sync_file(fd: int) -> None:
+    """Flush the drive's cache too, which fsync(2) does not do on macOS.
+
+    A file system without that request, such as a network mount, gets the fsync.
+    """
+    try:
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    except OSError as error:
+        if error.errno not in _NO_FULL_SYNC:
+            raise
+        os.fsync(fd)
+
+
 class MacDir(FdDir):
+    _sync_file = staticmethod(sync_file)
+
     def rearm_atime(self, name: str, info: os.stat_result) -> bool:
         return _rearm(info, lambda atime_ns: set_atime(name, atime_ns, dir_fd=self.fd))
 

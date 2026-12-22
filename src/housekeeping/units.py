@@ -3,6 +3,7 @@
 import errno
 import fnmatch
 import os
+import re
 import stat
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -15,6 +16,9 @@ from housekeeping.errors import Errors
 if TYPE_CHECKING:
     from housekeeping.reap import Context
 
+SIBLING_PREFIX = ".housekeeping-trash-"
+_SIBLING = re.compile(re.escape(SIBLING_PREFIX) + "[0-9a-f]{16}")
+
 _reported: set[Path] = set()  # symlinks already warned about in this run
 
 
@@ -23,6 +27,15 @@ def warn_symlink(path: Path) -> None:
     if path not in _reported:
         _reported.add(path)
         log.warning(f"{path} is a symlink, so the chore skips it")
+
+
+def is_sibling(name: str) -> bool:
+    """True for the exact name that `trash.remove` gives a unit that it deletes in place.
+
+    Such an entry belongs to `trash.purge`, which renames it on every run. So it is no unit, and
+    its contents say nothing about the units beside it.
+    """
+    return _SIBLING.fullmatch(name) is not None
 
 
 @dataclass(frozen=True)
@@ -89,6 +102,7 @@ def at_depth(
 
     The walk uses lstat and never enters a symlink. A symlink at the target depth is a unit.
     Any other symlink is skipped, with one warning per path and run.
+    An entry that `is_sibling` names is never listed or entered.
     `skip` holds fnmatch patterns for names, matched at every level that the walk enters.
     With `dirs_only`, only real directories count as units.
     A missing root gives []. Another OSError skips that subtree and goes to `errors`, which logs
@@ -124,6 +138,8 @@ class _Walk:
             self.fail(error)
             return
         for entry in entries:
+            if is_sibling(entry.name):
+                continue
             if any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in self.skip):
                 continue
             try:

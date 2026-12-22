@@ -39,6 +39,7 @@ __all__ = [
     "read_quietly",
     "rearm_atime",
     "scandir",
+    "sync_file",
     "try_lock",
     "used_paths",
 ]
@@ -47,7 +48,13 @@ _NOT_OPEN = (errno.ENOENT, errno.ESRCH)  # the fd or the process is gone
 _DENIED = (errno.EACCES, errno.EPERM)  # skipped like psutil.AccessDenied
 
 
+def sync_file(fd: int) -> None:
+    os.fsync(fd)
+
+
 class LinuxDir(FdDir):
+    _sync_file = staticmethod(sync_file)
+
     def rearm_atime(self, name: str, info: os.stat_result) -> bool:
         """Nothing to do: the kernel's relatime records the next read."""
         return True

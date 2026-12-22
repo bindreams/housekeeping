@@ -141,7 +141,7 @@ def write_atomically(path: Path, data: bytes) -> None:
             name = temp.name
             temp.write(data)
             temp.flush()
-            os.fsync(temp.fileno())
+            platform.sync_file(temp.fileno())
         os.replace(name, path)
     except BaseException:
         if name is not None:

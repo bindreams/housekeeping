@@ -20,6 +20,8 @@ move(src, dst): rename on one file system, atomically, to a path where nothing s
 InUse when the platform refuses to move something in use, and OSError(EXDEV) across file systems.
 move_back(src, dst): undo a move. It never replaces a file, a link or a directory with entries:
 when the path was used again, it raises OSError and both stay.
+sync_file(fd): make what was written to an open file survive a power loss. Dir.sync does the
+same for the names in a directory.
 used_paths(): the paths that processes of this user use, without the directories above them.
 Raises InUseUnknown. A process that hides what it uses is logged.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
@@ -49,6 +51,7 @@ if sys.platform == "darwin":
         read_quietly,
         rearm_atime,
         scandir,
+        sync_file,
         try_lock,
         used_paths,
     )
@@ -67,6 +70,7 @@ else:
         read_quietly,
         rearm_atime,
         scandir,
+        sync_file,
         try_lock,
         used_paths,
     )
@@ -88,6 +92,7 @@ __all__ = [
     "read_quietly",
     "rearm_atime",
     "scandir",
+    "sync_file",
     "try_lock",
     "used_paths",
 ]

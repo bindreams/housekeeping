@@ -1,12 +1,14 @@
 """The POSIX Dir and the per-platform atime drivers."""
 
 import errno
+import fcntl
 import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import spy_on_sync
 
 from housekeeping import platform
 from housekeeping.platform import _linux, _macos, _posix
@@ -96,8 +98,7 @@ def test_open_gives_the_child_by_path(tmp_path):
 def test_sync_reaches_the_disk_with_the_directory_itself(tmp_path, monkeypatch, via):
     (tmp_path / "sub").mkdir()
     synced = []
-    real = os.fsync
-    monkeypatch.setattr(os, "fsync", lambda fd: (real(fd), synced.append(os.fstat(fd).st_ino)))
+    spy_on_sync(monkeypatch, synced.append)
     before = len(os.listdir("/dev/fd"))
     with platform.open_dir(tmp_path, grantable=False) as top:
         if via == "open_dir":
@@ -107,6 +108,46 @@ def test_sync_reaches_the_disk_with_the_directory_itself(tmp_path, monkeypatch, 
                 child.sync()
     assert synced == [(tmp_path if via == "open_dir" else tmp_path / "sub").stat().st_ino]
     assert len(os.listdir("/dev/fd")) == before
+
+
+def sync_both_ways(path: Path) -> None:
+    with (path / "f").open("w") as file:
+        platform.sync_file(file.fileno())
+    with platform.open_dir(path, grantable=False) as directory:
+        directory.sync()
+
+
+def full_sync_answers(monkeypatch, code: int) -> list[str]:
+    """F_FULLFSYNC fails with `code`. Return the record of the calls."""
+    calls: list[str] = []
+    fsync = os.fsync
+
+    def refuse(fd, command, *args):
+        assert command == fcntl.F_FULLFSYNC
+        calls.append("full")
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(fcntl, "fcntl", refuse)
+    monkeypatch.setattr(os, "fsync", lambda fd: (fsync(fd), calls.append("fsync")))
+    return calls
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("code", [errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL])
+def test_macos_sync_falls_back_to_fsync_where_the_file_system_refuses_a_full_one(
+    tmp_path, monkeypatch, code
+):
+    calls = full_sync_answers(monkeypatch, code)
+    sync_both_ways(tmp_path)
+    assert calls == ["full", "fsync"] * 2
+
+
+@pytest.mark.macos
+def test_macos_sync_that_fails_is_an_error(tmp_path, monkeypatch):
+    calls = full_sync_answers(monkeypatch, errno.EIO)
+    with pytest.raises(OSError, match=os.strerror(errno.EIO)), (tmp_path / "f").open("w") as file:
+        platform.sync_file(file.fileno())
+    assert calls == ["full"]
 
 
 # Links =====
@@ -230,6 +271,19 @@ def test_chmod_by_path_without_lchmod_skips_a_symlink(tmp_path, monkeypatch):
 
 
 # Moves =====
+
+
+def test_move_within_one_directory_never_changes_a_mode(locked, monkeypatch):
+    sub = locked / "sub"
+    sub.chmod(0o555)
+    calls = chmod_calls(monkeypatch)
+    with pytest.raises(PermissionError):
+        platform.move(sub, locked / "other")
+    assert calls == []
+    monkeypatch.undo()
+    locked.chmod(0o700)
+    platform.move(sub, locked / "other")
+    assert stat.S_IMODE((locked / "other").stat().st_mode) == 0o555
 
 
 def test_move_keeps_the_mode_of_a_readonly_directory(locked, tmp_path):

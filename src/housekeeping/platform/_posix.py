@@ -53,8 +53,10 @@ def is_link(path: str | os.PathLike) -> bool:
 class FdDir:
     """A directory held by an fd. Entries are addressed relative to it and never followed.
 
-    Each platform's subclass adds rearm_atime.
+    Each platform's subclass adds rearm_atime, and its sync_file as _sync_file.
     """
+
+    _sync_file: Callable[[int], None]
 
     def __init__(self, fd: int, path: Path, *, grantable: bool) -> None:
         self.fd = fd
@@ -129,7 +131,7 @@ class FdDir:
     def sync(self) -> None:
         fd = os.open(".", _OPEN_DIR, dir_fd=self.fd)  # fsync refuses the O_PATH fd of `at`
         try:
-            os.fsync(fd)
+            self._sync_file(fd)
         finally:
             os.close(fd)
 
@@ -200,13 +202,14 @@ def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -
 def move(src: Path, dst: Path) -> None:
     """Rename to a free path. A refused rename is tried once more with u+rwx on the source.
 
-    The source has its own mode again afterwards, wherever it then is.
+    The source has its own mode again afterwards, wherever it then is. Within one directory a
+    rename needs no permission on the source, so its mode never changes.
     """
     before = lstat(src)
     try:
         return os.rename(src, dst)
     except PermissionError:
-        if stat.S_ISLNK(before.st_mode):
+        if stat.S_ISLNK(before.st_mode) or src.parent == dst.parent:
             raise
     mode = stat.S_IMODE(before.st_mode)
     _chmod_nofollow(src, mode | stat.S_IRWXU)

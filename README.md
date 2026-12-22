@@ -16,6 +16,7 @@ A chore can delete a cache one day too early or one day too late.
   Each path of a unit moves in one step, so a tool never sees half of a path. While a chore moves a unit of several paths, a tool can see some of them gone.
 - A unit can have several paths. The chore deletes none of them before it has moved all of them.
   When one path cannot move, the chore moves the others back, keeps the unit and reports an error.
+  Moving a directory back counts as a use of the unit. So for a unit that can never move, the chore can report the error once after each 2 days without use, not in each run.
   Three kinds of path do not go back: a path that a tool made again in the meantime, a file or symlink that cannot be hard-linked, and a path that a runner started at the same time already purges.
   At the first such path the chore stops moving paths back. It deletes that path and the others that are not back yet, reports an error, and logs the unit as `(partial)`. It keeps what the tool made.
   A file or symlink cannot be hard-linked in these cases:
@@ -25,6 +26,10 @@ A chore can delete a cache one day too early or one day too late.
 - The runner purges leftovers at the start of each run: the entries of the trash directories, and the renamed units in each directory where a chore ever deleted in place.
   Each file in `${XDG_STATE_HOME:-~/.local/state}/housekeeping/sibling-dirs` holds the path of one such directory. The runner keeps these files. When a directory is missing, for example because its disk is not mounted, the runner looks again in the next run.
   When the runner cannot read a directory, it reports an error in each run. The error names the file that holds the path. Delete that file to end the error.
+  When the runner can never delete a leftover, for example because another user owns it or it is immutable, it reports an error in each run.
+  Delete the path that the error of the last run names, with `sudo` if needed. For an immutable file, remove the immutable flag first.
+  Do not delete the file in `sibling-dirs` for this: that only hides the leftover.
+  Chores ignore the renamed units, so a leftover does not stop the cleaning of anything else.
   The runner does not find a renamed unit again in these cases:
   - The directory, or a directory above it, was moved or renamed.
   - The disk is now mounted at another path.
@@ -430,6 +435,7 @@ The release commit and D differ only in the pin lines.
   The xet cache is `$HF_XET_CACHE`, else `HF_HOME/xet`. huggingface_hub does not expand it, so the chore does not either.
   An empty or relative value is an error. The chore does not read `HF_HOME` when both are set.
 - With `root`, the hub is `root/hub` and the xet cache is `root/xet`. No variable counts.
+- When the hub is inside the xet cache, or the other way round, the directory that holds it is no unit. Its entries are cleaned by the rules above.
 - The scheduler does not read the shell profile, so the chore does not see a variable that only the profile sets. Set `root` for `HF_HOME`.
 - The chore follows a symlink at `HF_HOME`, at the hub and at the xet cache. A symlink that is a unit is removed. The chore does not follow it.
 
