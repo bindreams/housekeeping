@@ -65,6 +65,7 @@ def cache_with_downloads(tmp_path):
     return cache, downloads
 
 
+@pytest.mark.posix
 def test_brew_old_downloads_reaped(home, tmp_path, now):
     cache, downloads = cache_with_downloads(tmp_path)
     outside = [
@@ -83,6 +84,7 @@ def test_brew_old_downloads_reaped(home, tmp_path, now):
     assert "deleted" in late.stderr
 
 
+@pytest.mark.posix
 def test_brew_old_server_mtime_fresh_download_kept(home, tmp_path, now):
     """curl --remote-time gives a download the mtime of the server. The ctime is the download time."""
     cache, downloads = cache_with_downloads(tmp_path)
@@ -97,6 +99,7 @@ def test_brew_old_server_mtime_fresh_download_kept(home, tmp_path, now):
     assert not list(downloads.iterdir())
 
 
+@pytest.mark.posix
 def test_brew_never_calls_cleanup(home, tmp_path, now):
     cache, _ = cache_with_downloads(tmp_path)
     exe = fake_brew(tmp_path, cache)
@@ -106,6 +109,7 @@ def test_brew_never_calls_cleanup(home, tmp_path, now):
     assert not (tmp_path / "brew-other").exists()
 
 
+@pytest.mark.posix
 def test_brew_cache_comes_from_brew_with_the_environment(home, tmp_path, now):
     """brew reads HOMEBREW_CACHE itself, so the chore must pass its environment on."""
     other = tmp_path / "other"
@@ -116,6 +120,7 @@ def test_brew_cache_comes_from_brew_with_the_environment(home, tmp_path, now):
     assert not stale.exists()
 
 
+@pytest.mark.posix
 def test_brew_symlink_in_downloads_is_removed_not_followed(home, tmp_path, now):
     cache, downloads = cache_with_downloads(tmp_path)
     target = put(tmp_path, "elsewhere", "file")
@@ -126,6 +131,7 @@ def test_brew_symlink_in_downloads_is_removed_not_followed(home, tmp_path, now):
     assert target.exists()
 
 
+@pytest.mark.posix
 def test_brew_symlinked_downloads_skipped_and_warned_once(home, tmp_path, now):
     real = tmp_path / "real"
     stale = put(real, "aaa--foo")
@@ -139,6 +145,7 @@ def test_brew_symlinked_downloads_skipped_and_warned_once(home, tmp_path, now):
     assert result.stderr.count(f"{link} is a symlink") == 1
 
 
+@pytest.mark.posix
 def test_brew_symlinked_cache_is_followed_and_downloads_below_it_is_still_skipped(
     home, tmp_path, now
 ):
@@ -162,6 +169,7 @@ def test_brew_symlinked_cache_is_followed_and_downloads_below_it_is_still_skippe
     assert again.stderr.count(f"{real / 'downloads'} is a symlink") == 1
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("what", ["no-cache", "no-downloads"])
 def test_brew_missing_cache_or_downloads_is_no_error(home, tmp_path, now, what):
     cache = tmp_path / "Homebrew"
@@ -172,6 +180,7 @@ def test_brew_missing_cache_or_downloads_is_no_error(home, tmp_path, now, what):
     assert not (cache / "downloads").exists()
 
 
+@pytest.mark.posix
 def test_brew_failing_odd_and_missing_tool_are_errors(home, tmp_path, now):
     cache, downloads = cache_with_downloads(tmp_path)
     bad = [
@@ -186,6 +195,7 @@ def test_brew_failing_odd_and_missing_tool_are_errors(home, tmp_path, now):
     assert len(list(downloads.iterdir())) == 3
 
 
+@pytest.mark.posix
 def test_brew_dry_run_changes_nothing(home, tmp_path, now):
     """The snapshot comes first. It covers the cache, the home and the unit times."""
     cache, _ = cache_with_downloads(tmp_path)

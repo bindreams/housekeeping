@@ -5,9 +5,8 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import run_chore, simulate_now, stamp
+from conftest import WINDOWS, hold_lock, run_chore, simulate_now, stamp
 from hookfixtures import (
-    hold_flock,
     make_hook_repo,
     make_project,
     put,
@@ -213,7 +212,7 @@ def test_busy_lock_finishes_without_deletions(home, tmp_path, now):
     make_db(root, ("repo", "ref", str(folder)))
     patch = put(root, "patch1")
     stamp(patch, now - 100 * DAY)
-    with hold_flock(root / ".lock"):
+    with hold_lock(root / ".lock"):
         result = nights(home, now, root=root)
     assert result.returncode == 0, result.stderr
     assert folder.exists() and patch.exists()
@@ -321,7 +320,10 @@ def make_symlink(path):
     path.symlink_to(real)
 
 
-@pytest.mark.parametrize("make", [make_fifo, make_directory, make_symlink])
+@pytest.mark.parametrize(
+    "make",
+    [pytest.param(make_fifo, marks=pytest.mark.posix), make_directory, make_symlink],
+)
 def test_pre_commit_db_that_is_no_regular_file_keeps_every_repo(home, tmp_path, now, make):
     """A FIFO could hang the job, and a symlink would be written through. Nothing is opened."""
     root = tmp_path / "pre-commit"
@@ -341,7 +343,8 @@ def test_pre_commit_db_that_is_no_regular_file_keeps_every_repo(home, tmp_path, 
 
 
 def test_pre_commit_uri_with_percent_and_hash(home, tmp_path, now):
-    root = tmp_path / "100%25 a#b ?c" / "pre-commit"
+    name = "100%25 a#b c" if WINDOWS else "100%25 a#b ?c"  # Windows refuses `?`
+    root = tmp_path / name / "pre-commit"
     folder = unit(root)
     make_db(root, ("repo", "ref", os.path.realpath(folder)), ("keep", "ref", "/elsewhere"))
     result = nights(home, now, root=root)
@@ -500,6 +503,7 @@ def test_symlink_unit_is_never_followed(home, tmp_path, now):
         assert result.stderr.count(f"{root / name} is a symlink") == 1, result.stderr
 
 
+@pytest.mark.posix
 def test_the_chore_never_runs_pre_commit(home, tmp_path, now):
     """A `pre-commit` on PATH that records a call would show it."""
     bin_dir = tmp_path / "bin"

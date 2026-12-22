@@ -1,5 +1,6 @@
 import errno
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -201,6 +202,7 @@ def test_walk_does_not_follow_a_link_to_an_archive_into_it(uv):
     assert set(Archives(uv).walk([uv / "wheels-v7"])) == {uv / "archive-v0" / "a1"}
 
 
+@pytest.mark.posix
 def test_walk_raises_the_os_error_of_a_directory_it_cannot_read(uv):
     hidden = uv / "wheels-v7" / "x" / "hidden"
     hidden.mkdir()
@@ -237,7 +239,7 @@ def test_check_names_accepts_a_listed_archive_and_a_dangling_link(uv):
 
 def test_check_names_makes_an_archive_that_exists_under_another_name_a_doubt(uv, monkeypatch):
     real = os.path.lexists
-    monkeypatch.setattr(os.path, "lexists", lambda p: str(p).endswith("/A1") or real(p))
+    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name == "A1" or real(p))
     found = {uv / "archive-v0" / "A1": []}
     with pytest.raises(Doubt, match="A1 exists, but no archive directory has exactly that name"):
         Archives(uv).check_names(found, [uv / "archive-v0" / "a1"])
@@ -293,7 +295,7 @@ def test_an_os_error_for_a_path_that_was_reported_is_not_reported_again(tmp_path
 
     assert unless_in_doubt(ctx, "demo", scan) is None
     assert unless_in_doubt(ctx, "demo", scan) is None
-    assert len(ctx.errors) == 1 and str(tmp_path / "bucket") in ctx.errors[0]
+    assert len(ctx.errors) == 1 and str(tmp_path / "bucket") in ctx.errors[0].replace("\\\\", "\\")
 
 
 def test_an_os_error_without_a_path_is_always_reported():

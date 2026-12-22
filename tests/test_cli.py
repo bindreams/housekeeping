@@ -1,7 +1,5 @@
-import fcntl
 import json
 import os
-import resource
 import select
 import signal
 import subprocess
@@ -13,20 +11,27 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from conftest import ENDING_SIGNALS, WINDOWS, hold_lock, program
 
 from housekeeping import cli
 from housekeeping.config import cache_dir, config_dir, state_dir
 from housekeeping.platform import try_lock
 
-_SETRLIMIT = resource.setrlimit
-FAKE_UV = f"""#!{sys.executable}
-import json, os, sys
+if not WINDOWS:
+    import resource
+
+    _SETRLIMIT = resource.setrlimit
+
+FAKE_UV = """\
+import json, os, subprocess, sys
 args = sys.argv[1:]
 with open(os.environ["FAKE_UV_LOG"], "a") as f:
-    f.write(json.dumps({{"args": args, "cache": os.environ.get("UV_CACHE_DIR")}}) + "\\n")
+    f.write(json.dumps({"args": args, "cache": os.environ.get("UV_CACHE_DIR")}) + "\\n")
 if args[:2] == ["cache", "prune"]:
     sys.exit(int(os.environ.get("FAKE_UV_PRUNE_EXIT", "0")))
 if args[:2] == ["run", "--script"]:
+    if os.name == "nt":  # execv there starts another process and ends this one at once
+        sys.exit(subprocess.call([sys.executable, args[2]]))
     os.execv(sys.executable, [sys.executable, args[2]])
 sys.exit(2)
 """
@@ -35,6 +40,9 @@ sys.exit(2)
 @pytest.fixture(autouse=True)
 def restore_file_limit():
     """cli.main raises the soft file limit of the pytest process. Undo that after each test."""
+    if WINDOWS:  # it has no such limit
+        yield
+        return
     saved = resource.getrlimit(resource.RLIMIT_NOFILE)
     yield
     _SETRLIMIT(resource.RLIMIT_NOFILE, saved)  # a test may have patched resource.setrlimit
@@ -43,11 +51,7 @@ def restore_file_limit():
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """A fake uv on PATH. It logs each call to uv.log and runs scripts with sys.executable."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    fake = bin_dir / "uv"
-    fake.write_text(FAKE_UV)
-    fake.chmod(0o755)
+    bin_dir = program(tmp_path / "bin" / "uv", FAKE_UV).parent
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_UV_LOG", str(tmp_path / "uv.log"))
     return tmp_path
@@ -133,6 +137,7 @@ class _FakeTimeoutPopen(subprocess.Popen):
         return super().wait(timeout)
 
 
+@pytest.mark.posix
 def test_timeout_kills_group_and_continues(env, monkeypatch):
     monkeypatch.setenv("HOUSEKEEPING_CHORE_TIMEOUT", "3")
     monkeypatch.setenv("ORDER", str(env / "order"))
@@ -172,6 +177,7 @@ def test_timeout_kills_group_and_continues(env, monkeypatch):
     assert "chore a.py: timed out" in log_text()
 
 
+@pytest.mark.posix
 def test_escaped_descendant_does_not_block_runner(env, monkeypatch):
     monkeypatch.setenv("ORDER", str(env / "order"))
     monkeypatch.setenv("PIDFILE", str(env / "pid"))
@@ -225,9 +231,10 @@ signal.pause()
 """
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("sent", "code"),
-    [(signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, -signal.SIGINT)],
+    [("SIGTERM", 143), ("SIGHUP", 129), ("SIGINT", -signal.SIGINT)],
 )
 def test_termination_ends_the_runner_and_the_chore_group_and_frees_the_lock(env, sent, code):
     config("log:\n  path: null\n")
@@ -245,7 +252,7 @@ def test_termination_ends_the_runner_and_the_chore_group_and_frees_the_lock(env,
             assert chunk, "the runner or the chore ended before the chore was ready"
             seen += chunk
         chore_group = int(seen.split(b"READY ")[1].split()[0])
-        runner.send_signal(sent)
+        runner.send_signal(signal.Signals[sent])
         status = runner.wait(timeout=60)  # 60 s is the failure bound on the exit
         exited = True
         assert status == code
@@ -292,6 +299,7 @@ def _read_until_newline(reader, marker):
     return seen
 
 
+@pytest.mark.posix
 def test_chore_outliving_a_killed_runner_keeps_its_lock_and_stops_the_next_copy(env, monkeypatch):
     """SIGKILL cannot be caught, so the chore lock alone keeps two copies off the cache."""
     config("log:\n  path: null\n")
@@ -350,7 +358,8 @@ os.read(fd, 1)  # blocks until the test writes a byte
 """
 
 
-@pytest.mark.parametrize("ignored", [signal.SIGHUP, signal.SIGTERM])
+@pytest.mark.posix
+@pytest.mark.parametrize("ignored", ["SIGHUP", "SIGTERM"])
 def test_runner_started_with_a_signal_ignored_survives_it(env, monkeypatch, ignored):
     """As under nohup: an ignored SIGHUP or SIGTERM stays ignored while a chore runs."""
     config("log:\n  path: null\n")
@@ -358,7 +367,7 @@ def test_runner_started_with_a_signal_ignored_survives_it(env, monkeypatch, igno
     os.mkfifo(go)
     monkeypatch.setenv("GO", str(go))
     chore("a.py", SLOW_CHORE)
-    code = _SET_SIGNALS + f"signal.signal(signal.{ignored.name}, signal.SIG_IGN)\n" + _RUN
+    code = _SET_SIGNALS + f"signal.signal(signal.{ignored}, signal.SIG_IGN)\n" + _RUN
     reader, writer = os.pipe()
     runner = subprocess.Popen([sys.executable, "-c", code], stderr=writer, start_new_session=True)
     os.close(writer)
@@ -367,7 +376,7 @@ def test_runner_started_with_a_signal_ignored_survives_it(env, monkeypatch, igno
     try:
         seen = _read_until_newline(reader, b"READY ")
         chore_pid = int(seen.split(b"READY ")[1].split()[0])
-        runner.send_signal(ignored)
+        runner.send_signal(signal.Signals[ignored])
         with open(go, "wb") as release:  # the chore reads one byte and ends
             release.write(b"x")
         status = runner.wait(timeout=60)  # 60 s is the failure bound on the exit
@@ -385,17 +394,16 @@ def test_runner_started_with_a_signal_ignored_survives_it(env, monkeypatch, igno
 
 @pytest.mark.usefixtures("default_signals")
 def test_run_leaves_the_signal_handlers_as_it_found_them(env):
-    numbers = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-    before = [signal.getsignal(number) for number in numbers]
+    before = [signal.getsignal(number) for number in ENDING_SIGNALS]
     assert cli.main(["run"]) == 0
-    assert [signal.getsignal(number) for number in numbers] == before
+    assert [signal.getsignal(number) for number in ENDING_SIGNALS] == before
 
 
 @pytest.mark.usefixtures("default_signals")
-@pytest.mark.parametrize("ignored", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM])
+@pytest.mark.parametrize("ignored", ENDING_SIGNALS)
 def test_an_ignored_termination_signal_stays_ignored_in_the_termination_window(ignored):
     """A runner started with a signal ignored (a background job, nohup) keeps ignoring it."""
-    others = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM} - {ignored}
+    others = set(ENDING_SIGNALS) - {ignored}
     signal.signal(ignored, signal.SIG_IGN)  # the fixture restores it
     with cli._exit_on_termination():
         assert signal.getsignal(ignored) == signal.SIG_IGN
@@ -409,24 +417,16 @@ def test_an_ignored_termination_signal_stays_ignored_in_the_termination_window(i
 
 def test_busy_run_lock_exits_1(env, capfd):
     state_dir().mkdir(parents=True)
-    fd = os.open(state_dir() / "run.lock", os.O_RDWR | os.O_CREAT)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    try:
+    with hold_lock(state_dir() / "run.lock"):
         assert cli.main(["run"]) == 1
-    finally:
-        os.close(fd)
     assert "another run is in progress" in capfd.readouterr().err
 
 
 def test_busy_run_lock_leaves_log_unchanged(env):
     state_dir().mkdir(parents=True)
     (state_dir() / "housekeeping.log").write_text("old\n")
-    fd = os.open(state_dir() / "run.lock", os.O_RDWR | os.O_CREAT)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    try:
+    with hold_lock(state_dir() / "run.lock"):
         cli.main(["run"])
-    finally:
-        os.close(fd)
     assert log_text() == "old\n"
     assert not (state_dir() / "runner.json").exists()
 
@@ -499,12 +499,12 @@ def test_non_py_files_skipped_and_logged(env, monkeypatch):
     assert "skipped README.md: it is not a .py file" in log_text()
 
 
-def test_chore_cwd_stdin_and_group(env):
+def test_chore_cwd_and_stdin(env):
     chore(
         "a.py",
         """
         import json, os, sys
-        info = {"cwd": os.getcwd(), "stdin": sys.stdin.read(), "group": os.getpgid(0) == os.getpid()}
+        info = {"cwd": os.getcwd(), "stdin": sys.stdin.read()}
         json.dump(info, open("out.json", "w"))
         """,
     )
@@ -512,7 +512,13 @@ def test_chore_cwd_stdin_and_group(env):
     info = json.loads((state_dir() / "out.json").read_text())
     assert os.path.realpath(info["cwd"]) == os.path.realpath(state_dir())
     assert info["stdin"] == ""
-    assert info["group"]
+
+
+@pytest.mark.posix
+def test_chore_leads_its_process_group(env):
+    chore("a.py", "import os\nopen('out', 'w').write(str(os.getpgid(0) == os.getpid()))\n")
+    assert cli.main(["run"]) == 0
+    assert (state_dir() / "out").read_text() == "True"
 
 
 def test_chore_output_lands_in_frame(env):
@@ -661,6 +667,7 @@ def test_unknown_single_chore_exit_1(env):
     assert "nope" in log_text()
 
 
+@pytest.mark.posix
 def test_file_limit_raised_for_runner_and_chores(env):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
@@ -732,6 +739,7 @@ def test_invalid_chore_timeout_warns_and_uses_default(env, monkeypatch, value):
     assert "7200" in log_text()
 
 
+@pytest.mark.posix
 def test_file_limit_failure_warns_and_continues(env, monkeypatch):
     def refuse(which, limits):
         raise ValueError("current limit exceeds maximum limit")
@@ -755,6 +763,7 @@ def test_hidden_files_are_not_run_and_not_logged_at_info(env, monkeypatch):
     assert "skipped" not in log_text()
 
 
+@pytest.mark.posix
 def test_config_error_also_prints_file_limit_warning(env, monkeypatch, capfd):
     def refuse(which, limits):
         raise ValueError("too high")
@@ -807,6 +816,7 @@ def test_log_path_that_is_a_directory_falls_back_to_stderr(env, monkeypatch, cap
     assert order.read_text().split() == ["a"]
 
 
+@pytest.mark.posix
 def test_log_in_an_unwritable_directory_falls_back_to_stderr(env, monkeypatch, capfd):
     order = _ran(env, monkeypatch)
     (env / "ro").mkdir()
@@ -870,6 +880,7 @@ def test_run_lock_that_is_a_directory_exits_1_without_chores(env, monkeypatch, c
     assert not order.exists()
 
 
+@pytest.mark.posix
 def test_unreadable_chores_dir_exits_1(env, capfd):
     chore("a.py", "")
     directory = config_dir() / "chores"
@@ -882,6 +893,7 @@ def test_unreadable_chores_dir_exits_1(env, capfd):
     assert "ERROR" in log_text()
 
 
+@pytest.mark.posix
 def test_log_in_an_unsearchable_directory_falls_back_to_stderr(env, monkeypatch, capfd):
     order = _ran(env, monkeypatch)
     (env / "locked").mkdir()
@@ -895,6 +907,7 @@ def test_log_in_an_unsearchable_directory_falls_back_to_stderr(env, monkeypatch,
     assert order.read_text().split() == ["a"]
 
 
+@pytest.mark.posix
 def test_unwritable_state_dir_reports_the_runner_state_error(env, capfd):
     state_dir().mkdir(parents=True)
     (state_dir() / "run.lock").write_text("")

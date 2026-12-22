@@ -196,12 +196,12 @@ def test_an_entry_that_cannot_be_read_keeps_the_whole_store(home, root, now, tmp
     assert chore(CHORE, home, now, env=env_of(root)).returncode == 0
     result = chore(CHORE, home, now + 3 * 86400, env=env)
     assert result.returncode == 1, result.stderr
-    assert str(root / part) in result.stderr
+    assert str(root / part) in result.stderr.replace("\\\\", "\\")  # an OSError quotes it
     assert result.stderr.count("keeps the whole store") == 1, result.stderr
     assert all((root / name).exists() for name in PARTS)
 
 
-@pytest.mark.parametrize("part", [None, *PARTS])
+@pytest.mark.parametrize("part", [pytest.param(None, marks=pytest.mark.posix), *PARTS])
 def test_an_entry_or_root_that_was_reported_earlier_still_keeps_the_whole_store(
     home, root, now, tmp_path, monkeypatch, capsys, part
 ):
@@ -282,14 +282,14 @@ def test_default_root_of_a_user(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin", 501) == home / "Library" / "Caches" / "diffoci"
     assert module.default_root("linux", 1000) == home / ".cache" / "diffoci"
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert module.default_root("linux", 1000) == Path("/xdg/diffoci")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
+    assert module.default_root("linux", 1000) == Path(os.path.abspath("/xdg/diffoci"))
     assert module.default_root("darwin", 501) == home / "Library" / "Caches" / "diffoci"
 
 
 def test_default_root_of_root_is_var_cache(monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
     for platform in ("darwin", "linux"):
         assert module.default_root(platform, 0) == Path("/var/cache/diffoci")
 
@@ -304,9 +304,9 @@ def test_a_relative_xdg_cache_home_gives_var_cache(monkeypatch):
 
 def test_diffoci_local_cache_wins(monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", "/given")
-    assert module.default_root("linux", 0) == Path("/given")
-    assert module.default_root("darwin", 501) == Path("/given")
+    monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", os.path.abspath("/given"))
+    assert module.default_root("linux", 0) == Path(os.path.abspath("/given"))
+    assert module.default_root("darwin", 501) == Path(os.path.abspath("/given"))
 
 
 @pytest.mark.parametrize("value", ["", "relative"])

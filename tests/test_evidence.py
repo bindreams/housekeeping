@@ -1,15 +1,18 @@
 import errno
 import os
-import resource
 import stat
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from conftest import WINDOWS, long_path, set_times
 
 from housekeeping import platform
 from housekeeping.evidence import Seen, look
+
+if not WINDOWS:
+    import resource
 
 NOW = 1_000_100.0  # far in the past: the real ctime of every test dir is "in the future"
 
@@ -17,7 +20,7 @@ NOW = 1_000_100.0  # far in the past: the real ctime of every test dir is "in th
 def touch(path: Path, *, atime: float, mtime: float, text: str = "x") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
-    os.utime(path, (atime, mtime), follow_symlinks=False)
+    set_times(path, (atime, mtime))
     return path
 
 
@@ -105,7 +108,7 @@ def test_symlinks_not_followed(tmp_path):
     (unit / "link_file").symlink_to(outside / "file")
     (unit / "link_dir").symlink_to(outside)
     (unit / "loop").symlink_to(unit)
-    os.utime(unit / "link_file", (1_000_095, 1_000_095), follow_symlinks=False)
+    set_times(unit / "link_file", (1_000_095, 1_000_095))
     seen = look(unit, now=NOW, reset=False)
     assert seen.last_used == 1_000_030
     assert seen.size == 1
@@ -115,7 +118,7 @@ def test_symlink_unit_uses_its_own_mtime(tmp_path):
     target = touch(tmp_path / "target", atime=1_000_090, mtime=1_000_090)
     link = tmp_path / "link"
     link.symlink_to(target)
-    os.utime(link, (1_000_040, 1_000_040), follow_symlinks=False)
+    set_times(link, (1_000_040, 1_000_040))
     seen = look(link, now=NOW, reset=True)
     assert seen.last_used == 1_000_040
     assert seen.size == 0
@@ -328,6 +331,7 @@ def test_look_reports_untracked_atime(tmp_path, monkeypatch):
     assert not look(unit, now=NOW, reset=False).atime_tracked
 
 
+@pytest.mark.posix
 def test_unreadable_subdirectory_counts_by_its_own_times(tmp_path):
     unit = tmp_path / "unit"
     locked = unit / "locked"
@@ -342,6 +346,7 @@ def test_unreadable_subdirectory_counts_by_its_own_times(tmp_path):
     assert seen.last_used == stamp and seen.size == 0
 
 
+@pytest.mark.posix
 def test_unreadable_subdirectory_after_readable_siblings_counts(tmp_path):
     unit = tmp_path / "unit"
     names = ["a", "b", "c"]
@@ -403,6 +408,7 @@ def file_system(request, monkeypatch):
     return request.param
 
 
+@pytest.mark.posix
 def test_subdirectory_without_search_permission_counts_by_its_own_times(
     tmp_path, file_system, capsys
 ):
@@ -422,6 +428,7 @@ def test_subdirectory_without_search_permission_counts_by_its_own_times(
     assert "hidden cannot be searched, so its contents are skipped" in capsys.readouterr().err
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("mode", [0, 0o100, 0o200, 0o300, 0o444])
 def test_unreadable_unit_root_counts_by_its_own_times(tmp_path, mode, file_system, capsys):
     unit = tmp_path / "unit"
@@ -471,17 +478,10 @@ def open_fds():
 
 
 def deep_chain(root: Path, depth: int) -> None:
-    """Make root/d/d/... below it, with a file at the bottom. Holds one fd at a time."""
-    root.mkdir()
-    fd = os.open(root, os.O_RDONLY)
-    for _ in range(depth):
-        os.mkdir("d", dir_fd=fd)
-        child = os.open("d", os.O_RDONLY, dir_fd=fd)
-        os.close(fd)
-        fd = child
-    with open("f", "w", opener=lambda name, flags: os.open(name, flags, 0o644, dir_fd=fd)) as out:
-        out.write("xyz")
-    os.close(fd)
+    """Make root/d/d/... below it, with a file at the bottom."""
+    bottom = long_path(root).joinpath(*["d"] * depth)
+    bottom.mkdir(parents=True)
+    (bottom / "f").write_text("xyz")
 
 
 def frames() -> int:
@@ -494,16 +494,16 @@ def frames() -> int:
 def test_tree_deeper_than_the_recursion_limit_is_walked(tmp_path):
     unit = tmp_path / "unit"
     deep_chain(unit, 300)
-    before, limit = open_fds(), sys.getrecursionlimit()
+    limit = sys.getrecursionlimit()
     sys.setrecursionlimit(frames() + 60)
     try:
         seen = look(unit, now=time.time() + 10, reset=False)
     finally:
         sys.setrecursionlimit(limit)
     assert seen.size == 3
-    assert open_fds() == before
 
 
+@pytest.mark.posix
 def test_walk_avoids_os_fwalk(tmp_path, monkeypatch):
     """Older Python 3.12 releases implement fwalk with recursion. Newer ones do not."""
 
@@ -515,18 +515,22 @@ def test_walk_avoids_os_fwalk(tmp_path, monkeypatch):
     assert look(tmp_path / "unit", now=NOW, reset=False).last_used == 1_000_030
 
 
+@pytest.mark.posix
 def test_deep_chain_holds_no_more_than_a_few_fds(tmp_path):
     unit = tmp_path / "unit"
     deep_chain(unit, 300)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (open_fds() + 30, hard))
+    before = open_fds()
+    resource.setrlimit(resource.RLIMIT_NOFILE, (before + 30, hard))
     try:
         seen = look(unit, now=time.time() + 10, reset=False)
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
     assert seen.size == 3
+    assert open_fds() == before
 
 
+@pytest.mark.posix
 def test_every_fd_is_closed_on_each_path(tmp_path, file_system):
     unit = tmp_path / "unit"
     touch(unit / "a" / "b" / "f", atime=1_000_030, mtime=1_000_030)

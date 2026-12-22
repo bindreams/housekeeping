@@ -36,7 +36,8 @@ markers = [
     "rustup: needs the real rustup",
     "macos: needs macOS",
     "linux: needs Linux",
-    "posix: needs POSIX file system mechanics",
+    "windows: needs Windows",
+    "posix: needs what only POSIX has (mode bits, flock, /proc, process groups, shell scripts)",
     "network: needs network access (PyPI)",
 ]
 

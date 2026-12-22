@@ -279,6 +279,7 @@ def test_warn_symlink_warns_once_and_shares_its_record_with_kind(tmp_path, capsy
 # One report for each failing path -----
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("guard_first", [True, False])
 def test_a_failure_reported_by_a_guard_and_by_at_depth_appears_once(
     tmp_path, monkeypatch, guard_first

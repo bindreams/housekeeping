@@ -23,6 +23,11 @@ def fake_tool(tmp_path: Path, name: str, printed: Path) -> Path:
     return script
 
 
+def with_fakes_marked(names, faked):
+    """The names as parameters. Those in `faked` need `fake_tool`, a shell script."""
+    return [pytest.param(n, marks=[pytest.mark.posix] if n in faked else []) for n in names]
+
+
 @dataclass(frozen=True)
 class Case:
     chore: str
@@ -68,7 +73,9 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("name", CASES)
+@pytest.mark.parametrize(
+    "name", with_fakes_marked(CASES, {name for name, case in CASES.items() if case.tool})
+)
 def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
     """The chore reports the root and deletes nothing, as uv does."""
     case = CASES[name]

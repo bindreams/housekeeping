@@ -9,11 +9,11 @@ from types import SimpleNamespace
 
 import psutil
 import pytest
-from conftest import spy_on_sync
+from conftest import WINDOWS, long_path, spy_on_sync
 
 from housekeeping import platform, trash
 from housekeeping.config import Config, state_dir
-from housekeeping.platform import InUse, _posix
+from housekeeping.platform import InUse
 from housekeeping.trash import Leftover, MountInTrash, MountInUnit, Vanished, purge, remove
 from housekeeping.units import Group
 
@@ -155,6 +155,11 @@ def test_missing_trash_dir_created(unit, tmp_path):
     base = tmp_path / "new" / "deeper" / "trash"
     assert remove(unit, make_config(base)).removed == (0,)
     assert (base / ".housekeeping-trash").is_dir()
+
+
+@pytest.mark.posix
+def test_a_new_trash_dir_is_for_its_owner_only(unit, base):
+    remove(unit, make_config(base))
     assert stat.S_IMODE((base / ".housekeeping-trash").stat().st_mode) == 0o700
 
 
@@ -168,6 +173,7 @@ def test_missing_trash_dir_counts_by_its_nearest_existing_parent(unit, tmp_path,
     assert (second / ".housekeeping-trash").is_dir()
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("readonly", ["base", "subdir"])
 def test_unwritable_trash_dir_skipped(unit, tmp_path, readonly, capsys):
     first, second = tmp_path / "first", tmp_path / "second"
@@ -229,6 +235,7 @@ def test_readonly_unit_renamed(unit, base):
     assert entries(base) == []
 
 
+@pytest.mark.posix
 def test_readonly_unit_gets_write_access_before_the_second_rename(unit, base, monkeypatch):
     unit.chmod(0o555)
     modes = []
@@ -245,6 +252,7 @@ def test_readonly_unit_gets_write_access_before_the_second_rename(unit, base, mo
     assert modes == [0o555, 0o755]
 
 
+@pytest.mark.posix
 def test_failed_second_rename_restores_mode(unit, base, monkeypatch):
     unit.chmod(0o555)
     calls = []
@@ -333,6 +341,7 @@ def test_symlink_unit_in_place_keeps_target(tmp_path):
     assert (target / "a" / "b" / "file").read_text() == "x"
 
 
+@pytest.mark.posix
 def test_symlink_never_chmodded(tmp_path, base, monkeypatch):
     outside = tmp_path / "outside"
     (outside / "inner").mkdir(parents=True)
@@ -522,6 +531,7 @@ def test_undeletable_file_raises_leftover_and_purge_retries(unit, base, monkeypa
     assert entries(base) == []
 
 
+@pytest.mark.posix
 def test_in_place_never_changes_the_mode_of_the_units_parent(unit):
     parent = unit.parent
     parent.chmod(0o555)
@@ -538,6 +548,11 @@ def test_in_place_never_changes_the_mode_of_the_units_parent(unit):
 
 def make_deep_tree(root: Path) -> None:
     """A tree whose full path is longer than PATH_MAX. Built relative to directory fds."""
+    if WINDOWS:  # 260 without the long form
+        bottom = long_path(root).joinpath(*["d" * 200] * 3)
+        bottom.mkdir(parents=True)
+        (bottom / "file").write_text("x")
+        return
     limit = os.pathconf(root.parent, "PC_PATH_MAX")
     name = "d" * 200
     root.mkdir()
@@ -606,6 +621,7 @@ def test_directory_swapped_for_symlink_never_deletes_outside(tmp_path, base, mon
     assert (outside / "top").read_text() == "y"
 
 
+@pytest.mark.posix
 def test_symlink_unit_whose_rename_is_denied_never_chmods_the_target(tmp_path, base, monkeypatch):
     target = make_tree(tmp_path / "target")
     target.chmod(0o500)
@@ -626,6 +642,7 @@ def test_symlink_unit_whose_rename_is_denied_never_chmods_the_target(tmp_path, b
     assert stat.S_IMODE(target.stat().st_mode) == 0o500
 
 
+@pytest.mark.posix
 def test_unit_chmod_without_lchmod_fails_closed(tmp_path, base, monkeypatch):
     unit = make_tree(tmp_path / "cache" / "unit")
     unit.chmod(0o555)
@@ -641,6 +658,7 @@ def test_unit_chmod_without_lchmod_fails_closed(tmp_path, base, monkeypatch):
     assert stat.S_IMODE(unit.stat().st_mode) == 0o555
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("via", ["trash", "in place"])
 @pytest.mark.parametrize("grant", ["_grant_by_name", "_fgrant"])
 def test_a_failed_grant_is_a_failure_even_for_enoent(tmp_path, base, monkeypatch, via, grant):
@@ -652,13 +670,14 @@ def test_a_failed_grant_is_a_failure_even_for_enoent(tmp_path, base, monkeypatch
     def vanished(*args):
         raise FileNotFoundError(errno.ENOENT, "no such file", "/proc/self/fd/9")
 
-    monkeypatch.setattr(_posix, grant, vanished)
+    monkeypatch.setattr(f"housekeeping.platform._posix.{grant}", vanished)
     config = make_config(base) if via == "trash" else make_config()
     with pytest.raises(Leftover) as raised:
         remove(unit, config)
     assert raised.value.errno == errno.ENOENT  # the grant error, not a later ENOTEMPTY
 
 
+@pytest.mark.posix
 def test_parent_with_search_permission_only_is_enough_in_place(unit):
     unit.parent.chmod(0o333)
     assert remove(unit, make_config()).removed == (0,)
@@ -666,6 +685,7 @@ def test_parent_with_search_permission_only_is_enough_in_place(unit):
     assert not unit.exists()
 
 
+@pytest.mark.posix
 def test_trash_dir_with_search_permission_only_is_enough(unit, base):
     subdir = base / ".housekeeping-trash"
     subdir.mkdir(parents=True)
@@ -706,6 +726,7 @@ def test_mount_at_the_top_in_place_is_caught_by_fstat(unit, monkeypatch):
     assert (sibling / "a" / "b" / "file").exists()
 
 
+@pytest.mark.posix
 def test_root_fd_is_closed_when_fstat_of_the_root_fails(unit, monkeypatch):
     before = len(os.listdir("/dev/fd"))
     real = os.fstat
@@ -731,6 +752,7 @@ def test_in_place_log_comes_after_the_delete(unit, monkeypatch, capsys):
     assert "deleted in place" not in capsys.readouterr().err
 
 
+@pytest.mark.posix
 def test_purge_returns_errors_without_logging_them(base, capsys):
     trash_dir = base / ".housekeeping-trash"
     (trash_dir / HEX16).mkdir(parents=True)
@@ -753,7 +775,7 @@ def test_purge_removes_only_own_entries(tmp_path, base):
         trash_dir / "0123456789abcde",
         trash_dir / "0123456789abcdef0",
         trash_dir / "0123456789abcdeg",
-        trash_dir / "0123456789abcdef\n",
+        *([] if WINDOWS else [trash_dir / "0123456789abcdef\n"]),  # Windows refuses the name
         trash_dir / "0123456789abcdef-claimed2",
         trash_dir / "0123456789abcdef-claimed-claimed",
     ]
@@ -776,6 +798,7 @@ def test_purge_without_trash_dirs_is_quiet(base):
     assert not base.exists()
 
 
+@pytest.mark.posix
 def test_purge_reports_an_unreadable_trash_dir(base):
     trash_dir = base / ".housekeeping-trash"
     (trash_dir / HEX16).mkdir(parents=True)
@@ -829,6 +852,7 @@ def test_every_member_moves_before_any_is_deleted(three, base, monkeypatch, via)
     assert [siblings(member.parent) for member in three] == [[]] * 3
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("via", ["trash", "in place"])
 def test_group_rolls_back_when_second_member_fails(three, base, via):
     first, second, _ = three
@@ -1071,7 +1095,9 @@ def test_a_purge_that_takes_over_at_any_step_of_a_delete_causes_no_error(
     if run == "purge":
         strand(unit, config, monkeypatch)
     errors = []
-    before(monkeypatch, _posix.FdDir, step, lambda: errors.extend(purge(config)))
+    with platform.open_dir(unit.parent, grantable=False) as probe:
+        kind = type(probe)
+    before(monkeypatch, kind, step, lambda: errors.extend(purge(config)))
     if run == "remove":
         assert remove(unit, config).removed == (0,)
     else:
@@ -1144,6 +1170,7 @@ def test_a_purge_killed_after_its_claim_is_finished_by_the_next(
     assert left(via, unit, base) == []
 
 
+@pytest.mark.posix
 def test_purge_empties_a_trash_dir_without_write_permission(unit, base, monkeypatch):
     strand(unit, make_config(base), monkeypatch)
     (base / ".housekeeping-trash").chmod(0o500)
@@ -1151,6 +1178,7 @@ def test_purge_empties_a_trash_dir_without_write_permission(unit, base, monkeypa
     assert entries(base) == []
 
 
+@pytest.mark.posix
 def test_a_rollback_during_a_refused_claim_restores_the_units_own_mode(unit, base, monkeypatch):
     unit.chmod(0o555)
     strand(unit, make_config(base), monkeypatch)
@@ -1206,7 +1234,8 @@ def test_the_record_is_durable_before_the_first_rename(tmp_path, monkeypatch):
     [record] = records()
     assert record.name == hashlib.sha256(os.fsencode(parent)).hexdigest()
     assert record.read_bytes() == os.fsencode(parent)
-    directories = [record.parent.stat().st_ino, state_dir().stat().st_ino]
+    # NTFS logs the changes of its directories in order, so there they need no sync.
+    directories = [] if WINDOWS else [record.parent.stat().st_ino, state_dir().stat().st_ino]
     assert calls == [record.stat().st_ino, "replace", *directories, "move"]
     # Another run can have made the record without having synced it yet.
     calls.clear()
@@ -1267,8 +1296,9 @@ def test_purge_deletes_only_exact_sibling_names(tmp_path):
     (parent / f"{prefix}2222222222222222").symlink_to(outside)
     keep = [
         HEX16, ".housekeeping-trash", prefix, f"{prefix}{HEX16[1:]}", f"{prefix}{HEX16}0",
-        f"{prefix}{HEX16[1:]}g", f"{prefix}{HEX16.upper()}", f"{prefix}{HEX16}\n", f"x{prefix}{HEX16}",
+        f"{prefix}{HEX16[1:]}g", f"{prefix}{HEX16.upper()}", f"x{prefix}{HEX16}",
         f"{HEX16}-claimed", f"{prefix}{HEX16}-claimed2", f"{prefix}claimed",
+        *([] if WINDOWS else [f"{prefix}{HEX16}\n"]),  # Windows refuses the name
     ]  # fmt: skip
     make_tree(parent / f"{prefix}3333333333333333-claimed")
     for name in keep:
@@ -1307,6 +1337,7 @@ def test_a_missing_or_swapped_directory_is_purged_once_it_is_back(unit, monkeypa
     assert siblings(parent) == [] and len(records()) == 1
 
 
+@pytest.mark.posix
 def test_a_recorded_directory_that_cannot_be_listed_names_its_record(unit, monkeypatch):
     strand(unit, make_config(), monkeypatch)
     [record] = records()
@@ -1318,6 +1349,7 @@ def test_a_recorded_directory_that_cannot_be_listed_names_its_record(unit, monke
     assert purge(make_config()) == []
 
 
+@pytest.mark.posix
 def test_purge_never_changes_the_mode_of_a_recorded_directory(unit, monkeypatch):
     strand(unit, make_config(), monkeypatch)
     unit.parent.chmod(0o500)

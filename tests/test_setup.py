@@ -46,6 +46,7 @@ def test_plutil_lint():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.posix
 def test_plist_runs_in_launchd_env(tmp_path):
     """Run the plist command with its absolute PATH entries and the inherited PATH replaced.
 

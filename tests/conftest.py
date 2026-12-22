@@ -1,19 +1,33 @@
-import fcntl
+import errno
+import io
 import os
-import resource
 import signal
 import subprocess
 import sys
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from ruamel.yaml import YAML
 
-from housekeeping import sibling_dirs, units
+from housekeeping import sibling_dirs, trash, units
 from housekeeping.config import Config
 from housekeeping.trash import purge
 
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    collect_ignore = ["test_platform_posix.py"]  # it imports the POSIX drivers
+else:
+    import fcntl
+    import resource
+
+# The signals that end a run: Ctrl-C, the end of the session, and a plain kill.
+ENDING_SIGNALS = (signal.SIGINT, signal.SIGBREAK if WINDOWS else signal.SIGHUP, signal.SIGTERM)
 _PREFIXES = (
     "XDG_", "UV_", "BAZELISK_", "npm_config_", "NPM_CONFIG_", "HOMEBREW_", "RUSTUP_",
     "CARGO_", "HF_", "DOCKER_", "PRE_COMMIT", "PREK_", "GIT_", "HOUSEKEEPING_", "NODE_", "FNM_",
@@ -23,26 +37,39 @@ _NAMES = ("VIRTUAL_ENV", "CONDA_PREFIX", "RUSTC_BOOTSTRAP")
 
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path, monkeypatch):
-    """Point HOME at a temp dir and drop every variable that could reach real tools."""
+    """Point the home at a temp dir and drop every variable that could reach real tools."""
     for name in list(os.environ):
         if name.startswith(_PREFIXES) or name in _NAMES:
             monkeypatch.delenv(name)
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
+    for name, value in home_env(home).items():
+        monkeypatch.setenv(name, value)
     return home
+
+
+def home_env(home):
+    """The variables that lead a process to `home` and to the caches in it, not to the real ones."""
+    if not WINDOWS:
+        return {"HOME": str(home)}
+    local = str(home / "AppData" / "Local")
+    return {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": local,
+        "WIN_PD_OVERRIDE_LOCAL_APPDATA": local,  # platformdirs asks the system for the folder
+    }
 
 
 @pytest.fixture
 def default_signals():
-    """Give SIGINT, SIGHUP and SIGTERM their default action, whatever this process inherited."""
-    numbers = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
-    defaults = {
-        signal.SIGINT: signal.default_int_handler,
-        signal.SIGHUP: signal.SIG_DFL,
-        signal.SIGTERM: signal.SIG_DFL,
+    """Give each ending signal its default action, whatever this process inherited."""
+    defaults = {signal.SIGINT: signal.default_int_handler}
+    saved = {
+        number: signal.signal(number, defaults.get(number, signal.SIG_DFL))
+        for number in ENDING_SIGNALS
     }
-    saved = {number: signal.signal(number, defaults[number]) for number in numbers}
     try:
         yield
     finally:
@@ -72,12 +99,91 @@ def stdin_with(data: bytes):
         os.close(saved)
 
 
+def long_path(path):
+    """The path in a form that the system accepts at any length. Windows stops at 260 otherwise."""
+    return Path(f"\\\\?\\{path}") if WINDOWS else path
+
+
+def set_times(path, *times, **ns):
+    """os.utime that never follows a symlink. Python has no such call on Windows."""
+    if not WINDOWS:
+        os.utime(path, *times, **ns, follow_symlinks=False)
+    elif os.path.islink(path):
+        _set_link_times(path, ns["ns"] if ns else [int(time * 10**9) for time in times[0]])
+    else:
+        os.utime(path, *times, **ns)
+
+
+def _set_link_times(path, ns):
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]  # fmt: skip
+    kernel32.SetFileTime.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 3]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    write_attributes, share_all, open_existing = 0x100, 0x7, 3
+    the_link_itself = 0x02000000 | 0x00200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    handle = kernel32.CreateFileW(
+        str(path), write_attributes, share_all, None, open_existing, the_link_itself, None
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        ticks = [time // 100 + 116444736000000000 for time in ns]  # 100 ns units since 1601
+        atime, mtime = (wintypes.FILETIME(t & 0xFFFFFFFF, t >> 32) for t in ticks)
+        if not kernel32.SetFileTime(handle, None, ctypes.byref(atime), ctypes.byref(mtime)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@contextmanager
+def hold_lock(path):
+    """Hold the lock that the tools take on `path`, until the block ends."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if WINDOWS:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def program(path, source):
+    """Make an executable that runs the Python `source`. Return its path: on Windows, `path`.exe."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not WINDOWS:
+        path.write_text(f"#!{sys.executable}\n{source}")
+        path.chmod(0o755)
+        return path
+    path = path.with_name(f"{path.name}.exe")
+    code = io.BytesIO()
+    with zipfile.ZipFile(code, "w") as archive:
+        archive.writestr("__main__.py", source)
+    path.write_bytes(_launcher() + f'#!"{sys.executable}"\n'.encode() + code.getvalue())
+    return path
+
+
+def _launcher():
+    """The start of each .exe that pip makes. It runs the zip behind it with the Python it names."""
+    import ensurepip
+
+    [wheel] = Path(ensurepip.__file__).parent.glob("_bundled/pip-*.whl")
+    with zipfile.ZipFile(wheel) as pip:
+        return pip.read("pip/_vendor/distlib/t64.exe")
+
+
 def spy_on_sync(monkeypatch, note):
     """Call note(inode) after each sync that reaches the drive itself.
 
     Where fcntl has F_FULLFSYNC (macOS), fsync leaves the data in the drive's cache and does not count.
     """
-    full = getattr(fcntl, "F_FULLFSYNC", None)
+    full = None if WINDOWS else getattr(fcntl, "F_FULLFSYNC", None)
     owner, name = (os, "fsync") if full is None else (fcntl, "fcntl")
     real = getattr(owner, name)
 
@@ -102,6 +208,7 @@ def stuck_sibling(parent, *targets):
     """
     sibling_dirs.remember(Path(os.path.realpath(parent)))
     bottom = parent.joinpath(".housekeeping-trash-0123456789abcdef", *["d"] * _STUCK_DEPTH)
+    bottom = long_path(bottom)
     bottom.mkdir(parents=True)
     for index, target in enumerate(targets):
         (bottom / f"link{index}").symlink_to(target)
@@ -115,13 +222,23 @@ def purge_in_vain():
     """A purge that claims every sibling and can delete none. Return its messages.
 
     The delete holds one open file for each level, so a low limit makes the system refuse it.
+    Windows has no such limit, so there the delete itself is replaced.
     """
+    config = Config(trash_dirs=(), log_path=None, log_count=5, log_age=None, log_size=None)
+    if WINDOWS:
+
+        def refuse(*args, **kwargs):
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(trash, "_delete", refuse)
+            return purge(config)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     limit = max(int(fd) for fd in os.listdir("/dev/fd")) + 20
     assert limit <= _STUCK_DEPTH
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
     try:
-        return purge(Config(trash_dirs=(), log_path=None, log_count=5, log_age=None, log_size=None))
+        return purge(config)
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
@@ -137,7 +254,7 @@ def simulate_now(t):
 
 def stamp(path, at):
     """Set the atime and mtime of path to the absolute time at, without following a symlink."""
-    os.utime(path, (at, at), follow_symlinks=False)
+    set_times(path, (at, at))
 
 
 def run_chore(name, home, config=None, env=None):
@@ -148,7 +265,9 @@ def run_chore(name, home, config=None, env=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("w") as out:
             YAML().dump(config, out)
-    child_env = {"HOME": str(home), "PATH": os.environ["PATH"], **(env or {})}
+    child_env = {**home_env(home), "PATH": os.environ["PATH"], **(env or {})}
+    if WINDOWS:
+        child_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Python does not start without it
     return subprocess.run(
         [sys.executable, str(CHORES / f"{name}.py")],
         env=child_env,

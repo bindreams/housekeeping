@@ -54,8 +54,8 @@ def test_shell_style_expansion(home, monkeypatch):
     monkeypatch.delenv("A")
     assert expand("${A:-x}") == "x"
     monkeypatch.setenv("A", "~/q")
-    assert expand("${A}") == str(home / "q")
-    assert expand("~/z") == str(home / "z")
+    assert expand("${A}") == f"{home}/q"
+    assert expand("~/z") == f"{home}/z"
 
 
 def test_chore_section_expanded_deeply(home):
@@ -64,8 +64,8 @@ def test_chore_section_expanded_deeply(home):
         "chores:\n  tool:\n    dir: ~/x\n    list: [~/y, {k: '${HOME}/z'}]\n    n: 3\n",
     )
     assert config.load().chore("tool") == {
-        "dir": str(home / "x"),
-        "list": [str(home / "y"), {"k": str(home / "z")}],
+        "dir": f"{home}/x",
+        "list": [f"{home}/y", {"k": f"{home}/z"}],
         "n": 3,
     }
 
@@ -134,6 +134,8 @@ def test_log_path_expanded(home):
 def test_cache_dir_per_platform(home, monkeypatch):
     if sys.platform == "darwin":
         assert config.cache_dir() == home / "Library" / "Caches"
+    elif sys.platform == "win32":
+        assert config.cache_dir() == home / "AppData" / "Local"
     else:
         assert config.cache_dir() == home / ".cache"
         monkeypatch.setenv("XDG_CACHE_HOME", str(home / "xc"))
@@ -257,6 +259,7 @@ def test_directory_as_file_is_a_config_error(home):
         config.load()
 
 
+@pytest.mark.posix
 def test_unreadable_file_is_a_config_error(home):
     write_config(home, "log: {}\n")
     path = home / ".config" / "housekeeping" / "config.yaml"

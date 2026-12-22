@@ -9,6 +9,8 @@ import pytest
 
 from housekeeping import chores, cli
 
+pytestmark = pytest.mark.posix  # sessions, killpg and signal.pause
+
 GRANDCHILD = """
 import os, signal, subprocess, sys
 code = "import os, signal; os.write(1, b'x'); signal.pause()"
@@ -122,9 +124,10 @@ def _group_is_gone(reader: int) -> bool:
 
 
 @pytest.mark.usefixtures("default_signals")
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+@pytest.mark.parametrize("signum", ["SIGTERM", "SIGHUP", "SIGINT"])
 @pytest.mark.parametrize("point", [_signal_before_popen, _after_fork, _signal_after_popen])
 def test_termination_while_the_chore_starts_kills_its_group(monkeypatch, point, signum):
+    signum = signal.Signals[signum]
     reader, writer = os.pipe()
     factory = point(signum)
     monkeypatch.setattr(subprocess, "Popen", factory)

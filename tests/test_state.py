@@ -2,6 +2,7 @@ import json
 import os
 
 import pytest
+from conftest import WINDOWS
 
 from housekeeping.state import State
 from housekeeping.units import Group
@@ -146,6 +147,7 @@ def test_save_drops_the_time_of_an_unseen_unit_whose_path_is_gone(tmp_path):
     assert State.load(path(tmp_path)).last_used(unit) is None
 
 
+@pytest.mark.posix
 def test_save_keeps_the_time_of_an_unseen_unit_whose_path_cannot_be_checked(tmp_path):
     parent = tmp_path / "cache"
     unit = parent / "a"
@@ -179,18 +181,16 @@ def test_save_drops_the_time_of_an_unseen_unit_below_a_file(tmp_path):
 
 
 def test_save_survives_keys_that_cannot_name_a_path(tmp_path):
-    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    name_max = 255 if WINDOWS else os.pathconf(tmp_path, "PC_NAME_MAX")
+    top = tmp_path.anchor
     keys = {
-        "nul": "/a\x00b",
-        "surrogate": "/a\ud800b",
+        "nul": f"{top}a\x00b",
+        "surrogate": f"{top}a\ud800b",
         "relative": "a/b",
         "empty": "",
-        "long component": "/" + "a" * (name_max + 1),  # no path has it
+        "long component": top + "a" * (name_max + 1),  # no path has it
         "long component, deep": f"{tmp_path}/{'a' * (name_max + 1)}/b",
         "long component, multibyte": f"{tmp_path}/{'\u00e9' * name_max}",  # 2 bytes each
-        # Short components over PATH_MAX: lstat says ENAMETOOLONG, which says nothing about the
-        # path (a chdir makes it reachable), so the entry stays.
-        "too long": "/" + "/".join(["a"] * 3000),
     }
     path(tmp_path).parent.mkdir()
     path(tmp_path).write_text(
@@ -198,4 +198,14 @@ def test_save_survives_keys_that_cannot_name_a_path(tmp_path):
     )
     State.load(path(tmp_path)).save()
     kept = json.loads(path(tmp_path).read_text())["units"]
-    assert set(kept) == {keys["too long"]}
+    assert kept == {}
+
+
+@pytest.mark.posix
+def test_save_keeps_a_key_over_path_max(tmp_path):
+    """lstat says ENAMETOOLONG, which says nothing about the path: a chdir makes it reachable."""
+    unit = "/" + "/".join(["a"] * 3000)
+    path(tmp_path).parent.mkdir()
+    path(tmp_path).write_text(json.dumps({"version": 1, "units": {unit: 5.0}, "extras": {}}))
+    State.load(path(tmp_path)).save()
+    assert json.loads(path(tmp_path).read_text())["units"] == {unit: 5.0}

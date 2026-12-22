@@ -108,8 +108,8 @@ def test_a_trash_dir_and_a_sibling_are_never_listed(tmp_path, capsys, own):
         ".housekeeping-trash-", ".housekeeping-trash-0123456789abcde",
         ".housekeeping-trash-0123456789abcdef0", ".housekeeping-trash-0123456789ABCDEF",
         ".housekeeping-trash-0123456789abcdef-claimed2", ".housekeeping-trash-claimed",
-        "0123456789abcdef-claimed", ".housekeeping-trash2", ".Housekeeping-trash", ".housekeeping-trash\n",
-        ".housekeeping-trash-0123456789abcdef\n", "x.housekeeping-trash-0123456789abcdef",
+        "0123456789abcdef-claimed", ".housekeeping-trash2", ".Housekeeping-trash", pytest.param(".housekeeping-trash\n", marks=pytest.mark.posix),
+        pytest.param(".housekeeping-trash-0123456789abcdef\n", marks=pytest.mark.posix), "x.housekeeping-trash-0123456789abcdef",
     ],
 )  # fmt: skip
 def test_a_name_that_only_resembles_one_of_housekeeping_is_listed(tmp_path, name):
@@ -136,6 +136,7 @@ def test_empty_group_is_rejected():
         Group(())
 
 
+@pytest.mark.posix
 def test_unreadable_subdirectory_is_reported_and_skipped(tmp_path, capsys):
     root = tmp_path / "root"
     make(root, "open/pkg/", "shut/pkg/")
@@ -151,6 +152,7 @@ def test_unreadable_subdirectory_is_reported_and_skipped(tmp_path, capsys):
     assert at_depth(root, 2) == [root / "open" / "pkg", root / "shut" / "pkg"]
 
 
+@pytest.mark.posix
 def test_a_directory_that_failed_to_read_is_counted_once_in_one_record(tmp_path, capsys):
     root = tmp_path / "root"
     make(root, "shut/pkg/")
@@ -165,6 +167,7 @@ def test_a_directory_that_failed_to_read_is_counted_once_in_one_record(tmp_path,
     assert capsys.readouterr().err.count("ERROR") == 1
 
 
+@pytest.mark.posix
 def test_a_walk_records_every_failure_in_the_list_it_gets(tmp_path):
     """A caller that decides from its own list must see a failure that the run reported before."""
     root = tmp_path / "root"

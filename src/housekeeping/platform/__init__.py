@@ -55,6 +55,25 @@ if sys.platform == "darwin":
         try_lock,
         used_paths,
     )
+elif sys.platform == "win32":
+    from housekeeping.platform._windows import (
+        TERMINATION_SIGNALS,
+        ChoreProcess,
+        atime_tracked,
+        canonical,
+        is_link,
+        lstat,
+        move,
+        move_back,
+        open_dir,
+        raise_file_limit,
+        read_quietly,
+        rearm_atime,
+        scandir,
+        sync_file,
+        try_lock,
+        used_paths,
+    )
 else:
     from housekeeping.platform._linux import (
         TERMINATION_SIGNALS,

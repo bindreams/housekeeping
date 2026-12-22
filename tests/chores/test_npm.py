@@ -334,6 +334,7 @@ def test_content_gone_but_index_kept_registry_install_fails_once(home, tmp_path,
     assert fetched == []  # the cache works again
 
 
+@pytest.mark.posix
 def test_executable_override_used(home, tmp_path, now):
     default = home / ".npm" / "_cacache"
     decoy = put(default, "index-v5", "aa", "bb", "decoy")
@@ -504,6 +505,7 @@ def test_symlinked_root_is_followed_and_a_symlink_below_it_is_skipped(home, tmp_
     assert result.stderr.count(f"{real / 'content-v2'} is a symlink") == 1
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("what", ["cache", "_cacache"])
 def test_symlinked_npm_cache_or_cacache_from_npm_is_followed(home, tmp_path, now, what):
     real = tmp_path / "real"
@@ -528,6 +530,7 @@ def test_missing_root_is_no_error(home, tmp_path, now):
     assert nights(home, now, root=tmp_path / "nope").returncode == 0
 
 
+@pytest.mark.posix
 def test_root_key_runs_no_npm(home, tmp_path, now):
     cache = tmp_path / "_cacache"
     stale = put(cache, "index-v5", "aa", "bb", "rest")
@@ -538,6 +541,7 @@ def test_root_key_runs_no_npm(home, tmp_path, now):
     assert not (tmp_path / "npm-args").exists()
 
 
+@pytest.mark.posix
 def test_missing_failing_and_odd_npm_are_errors(home, tmp_path, now):
     cache = home / ".npm" / "_cacache"
     unit = put(cache, "index-v5", "aa", "bb", "rest")

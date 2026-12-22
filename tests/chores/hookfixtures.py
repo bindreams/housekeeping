@@ -1,6 +1,5 @@
 """Fixtures for the prek and pre-commit chore tests: private tool environments and offline hooks."""
 
-import fcntl
 import json
 import os
 import select
@@ -10,6 +9,8 @@ import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from conftest import hold_lock
 
 HOOKS_YAML = """\
 - id: say
@@ -110,27 +111,15 @@ def seed_state(home: Path, chore: str, units, at: float) -> None:
     path.write_text(json.dumps(state))
 
 
-@contextmanager
-def hold_flock(path: Path):
-    """Hold an exclusive flock on `path` until the block ends."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
-
-
 def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
-    """Hold `lock` with flock, start the tool, and wait until its output has `message`.
+    """Hold `lock`, start the tool, and wait until its output has `message`.
 
     The tool prints the message only when it waits on the lock. The 60 s bound fails the test
     when the tool prints nothing more. Return the output, after the tool ran to the end
     once the lock was free.
     """
     output = b""
-    with hold_flock(lock):
+    with hold_lock(lock):
         child = subprocess.Popen(
             argv,
             env=env,
@@ -298,7 +287,7 @@ def snapshot(*roots: Path) -> dict[str, tuple]:
             for name in [*dirs, *files]:
                 path = os.path.join(top, name)
                 info = os.lstat(path)
-                own = "/housekeeping/" in path
+                own = "housekeeping" in Path(path).relative_to(root).parts
                 atime = None if own or stat.S_ISDIR(info.st_mode) else info.st_atime_ns
                 found[path] = (info.st_mode, info.st_size, info.st_mtime_ns, atime)
     return found

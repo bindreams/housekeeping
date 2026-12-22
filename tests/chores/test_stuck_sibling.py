@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import purge_in_vain, run_chore, siblings_in, simulate_now, stuck_sibling
 from dirfixtures import DAY, chore, make_dir, make_file, state_units
-from test_root_is_file import fake_tool
+from test_root_is_file import fake_tool, with_fakes_marked
 
 from housekeeping import sibling_dirs
 from housekeeping.config import Config
@@ -51,7 +51,7 @@ CASES = {
 }  # fmt: skip
 
 
-@pytest.mark.parametrize("name", CASES)
+@pytest.mark.parametrize("name", with_fakes_marked(CASES, {"uv", "brew"}))
 def test_everything_beside_a_stuck_sibling_is_cleaned(name, home, now, tmp_path):
     """The siblings hold links that would keep an archive, or put every reference in doubt."""
     case = CASES[name]
@@ -95,6 +95,7 @@ def pass_time(after, tmp_path):
         probe.touch()
 
 
+@pytest.mark.posix
 def test_a_purge_that_fails_does_not_keep_the_diffoci_store(home, tmp_path):
     """The night falls when the store is idle for 2 days, and the claim of the sibling is not."""
     root = tmp_path / "root"
@@ -168,6 +169,7 @@ def test_a_leftover_inside_a_unit_of_another_chore_does_not_keep_it(home, tmp_pa
     assert "stuck" in message
 
 
+@pytest.mark.posix
 def test_an_environment_group_directory_goes_once_its_stuck_sibling_is_gone(home, now, tmp_path):
     root = tmp_path / "root"
     group = root / "environments-v2" / "group"

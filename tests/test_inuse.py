@@ -10,9 +10,15 @@ from types import SimpleNamespace
 import conftest
 import psutil
 import pytest
+from conftest import WINDOWS
 
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
-from housekeeping.platform import _linux, _lsof, _macos
+
+if not WINDOWS:
+    from housekeeping.platform import _linux, _lsof, _macos
+
+ME = 0 if WINDOWS else os.getuid()  # Windows has no uids
+NOT_ME = ME + 1
 
 
 @pytest.fixture
@@ -52,6 +58,7 @@ OPEN = "import os, sys; f = open(os.environ['HK_PATH'])"
 OPEN_DIR = "import os, sys; fd = os.open(os.environ['HK_PATH'], os.O_RDONLY | os.O_DIRECTORY)"
 
 
+@pytest.mark.posix
 def test_open_file_in_unit(tmp_path, held):
     unit = tmp_path / "unit"
     unit.mkdir()
@@ -64,6 +71,7 @@ def test_open_file_in_unit(tmp_path, held):
     assert not in_use(other, paths)
 
 
+@pytest.mark.posix
 def test_directory_fd_in_unit(tmp_path, held):
     unit = tmp_path / "unit"
     (unit / "sub").mkdir(parents=True)
@@ -117,6 +125,12 @@ addr = libc.mmap(None, 4096, 1, 2, fd, 0)  # PROT_READ, MAP_PRIVATE
 assert addr not in (None, ctypes.c_void_p(-1).value)
 os.close(fd)  # only the mapping keeps the file
 """
+if WINDOWS:
+    MMAP_ONLY = """
+import mmap, os, sys
+with open(os.environ['HK_PATH'], 'rb') as f:
+    view = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+"""
 
 
 def test_mapped_file_exe_and_ancestors(tmp_path, held):
@@ -130,7 +144,7 @@ def test_mapped_file_exe_and_ancestors(tmp_path, held):
     exe = os.path.realpath(sys.executable)
     assert exe in paths
     assert os.path.dirname(exe) in paths
-    assert "/" in paths
+    assert Path(exe).anchor in paths
 
 
 def test_sibling_prefix_not_in_use(tmp_path, held):
@@ -180,11 +194,8 @@ def test_symlink_unit_in_use_through_its_own_path(tmp_path, held):
 
 def ids(real=None, effective=None, saved=None):
     """psutil `uids()`. An id that is not given is this user's."""
-    real, effective, saved = (os.getuid() if i is None else i for i in (real, effective, saved))
+    real, effective, saved = (ME if i is None else i for i in (real, effective, saved))
     return SimpleNamespace(real=real, effective=effective, saved=saved)
-
-
-NOT_ME = os.getuid() + 1
 
 
 class FakeProc:
@@ -453,6 +464,7 @@ def lsof_lists(tmp_path, monkeypatch, *pids: int):
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, f"printf '%s\\n' {quoted}")))
 
 
+@pytest.mark.posix
 def test_lsof_pids_are_returned(tmp_path, monkeypatch):
     lsof_lists(tmp_path, monkeypatch, 7, 8)
     assert _lsof.paths()[1] == {os.getpid(), 7, 8}
@@ -474,6 +486,7 @@ def test_process_that_lsof_does_not_list_is_logged(tmp_path, monkeypatch, capsys
     assert "anna" not in line  # arguments can hold secrets
 
 
+@pytest.mark.posix
 def test_process_that_lsof_does_not_list_gets_one_line_per_call(tmp_path, monkeypatch, capsys):
     lsof_lists(tmp_path, monkeypatch)
     fake_processes(monkeypatch, FakeProc(pid=4242, cmdline=["login"]))
@@ -484,6 +497,7 @@ def test_process_that_lsof_does_not_list_gets_one_line_per_call(tmp_path, monkey
     assert len(blind_lines(capsys)) == 1
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     "gone", [psutil.NoSuchProcess(4242), psutil.ZombieProcess(4242)], ids=["exited", "zombie"]
 )
@@ -494,6 +508,7 @@ def test_process_that_exited_before_the_check_is_not_logged(tmp_path, monkeypatc
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 def test_process_that_started_after_lsof_is_not_logged(tmp_path, monkeypatch, capsys):
     lsof_lists(tmp_path, monkeypatch)
     fake_processes(monkeypatch, FakeProc(pid=4242, create_time=time.time() + 3600))
@@ -501,6 +516,7 @@ def test_process_that_started_after_lsof_is_not_logged(tmp_path, monkeypatch, ca
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 def test_process_with_a_denied_start_time_that_lsof_does_not_list_is_logged(
     tmp_path, monkeypatch, capsys
 ):
@@ -512,6 +528,7 @@ def test_process_with_a_denied_start_time_that_lsof_does_not_list_is_logged(
     assert len(blind_lines(capsys)) == 1
 
 
+@pytest.mark.posix
 def test_zombie_that_lsof_does_not_list_is_not_logged(tmp_path, monkeypatch, capsys):
     lsof_lists(tmp_path, monkeypatch)
     fake_processes(monkeypatch, FakeProc(pid=4242, status=psutil.STATUS_ZOMBIE))
@@ -519,6 +536,7 @@ def test_zombie_that_lsof_does_not_list_is_not_logged(tmp_path, monkeypatch, cap
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 def test_process_with_a_denied_status_that_lsof_does_not_list_is_logged(
     tmp_path, monkeypatch, capsys
 ):
@@ -529,6 +547,7 @@ def test_process_with_a_denied_status_that_lsof_does_not_list_is_logged(
     assert "process 4242 (login)" in line
 
 
+@pytest.mark.posix
 def test_process_of_another_user_that_lsof_does_not_list_is_not_logged(
     tmp_path, monkeypatch, capsys
 ):
@@ -624,6 +643,7 @@ def test_linux_process_that_is_gone_when_its_uids_are_read_is_not_logged(monkeyp
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 def test_macos_process_whose_effective_user_is_this_user_and_lsof_lists_is_not_logged(
     tmp_path, monkeypatch, capsys
 ):
@@ -633,6 +653,7 @@ def test_macos_process_whose_effective_user_is_this_user_and_lsof_lists_is_not_l
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     "uids",
     [
@@ -651,6 +672,7 @@ def test_macos_process_that_acts_as_the_user_and_lsof_does_not_list_is_logged(
     assert "process 4242 (login)" in line
 
 
+@pytest.mark.posix
 def test_macos_process_of_another_user_that_lsof_does_not_list_is_not_logged_by_any_id(
     tmp_path, monkeypatch, capsys
 ):
@@ -660,6 +682,7 @@ def test_macos_process_of_another_user_that_lsof_does_not_list_is_not_logged_by_
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 def test_macos_process_with_denied_uids_that_lsof_does_not_list_is_logged(
     tmp_path, monkeypatch, capsys
 ):
@@ -670,6 +693,7 @@ def test_macos_process_with_denied_uids_that_lsof_does_not_list_is_logged(
     assert "process 4242 (login)" in line
 
 
+@pytest.mark.posix
 def test_macos_process_with_denied_uids_that_lsof_lists_is_not_logged(
     tmp_path, monkeypatch, capsys
 ):
@@ -679,6 +703,7 @@ def test_macos_process_with_denied_uids_that_lsof_lists_is_not_logged(
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     "gone", [psutil.NoSuchProcess(4242), psutil.ZombieProcess(4242)], ids=["exited", "zombie"]
 )
@@ -691,6 +716,7 @@ def test_macos_process_that_is_gone_when_its_uids_are_read_is_not_logged(
     assert blind_lines(capsys) == []
 
 
+@pytest.mark.posix
 def test_other_users_processes_ignored(tmp_path, monkeypatch):
     unit = tmp_path / "unit"
     unit.mkdir()
@@ -729,12 +755,14 @@ def fake_lsof(tmp_path: Path, body: str) -> Path:
     return script
 
 
+@pytest.mark.posix
 def test_lsof_without_own_pid_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, "echo p1; echo n/x")))
     with pytest.raises(InUseUnknown, match="did not list this process"):
         _lsof.paths()
 
 
+@pytest.mark.posix
 def test_lsof_non_zero_exit_with_a_full_looking_listing_raises(tmp_path, monkeypatch):
     body = f"echo p{os.getpid()}; echo n/a/b; echo 'lsof: killed' >&2; exit 1"
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
@@ -742,24 +770,28 @@ def test_lsof_non_zero_exit_with_a_full_looking_listing_raises(tmp_path, monkeyp
         _lsof.paths()
 
 
+@pytest.mark.posix
 def test_lsof_empty_output_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, "exit 0")))
     with pytest.raises(InUseUnknown):
         _lsof.paths()
 
 
+@pytest.mark.posix
 def test_lsof_missing_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(_lsof, "_LSOF", str(tmp_path / "no-such-lsof"))
     with pytest.raises(InUseUnknown):
         _lsof.paths()
 
 
+@pytest.mark.posix
 def test_lsof_names_are_filtered(tmp_path, monkeypatch):
     body = f"echo p{os.getpid()}; echo n/a/b; echo 'n*:80'; echo 'n->0xabc'"
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
     assert _lsof.paths()[0] == {"/a/b"}
 
 
+@pytest.mark.posix
 def test_lsof_does_not_inherit_stdin(tmp_path, monkeypatch):
     body = f"printf 'p{os.getpid()}\\nn/%s\\n' \"$(cat)\""
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
@@ -767,6 +799,7 @@ def test_lsof_does_not_inherit_stdin(tmp_path, monkeypatch):
         assert "/from-the-parent" not in _lsof.paths()[0]
 
 
+@pytest.mark.posix
 def test_lsof_gets_utf8_locale(tmp_path, monkeypatch):
     body = f"printf 'p{os.getpid()}\\nn/%s\\n' \"$LC_ALL\""
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
@@ -781,6 +814,7 @@ def lsof_names(tmp_path, monkeypatch, raw: str) -> set[str]:
     return _lsof.paths()[0]
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("raw", "decoded"),
     [
@@ -798,6 +832,7 @@ def test_lsof_backslash_escapes_always_decoded(tmp_path, monkeypatch, raw, decod
     assert lsof_names(tmp_path, monkeypatch, raw) == {decoded}
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("raw", "decoded"),
     [(r"/a^Ab", "/a\x01b"), (r"/a^[b", "/a\x1bb"), (r"/a^?b", "/a\x7fb")],
@@ -806,11 +841,13 @@ def test_lsof_caret_is_ambiguous_so_both_forms_stay(tmp_path, monkeypatch, raw, 
     assert lsof_names(tmp_path, monkeypatch, raw) == {raw, decoded}
 
 
+@pytest.mark.posix
 def test_lsof_mixed_caret_and_backslash_name(tmp_path, monkeypatch):
     names = lsof_names(tmp_path, monkeypatch, r"/u^Ax\ty")
     assert names == {"/u^Ax\ty", "/u\x01x\ty"}
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize(
     ("raw", "true_name"),
     [
@@ -824,6 +861,7 @@ def test_lsof_kept_caret_lexes_the_next_character_again(tmp_path, monkeypatch, r
     assert str(tmp_path / true_name) in lsof_names(tmp_path, monkeypatch, f"{tmp_path}/{raw}")
 
 
+@pytest.mark.posix
 def test_lsof_many_carets_in_a_name_that_does_not_exist_give_kept_and_decoded(
     tmp_path, monkeypatch
 ):
@@ -836,6 +874,7 @@ def test_lsof_many_carets_in_a_name_that_does_not_exist_give_kept_and_decoded(
     }
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("pairs", [4, 20])
 def test_lsof_name_with_many_carets_is_found_by_its_mixed_reading(tmp_path, monkeypatch, pairs):
     target = tmp_path / ("^A\x01" * pairs)  # lsof prints "^A" for a literal "^A" and for \x01
@@ -844,6 +883,7 @@ def test_lsof_name_with_many_carets_is_found_by_its_mixed_reading(tmp_path, monk
     assert str(target) in names
 
 
+@pytest.mark.posix
 def test_lsof_mixed_readings_are_found_in_every_component(tmp_path, monkeypatch):
     unit = tmp_path / ("^A\x01" * 4)
     target = unit / ("^B\x02" * 4)
@@ -853,6 +893,7 @@ def test_lsof_mixed_readings_are_found_in_every_component(tmp_path, monkeypatch)
     assert str(target) in lsof_names(tmp_path, monkeypatch, raw)
 
 
+@pytest.mark.posix
 def test_lsof_deleted_file_in_a_directory_with_a_mixed_reading_keeps_the_directory(
     tmp_path, monkeypatch
 ):
@@ -862,6 +903,7 @@ def test_lsof_deleted_file_in_a_directory_with_a_mixed_reading_keeps_the_directo
     assert any(unit in Path(name).parents for name in names)
 
 
+@pytest.mark.posix
 def test_lsof_name_under_a_directory_that_cannot_be_listed_makes_the_check_unknown(
     tmp_path, monkeypatch
 ):
@@ -926,6 +968,7 @@ def test_linux_fd_links_are_used(tmp_path, monkeypatch):
     assert in_use(unit, used_paths())
 
 
+@pytest.mark.posix
 def test_proc_fd_targets(tmp_path):
     root = tmp_path / "proc"
     fd = root / "7" / "fd"
@@ -962,6 +1005,7 @@ def fake_proc_fds(tmp_path: Path) -> Path:
     return root
 
 
+@pytest.mark.posix
 def test_proc_fd_with_a_path_longer_than_path_max_makes_the_check_unknown(tmp_path, monkeypatch):
     root = fake_proc_fds(tmp_path)
     readlink_fails(monkeypatch, "4", errno.ENAMETOOLONG)  # what the kernel gives for such an fd
@@ -969,6 +1013,7 @@ def test_proc_fd_with_a_path_longer_than_path_max_makes_the_check_unknown(tmp_pa
         _linux._proc_fd_paths(7, str(root))
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("code", [errno.EIO, errno.ENOMEM, errno.ELOOP])
 def test_proc_fd_that_cannot_be_read_makes_the_check_unknown(tmp_path, monkeypatch, code):
     root = fake_proc_fds(tmp_path)
@@ -977,6 +1022,7 @@ def test_proc_fd_that_cannot_be_read_makes_the_check_unknown(tmp_path, monkeypat
         _linux._proc_fd_paths(7, str(root))
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.ESRCH])
 def test_proc_fd_that_is_gone_is_not_open(tmp_path, monkeypatch, code):
     root = fake_proc_fds(tmp_path)
@@ -986,6 +1032,7 @@ def test_proc_fd_that_is_gone_is_not_open(tmp_path, monkeypatch, code):
     assert denied == []
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM])
 def test_proc_fd_of_a_denied_process_is_skipped_like_psutil_access_denied(
     tmp_path, monkeypatch, code
@@ -997,6 +1044,7 @@ def test_proc_fd_of_a_denied_process_is_skipped_like_psutil_access_denied(
     assert len(denied) == 1  # the caller logs the process once
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM])
 def test_proc_fd_directory_that_is_gone_or_denied_is_skipped(tmp_path, monkeypatch, code):
     def listdir(path):
@@ -1008,6 +1056,7 @@ def test_proc_fd_directory_that_is_gone_or_denied_is_skipped(tmp_path, monkeypat
     assert bool(denied) == (code in (errno.EACCES, errno.EPERM))
 
 
+@pytest.mark.posix
 def test_proc_fd_directory_that_cannot_be_listed_makes_the_check_unknown(tmp_path, monkeypatch):
     def listdir(path):
         raise OSError(errno.EIO, os.strerror(errno.EIO), path)
@@ -1039,6 +1088,7 @@ def test_psutil_memory_map_longer_than_path_max_is_kept(tmp_path, monkeypatch):
     assert in_use(unit, paths)
 
 
+@pytest.mark.posix
 def test_dotdot_after_symlink_resolves_through_the_link(tmp_path, held):
     real = tmp_path / "real"
     (real / "sub").mkdir(parents=True)
@@ -1152,6 +1202,7 @@ def test_file_held_at_a_path_of_about_800_bytes_is_in_use_by_its_real_inode(tmp_
     assert in_use(held_file, paths)
 
 
+@pytest.mark.posix
 def test_lsof_asks_for_device_and_inode(tmp_path, monkeypatch):
     log = tmp_path / "args"
     body = f'echo "$@" > {log}; echo p{os.getpid()}'
@@ -1161,6 +1212,7 @@ def test_lsof_asks_for_device_and_inode(tmp_path, monkeypatch):
     assert set("pDin") <= set(args[args.index("-F") + 1])
 
 
+@pytest.mark.posix
 def test_long_lsof_name_is_matched_when_device_and_inode_agree(tmp_path, monkeypatch):
     held_file = long_file(tmp_path)
     dev, ino = device_inode(held_file)
@@ -1168,6 +1220,7 @@ def test_long_lsof_name_is_matched_when_device_and_inode_agree(tmp_path, monkeyp
     assert str(held_file) in names
 
 
+@pytest.mark.posix
 def test_long_lsof_name_of_another_inode_makes_the_check_unknown(tmp_path, monkeypatch):
     held_file = long_file(tmp_path)
     other = tmp_path / "other"
@@ -1177,6 +1230,7 @@ def test_long_lsof_name_of_another_inode_makes_the_check_unknown(tmp_path, monke
         lsof_output(tmp_path, monkeypatch, "f4", dev, ino, f"n{held_file}")
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("which", ["device", "inode"])
 def test_long_lsof_name_with_one_wrong_number_makes_the_check_unknown(tmp_path, monkeypatch, which):
     held_file = long_file(tmp_path)
@@ -1189,6 +1243,7 @@ def test_long_lsof_name_with_one_wrong_number_makes_the_check_unknown(tmp_path, 
         lsof_output(tmp_path, monkeypatch, "f4", dev, ino, f"n{held_file}")
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("missing", ["device", "inode", "both"])
 def test_long_lsof_name_without_device_or_inode_makes_the_check_unknown(
     tmp_path, monkeypatch, missing
@@ -1200,6 +1255,7 @@ def test_long_lsof_name_without_device_or_inode_makes_the_check_unknown(
         lsof_output(tmp_path, monkeypatch, "f4", *fields, f"n{held_file}")
 
 
+@pytest.mark.posix
 def test_long_lsof_name_with_unreadable_device_makes_the_check_unknown(tmp_path, monkeypatch):
     held_file = long_file(tmp_path)
     _, ino = device_inode(held_file)
@@ -1207,6 +1263,7 @@ def test_long_lsof_name_with_unreadable_device_makes_the_check_unknown(tmp_path,
         lsof_output(tmp_path, monkeypatch, "f4", "Dnot-a-number", ino, f"n{held_file}")
 
 
+@pytest.mark.posix
 def test_device_and_inode_of_another_file_set_do_not_count(tmp_path, monkeypatch):
     held_file = long_file(tmp_path)
     dev, ino = device_inode(held_file)
@@ -1216,6 +1273,7 @@ def test_device_and_inode_of_another_file_set_do_not_count(tmp_path, monkeypatch
         lsof_output(tmp_path, monkeypatch, "f4", f"n{held_file}", "f5", dev, ino, "n/short")
 
 
+@pytest.mark.posix
 def test_each_file_set_is_checked_with_its_own_numbers(tmp_path, monkeypatch):
     first = long_file(tmp_path)
     second = long_file(tmp_path / "second", "e" * 250)
@@ -1227,6 +1285,7 @@ def test_each_file_set_is_checked_with_its_own_numbers(tmp_path, monkeypatch):
     assert {str(first), str(second)} <= names
 
 
+@pytest.mark.posix
 def test_long_lsof_name_with_a_literal_caret_is_matched_by_inode(tmp_path, monkeypatch):
     held_file = long_file(tmp_path, "^A" + "d" * 248)
     dev, ino = device_inode(held_file)
@@ -1234,6 +1293,7 @@ def test_long_lsof_name_with_a_literal_caret_is_matched_by_inode(tmp_path, monke
     assert str(held_file) in names
 
 
+@pytest.mark.posix
 def test_long_lsof_name_whose_only_matching_reading_has_another_inode_is_unknown(
     tmp_path, monkeypatch
 ):
@@ -1245,10 +1305,12 @@ def test_long_lsof_name_whose_only_matching_reading_has_another_inode_is_unknown
         lsof_output(tmp_path, monkeypatch, "f4", dev, ino, f"n{held_file}")
 
 
+@pytest.mark.posix
 def test_short_lsof_name_needs_no_device_or_inode(tmp_path, monkeypatch):
     assert lsof_output(tmp_path, monkeypatch, "f4", "n/short/name") == {"/short/name"}
 
 
+@pytest.mark.posix
 def test_missing_long_lsof_name_makes_the_check_unknown(tmp_path, monkeypatch):
     missing = "/" + "/".join(["d" * 250] * 4)
     body = f"printf '%s\\n' 'p{os.getpid()}' 'n{missing}'"
@@ -1257,6 +1319,7 @@ def test_missing_long_lsof_name_makes_the_check_unknown(tmp_path, monkeypatch):
         _lsof.paths()
 
 
+@pytest.mark.posix
 def test_missing_short_lsof_name_is_ignored(tmp_path, monkeypatch):
     body = f"printf '%s\\n' 'p{os.getpid()}' 'n/no/such/file'"
     monkeypatch.setattr(_lsof, "_LSOF", str(fake_lsof(tmp_path, body)))
@@ -1314,6 +1377,7 @@ def test_system_error_from_the_name_and_command_line_is_reported_as_unreadable(m
     assert "process 40 (command not readable)" in line
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("call", ["status", "create_time"])
 def test_system_error_while_checking_what_lsof_omitted_logs_the_process(monkeypatch, capsys, call):
     fake_processes(monkeypatch, FakeProc(pid=40, name="login", **{call: SystemError("boom")}))

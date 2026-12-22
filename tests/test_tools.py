@@ -1,23 +1,17 @@
 import os
-import stat
-from pathlib import Path
 
 import conftest
 import pytest
+from conftest import program
 
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
 
-
-def _script(path: Path, body: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\n" + body)
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return path
+ECHO_MARK = "import os; print(f\"[{os.environ.get('MARK', '')}]\")"
 
 
 def test_tool_override_and_path(tmp_path, monkeypatch):
-    on_path = _script(tmp_path / "bin" / "fake-tool", "")
-    other = _script(tmp_path / "other" / "fake-tool", "")
+    on_path = program(tmp_path / "bin" / "fake-tool", "")
+    other = program(tmp_path / "other" / "fake-tool", "")
     monkeypatch.setenv("PATH", str(on_path.parent))
     assert tool("fake-tool") == on_path
     assert tool("fake-tool", str(other)) == other
@@ -33,7 +27,7 @@ def test_tool_not_found_names_config_key(monkeypatch):
 
 
 def test_missing_override_is_not_found(tmp_path, monkeypatch):
-    on_path = _script(tmp_path / "bin" / "fake-tool", "")
+    on_path = program(tmp_path / "bin" / "fake-tool", "")
     monkeypatch.setenv("PATH", str(on_path.parent))
     missing = str(tmp_path / "missing")
     with pytest.raises(ToolNotFound) as info:
@@ -44,8 +38,11 @@ def test_missing_override_is_not_found(tmp_path, monkeypatch):
 
 
 def test_run_tool_puts_exe_dir_first(tmp_path, monkeypatch):
-    exe = _script(tmp_path / "bin" / "fake-tool", 'echo "$PATH"; echo "$MARK"\n')
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    exe = program(
+        tmp_path / "bin" / "fake-tool",
+        "import os; print(os.environ['PATH']); print(os.environ['MARK'])",
+    )
+    monkeypatch.setenv("PATH", "/usr/bin")
     result = run_tool(exe, env={**os.environ, "MARK": "m"})
     path, mark = result.stdout.splitlines()
     assert path.split(os.pathsep)[0] == str(exe.parent)
@@ -54,7 +51,7 @@ def test_run_tool_puts_exe_dir_first(tmp_path, monkeypatch):
 
 
 def test_run_tool_raises_on_failure(tmp_path):
-    exe = _script(tmp_path / "fake-tool", "echo oops >&2\nexit 3\n")
+    exe = program(tmp_path / "fake-tool", "import sys; print('oops', file=sys.stderr); sys.exit(3)")
     with pytest.raises(ToolFailed) as info:
         run_tool(exe, "a", "b")
     assert info.value.stderr.strip() == "oops"
@@ -64,25 +61,25 @@ def test_run_tool_raises_on_failure(tmp_path):
 
 
 def test_run_tool_empty_env_is_not_replaced(tmp_path, monkeypatch):
-    exe = _script(tmp_path / "bin" / "fake-tool", 'echo "[$MARK]"\n')
+    exe = program(tmp_path / "bin" / "fake-tool", ECHO_MARK)
     monkeypatch.setenv("MARK", "inherited")
     result = run_tool(exe, env={})
     assert result.stdout.strip() == "[]"
 
 
 def test_run_tool_inherits_environ_by_default(tmp_path, monkeypatch):
-    exe = _script(tmp_path / "bin" / "fake-tool", 'echo "[$MARK]"\n')
+    exe = program(tmp_path / "bin" / "fake-tool", ECHO_MARK)
     monkeypatch.setenv("MARK", "inherited")
     assert run_tool(exe).stdout.strip() == "[inherited]"
 
 
 def test_run_tool_survives_invalid_utf8(tmp_path):
-    exe = _script(tmp_path / "fake-tool", "printf '\\377\\n'\n")
+    exe = program(tmp_path / "fake-tool", "import os; os.write(1, b'\\xff\\n')")
     assert run_tool(exe).stdout == "\ufffd\n"
 
 
 def test_tool_failed_message(tmp_path):
-    exe = _script(tmp_path / "dir with space" / "fake-tool", "exit 4\n")
+    exe = program(tmp_path / "dir with space" / "fake-tool", "raise SystemExit(4)")
     with pytest.raises(ToolFailed) as info:
         run_tool(exe, "a b")
     assert info.value.returncode == 4
@@ -94,6 +91,6 @@ def test_tool_failed_message(tmp_path):
 
 
 def test_tool_does_not_inherit_stdin(tmp_path):
-    exe = _script(tmp_path / "bin" / "reader", "cat")
+    exe = program(tmp_path / "bin" / "reader", "import sys; print(sys.stdin.read(), end='')")
     with conftest.stdin_with(b"from the parent"):
         assert run_tool(exe).stdout == ""

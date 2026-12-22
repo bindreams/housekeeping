@@ -682,6 +682,7 @@ def test_fail_with_a_path_counts_each_path_once_and_logs_each_message_once(begin
     assert logged == [f"ERROR: {m}" for m in ("first", "again", "other", "nameless", "nameless")]
 
 
+@pytest.mark.posix
 def test_a_root_that_a_walk_reported_is_not_counted_again_by_check_roots(tmp_path, begin):
     loop = tmp_path / "loop"
     loop.symlink_to(loop)
@@ -828,6 +829,7 @@ def test_mount_in_a_later_member_deletes_no_member(tmp_path, cycle, monkeypatch)
 # Vanishing and partial units =====
 
 
+@pytest.mark.posix
 def test_unreadable_parent_is_an_error_not_a_vanish(tmp_path, cycle):
     unit = make_unit(tmp_path)
     (tmp_path / "cache").chmod(0)
@@ -903,6 +905,7 @@ def test_half_deleted_group_with_a_whole_unit_size_logs_partial(
     assert f"deleted {first} (partial)" in capsys.readouterr().err
 
 
+@pytest.mark.posix
 def test_member_with_an_unreadable_subdirectory_is_removed_without_a_walk(
     tmp_path, cycle, monkeypatch
 ):
@@ -926,6 +929,7 @@ def test_member_with_an_unreadable_subdirectory_is_removed_without_a_walk(
     assert result == [unit] and ctx.errors == [] and not unit.members[0].exists()
 
 
+@pytest.mark.posix
 def test_unit_with_an_unreadable_subdirectory_is_deleted_when_idle(tmp_path, cycle):
     unit = make_unit(tmp_path)
     for name in ("a", "b", "c"):

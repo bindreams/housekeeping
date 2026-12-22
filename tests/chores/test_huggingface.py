@@ -184,17 +184,23 @@ def test_hub_variables_are_expanded_and_the_xet_variable_is_not(home, monkeypatc
     monkeypatch.delenv("HF_HUB_CACHE")
     monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", "~/b/$HF_SUB")
     assert module.cache_dirs(None)[0] == home / "b" / "mid"
-    monkeypatch.setenv("HF_XET_CACHE", "/x/$HF_SUB")
-    assert module.cache_dirs(None)[1] == Path("/x/$HF_SUB")
+    monkeypatch.setenv("HF_XET_CACHE", os.path.abspath("/x/$HF_SUB"))
+    assert module.cache_dirs(None)[1] == Path(os.path.abspath("/x/$HF_SUB"))
 
 
 def test_cache_dirs_without_variables_follow_hf_home(home, monkeypatch):
     module = load_chore(CHORE)
     hf = home / ".cache" / "huggingface"
     assert module.cache_dirs(None) == (hf / "hub", hf / "xet")
-    monkeypatch.setenv("HF_HOME", "/h")
-    assert module.cache_dirs(None) == (Path("/h/hub"), Path("/h/xet"))
-    assert module.cache_dirs(Path("/r")) == (Path("/r/hub"), Path("/r/xet"))
+    monkeypatch.setenv("HF_HOME", os.path.abspath("/h"))
+    assert module.cache_dirs(None) == (
+        Path(os.path.abspath("/h/hub")),
+        Path(os.path.abspath("/h/xet")),
+    )
+    assert module.cache_dirs(Path(os.path.abspath("/r"))) == (
+        Path(os.path.abspath("/r/hub")),
+        Path(os.path.abspath("/r/xet")),
+    )
 
 
 @pytest.mark.parametrize("name", ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_XET_CACHE"])

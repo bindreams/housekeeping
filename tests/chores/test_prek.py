@@ -7,9 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, run_chore, simulate_now, stamp
+from conftest import CHORES, hold_lock, run_chore, simulate_now, stamp
 from hookfixtures import (
-    hold_flock,
     hook_started,
     make_hook_repo,
     make_pausing_project,
@@ -350,7 +349,7 @@ def test_busy_lock_finishes_without_deletions(home, tmp_path, now):
     root = tmp_path / "prek"
     units = [put(root, "repos", "a"), put(root, "cache", "go", "b"), put(root, "patches", "p")]
     stamp(units[2], now - 100 * DAY)
-    with hold_flock(root / ".lock"):
+    with hold_lock(root / ".lock"):
         result = nights(home, now, root=root)
     assert result.returncode == 0, result.stderr
     assert all(p.exists() for p in units)
@@ -458,6 +457,7 @@ def test_symlinked_archive_bucket_skipped_and_warned_once(home, tmp_path, now):
     assert result.stderr.count(f"{uv_dir(root) / 'archive-v0'} is a symlink") == 1, result.stderr
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("scan", ["uv", "archive-v0", "wheels-v7"])
 def test_a_failing_uv_scan_is_one_error(home, tmp_path, now, scan):
     """The listing and the reference walk read the same directory. It is one error."""
@@ -521,6 +521,7 @@ def test_symlink_unit_is_removed_not_followed(home, tmp_path, now):
     assert target.exists()
 
 
+@pytest.mark.posix
 def test_the_chore_never_runs_prek(home, tmp_path, now):
     """A `prek` on PATH that records a call would show it."""
     bin_dir = tmp_path / "bin"
@@ -595,7 +596,7 @@ def test_prek_uv_subcache_lock_and_archive_rule(home, tmp_path, now):
     venv = venv_in(root)
     link(venv, "lib/abs", absolute / "data")
     relative(venv, "lib/deeper/rel", rel / "data")
-    with hold_flock(uv_dir(root) / ".lock"):  # uv holds its lock: nothing in cache/uv goes
+    with hold_lock(uv_dir(root) / ".lock"):  # uv holds its lock: nothing in cache/uv goes
         busy = chore(home, now, root=root)
     assert busy.returncode == 0, busy.stderr
     assert all(p.exists() for p in (absolute, rel, orphan, young, wheels, stale)), busy.stderr
@@ -790,6 +791,7 @@ READ_ERRORS = [
 ]
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("doubt", READ_ERRORS, ids=lambda f: f.__name__.removeprefix("doubt_"))
 def test_prek_read_error_in_the_walk_is_one_error_and_keeps_every_archive(
     home, tmp_path, now, doubt
@@ -836,9 +838,9 @@ def test_prek_archive_named_in_another_spelling_is_a_doubt(
         references, "canonical", os.path.realpath
     )  # the volume spells `A1` as given
     real = os.path.lexists
-    monkeypatch.setattr(os.path, "lexists", lambda p: not str(p).endswith("/A1") and real(p))
+    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name != "A1" and real(p))
     assert references_of(prekchore, root) is not None  # a dangling link: no doubt
-    monkeypatch.setattr(os.path, "lexists", lambda p: str(p).endswith("/A1") or real(p))
+    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name == "A1" or real(p))
     assert references_of(prekchore, root) is None
     assert capsys.readouterr().err.count(REFERENCES) == 1
 

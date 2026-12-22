@@ -1,26 +1,27 @@
 import errno
-import fcntl
 import os
 import subprocess
 import sys
 
 import pytest
+from conftest import WINDOWS
 
 from housekeeping.platform import try_lock
 
 _HOLDER = """
-import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
-fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-os.write(1, b"x")
-sys.stdin.read()
+import pathlib, sys
+sys.path.insert(0, sys.argv[2])
+from conftest import hold_lock
+with hold_lock(pathlib.Path(sys.argv[1])):
+    print("x", end="", flush=True)
+    sys.stdin.read()
 """
 
 
 def test_busy_lock_returns_false(tmp_path):
     path = tmp_path / "lock"
     child = subprocess.Popen(
-        [sys.executable, "-c", _HOLDER, str(path)],
+        [sys.executable, "-c", _HOLDER, str(path), os.path.dirname(__file__)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     )
@@ -67,21 +68,23 @@ def test_missing_file_without_create_creates_nothing(tmp_path):
     assert not path.exists()
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("code", [errno.EAGAIN, errno.EACCES])  # EWOULDBLOCK == EAGAIN
 def test_contention_errors_yield_false(tmp_path, monkeypatch, code):
     def fail(*args):
         raise OSError(code, os.strerror(code))
 
-    monkeypatch.setattr(fcntl, "flock", fail)
+    monkeypatch.setattr("fcntl.flock", fail)
     with try_lock(tmp_path / "lock") as got:
         assert got is False
 
 
+@pytest.mark.posix
 def test_unexpected_lock_error_propagates(tmp_path, monkeypatch):
     def fail(*args):
         raise OSError(errno.EIO, "io")
 
-    monkeypatch.setattr(fcntl, "flock", fail)
+    monkeypatch.setattr("fcntl.flock", fail)
     with pytest.raises(OSError) as info, try_lock(tmp_path / "lock"):
         pass
     assert info.value.errno == errno.EIO
@@ -90,7 +93,7 @@ def test_unexpected_lock_error_propagates(tmp_path, monkeypatch):
 def test_unexpected_open_error_propagates(tmp_path):
     with pytest.raises(OSError) as info, try_lock(tmp_path):
         pass
-    assert info.value.errno == errno.EISDIR
+    assert info.value.errno == (errno.EACCES if WINDOWS else errno.EISDIR)
 
 
 def test_body_error_propagates(tmp_path):

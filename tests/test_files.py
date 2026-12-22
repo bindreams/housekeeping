@@ -7,14 +7,13 @@ import textwrap
 import pytest
 
 from housekeeping.files import read_foreign
-from housekeeping.platform import _macos
 
 LIMIT = 1024
 
 
 def test_reads_text(tmp_path):
     path = tmp_path / "f"
-    path.write_text("héllo\n")
+    path.write_bytes("héllo\n".encode())
     assert read_foreign(path, LIMIT) == "héllo\n"
 
 
@@ -35,6 +34,7 @@ def test_directory_is_warning(tmp_path, capsys):
     assert capsys.readouterr().err.startswith("WARNING:")
 
 
+@pytest.mark.posix
 def test_fifo_returns_none_without_hanging(tmp_path):
     fifo = tmp_path / "fifo"
     os.mkfifo(fifo)
@@ -50,6 +50,7 @@ def test_fifo_returns_none_without_hanging(tmp_path):
     assert "WARNING:" in result.stderr and str(fifo) in result.stderr
 
 
+@pytest.mark.posix
 def test_device_symlink_returns_none(tmp_path, capsys):
     link = tmp_path / "link"
     link.symlink_to("/dev/null")
@@ -79,6 +80,7 @@ def test_read_through_symlink_keeps_the_target_atime(tmp_path):
     assert os.stat(target).st_atime_ns == before
 
 
+@pytest.mark.posix
 def test_unreadable_file_is_warning(tmp_path, capsys):
     path = tmp_path / "f"
     path.write_text("x")
@@ -147,7 +149,7 @@ def test_failed_atime_restore_is_logged_and_text_is_returned(tmp_path, monkeypat
     def refuse(fd, atime_ns):
         raise OSError(errno.EPERM, "not permitted")
 
-    monkeypatch.setattr(_macos, "set_atime_fd", refuse)
+    monkeypatch.setattr("housekeeping.platform._macos.set_atime_fd", refuse)
     assert read_foreign(path, LIMIT) == "x"
     err = capsys.readouterr().err
     assert err.startswith("WARNING:") and f"the atime of {path} cannot be restored" in err

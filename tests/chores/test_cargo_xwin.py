@@ -111,8 +111,8 @@ def test_default_root_unit(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin") == home / "Library" / "Caches" / "cargo-xwin"
     assert module.default_root("linux") == home / ".cache" / "cargo-xwin"
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert module.default_root("linux") == Path("/xdg/cargo-xwin")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
+    assert module.default_root("linux") == Path(os.path.abspath("/xdg/cargo-xwin"))
     assert module.default_root("darwin") == home / "Library" / "Caches" / "cargo-xwin"
 
 
@@ -125,9 +125,9 @@ def test_dirs_crate_ignores_an_empty_or_relative_xdg_cache_home(home, monkeypatc
 
 def test_xwin_cache_dir_is_the_root(monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("XWIN_CACHE_DIR", "/given")
-    assert module.default_root("linux") == Path("/given")
-    assert module.default_root("darwin") == Path("/given")
+    monkeypatch.setenv("XWIN_CACHE_DIR", os.path.abspath("/given"))
+    assert module.default_root("linux") == Path(os.path.abspath("/given"))
+    assert module.default_root("darwin") == Path(os.path.abspath("/given"))
 
 
 @pytest.mark.parametrize("value", ["", "relative"])

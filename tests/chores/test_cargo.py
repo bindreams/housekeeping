@@ -67,6 +67,7 @@ def calls(tmp_path):
     return path.read_text().splitlines() if path.exists() else []
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("dry", [False, True])
 def test_cargo_command_and_dry_run(home, tmp_path, now, dry):
     cargo_home = seed(tmp_path / "cargo-home")
@@ -79,6 +80,7 @@ def test_cargo_command_and_dry_run(home, tmp_path, now, dry):
     assert "Removed 3 files" in result.stderr
 
 
+@pytest.mark.posix
 def test_cargo_default_home_is_dot_cargo(home, tmp_path, now):
     seed(home / ".cargo")
     result = chore(home, now, exe=fake_cargo(tmp_path))
@@ -86,6 +88,7 @@ def test_cargo_default_home_is_dot_cargo(home, tmp_path, now):
     assert calls(tmp_path) == ARGS
 
 
+@pytest.mark.posix
 def test_cargo_empty_cargo_home_counts_as_unset(home, tmp_path, now):
     seed(home / ".cargo")
     result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": ""})
@@ -93,6 +96,7 @@ def test_cargo_empty_cargo_home_counts_as_unset(home, tmp_path, now):
     assert calls(tmp_path) == ARGS
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("where", ["env", "default"])
 def test_cargo_missing_home_does_nothing(home, tmp_path, now, where):
     missing = tmp_path / "nope" if where == "env" else home / ".cargo"
@@ -104,6 +108,7 @@ def test_cargo_missing_home_does_nothing(home, tmp_path, now, where):
     assert not missing.exists()
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("missing", STATE)
 def test_cargo_dry_run_without_cargo_state_does_nothing(home, tmp_path, now, missing):
     """cargo makes a missing database or lock file also in a dry run, so the chore waits for it."""
@@ -117,6 +122,7 @@ def test_cargo_dry_run_without_cargo_state_does_nothing(home, tmp_path, now, mis
     assert not (cargo_home / missing).exists()
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("missing", [*((name,) for name in STATE), STATE])
 def test_cargo_real_run_without_cargo_state_runs_cargo(home, tmp_path, now, missing):
     """A real run needs no state files: cargo makes its own."""
@@ -129,6 +135,7 @@ def test_cargo_real_run_without_cargo_state_runs_cargo(home, tmp_path, now, miss
     assert "not present" not in result.stderr
 
 
+@pytest.mark.posix
 def test_cargo_dangling_home_symlink_is_not_present(home, tmp_path, now):
     link = tmp_path / "link"
     link.symlink_to(tmp_path / "gone")
@@ -138,6 +145,7 @@ def test_cargo_dangling_home_symlink_is_not_present(home, tmp_path, now):
     assert calls(tmp_path) == []
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("dry", [False, True], ids=["real", "dry"])
 def test_cargo_symlinked_home_is_followed(home, tmp_path, now, dry):
     real = seed(tmp_path / "real-cargo-home")
@@ -151,6 +159,7 @@ def test_cargo_symlinked_home_is_followed(home, tmp_path, now, dry):
     assert "is a symlink, so" not in result.stderr
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("present", [False, True])
 def test_cargo_dry_run_changes_nothing(home, tmp_path, now, present):
     """Whether cargo runs or not, a dry run changes nothing in the home or in the cargo home."""
@@ -166,6 +175,7 @@ def test_cargo_dry_run_changes_nothing(home, tmp_path, now, present):
     assert calls(tmp_path) == (ARGS + ["--dry-run"] if present else [])
 
 
+@pytest.mark.posix
 @pytest.mark.parametrize("value", ["relative/path", "~/cargo"])
 def test_cargo_relative_home_is_an_error(home, tmp_path, now, value):
     result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": value})
@@ -173,6 +183,7 @@ def test_cargo_relative_home_is_an_error(home, tmp_path, now, value):
     assert calls(tmp_path) == []
 
 
+@pytest.mark.posix
 def test_cargo_home_that_is_a_file_is_an_error(home, tmp_path, now):
     path = put(tmp_path, "file")
     result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": str(path)})
@@ -180,6 +191,7 @@ def test_cargo_home_that_is_a_file_is_an_error(home, tmp_path, now):
     assert calls(tmp_path) == []
 
 
+@pytest.mark.posix
 def test_cargo_failure_is_an_error(home, tmp_path, now):
     seed(home / ".cargo")
     result = chore(home, now, exe=fake_cargo(tmp_path, code=3, stderr="boom"))
@@ -199,7 +211,9 @@ def load_chore():
     return module
 
 
-@pytest.mark.parametrize("fault", ["unreadable", "wrong kind"])
+@pytest.mark.parametrize(
+    "fault", [pytest.param("unreadable", marks=pytest.mark.posix), "wrong kind"]
+)
 def test_cargo_path_that_cannot_be_checked_is_counted_once_per_path(tmp_path, fault, capsys):
     outer = tmp_path / "outer"
     path = outer / "state"
@@ -218,6 +232,7 @@ def test_cargo_path_that_cannot_be_checked_is_counted_once_per_path(tmp_path, fa
     assert expected in capsys.readouterr().err  # the different failure is not hidden
 
 
+@pytest.mark.posix
 def test_cargo_not_run_when_in_use_check_is_unknown(home, tmp_path, monkeypatch):
     """cargo deletes by itself, so the chore cannot keep a unit. It keeps all of them."""
 

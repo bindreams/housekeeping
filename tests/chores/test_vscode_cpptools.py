@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -144,8 +145,8 @@ def test_default_root_unit(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin") == home / "Library" / "Caches" / "vscode-cpptools"
     assert module.default_root("linux") == home / ".cache" / "vscode-cpptools"
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert module.default_root("linux") == Path("/xdg/vscode-cpptools")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
+    assert module.default_root("linux") == Path(os.path.abspath("/xdg/vscode-cpptools"))
     assert module.default_root("darwin") == home / "Library" / "Caches" / "vscode-cpptools"
     monkeypatch.setenv("XDG_CACHE_HOME", "")  # the extension treats empty as not set
     assert module.default_root("linux") == home / ".cache" / "vscode-cpptools"
