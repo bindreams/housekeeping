@@ -12,10 +12,16 @@ A chore can delete a cache one day too early or one day too late.
 - The first-sighting rule: a unit that a chore sees for the first time counts as used now.
 - A chore moves a deleted unit to a trash directory on the file system of the unit. Then the chore deletes it there at once.
 - When no trash directory is on that file system, a chore deletes the unit in place. Some chores keep the unit instead.
-  To delete in place, the chore first renames the unit to `.housekeeping-trash-<16 hex digits>` in the same directory. So a tool never sees half a unit.
+  To delete in place, the chore first renames the unit to `.housekeeping-trash-<16 hex digits>` in the same directory.
+  Each path of a unit moves in one step, so a tool never sees half of a path. While a chore moves a unit of several paths, a tool can see some of them gone.
 - A unit can have several paths. The chore deletes none of them before it has moved all of them.
   When one path cannot move, the chore moves the others back, keeps the unit and reports an error.
-  When a tool used a path again in the meantime, the chore keeps the new file, deletes the old one, and logs the unit as `(partial)`.
+  Two kinds of path do not go back: a path that a tool made again in the meantime, and a file or symlink that cannot be hard-linked.
+  At the first such path the chore stops moving paths back. It deletes that path and the others that are not back yet, reports an error, and logs the unit as `(partial)`. It keeps what the tool made.
+  A file or symlink cannot be hard-linked in these cases:
+  - The file system has no hard links: exFAT, FAT and some network mounts.
+  - It is a symlink on HFS+.
+  - On Linux with `fs.protected_hardlinks=1`, which is common: the file belongs to another user and you cannot write to it, for example after `sudo diffoci`.
 - The runner purges leftovers at the start of each run: the entries of the trash directories, and each renamed unit that a chore did not finish.
   The files in `${XDG_STATE_HOME:-~/.local/state}/housekeeping/trash-journal` list the renamed units. When the volume of a renamed unit is not mounted, the runner tries again in the next run.
 - A root is a cache directory that a chore takes from its `root` key or from the default rule of the tool, before any subdirectory.

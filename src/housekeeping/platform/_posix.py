@@ -224,6 +224,7 @@ def move_back(src: Path, dst: Path) -> None:
     """Return to dst what `move` took from it. Only an empty directory at dst is replaced.
 
     A rename would replace a file or a link, so anything but a directory goes by a hard link.
+    Where the link is refused, this raises and src stays: the member does not go back.
     """
     if stat.S_ISDIR(lstat(src).st_mode):
         return move(src, dst)
