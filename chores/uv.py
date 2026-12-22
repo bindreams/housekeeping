@@ -252,19 +252,6 @@ class Cache:
             ]
         return self._archives
 
-    def symlinks_in(self, top: Path) -> list[Path]:
-        """Every symlink below top. A directory error is raised, so no reference is missed."""
-
-        def fail(error: OSError) -> None:
-            raise error
-
-        found = []
-        for where, dirs, files in os.walk(top, followlinks=False, onerror=fail):
-            links = {n for n in (*dirs, *files) if platform.is_link(Path(where, n))}
-            found += [Path(where, n) for n in (*dirs, *files) if n in links]
-            dirs[:] = [n for n in dirs if n not in links]  # followlinks misses junctions
-        return found
-
     def references(self) -> dict[Path, list[Path]] | None:
         """Archive -> the symlinks that point to it. None if any doubt remains."""
 
@@ -365,12 +352,11 @@ class Cache:
 
         def evidence(unit: Unit) -> float | None:
             paths = self.shows_use(unit)
-            links = [
-                link
-                for path in paths
-                for link in ([path] if platform.is_link(path) else self.symlinks_in(path))
-            ]
-            archives = dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
+            links, trees = [], []
+            for path in paths:
+                (links if platform.is_link(path) else trees).append(path)
+            archives = dict.fromkeys(self.links.walk(trees, other=lambda _: None))
+            archives |= dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
             looks = [look(path, now=self.ctx.now, reset=not dry_run()) for path in paths]
             looks += [archive_look(archive) for archive in archives]
             found, tracked = last_used(looks, now=self.ctx.now)

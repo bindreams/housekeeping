@@ -75,8 +75,9 @@ class Archives:
 
         The walk uses lstat and never enters a symlink. A top must be a real directory. A path in
         `gone`, with everything below it, is skipped: it went, or in a dry run would go.
-        A symlink that names no archive goes to `other`, which may raise `Doubt`. Without `other`
-        it is a doubt. An OSError is raised as it is.
+        A symlink that names no archive goes to `other`, which may raise `Doubt`, or ignore the
+        link when the caller only collects archives. Without `other` it is a doubt. An OSError
+        is raised as it is.
         """
         found = defaultdict(list) if into is None else into
         stack = list(tops)

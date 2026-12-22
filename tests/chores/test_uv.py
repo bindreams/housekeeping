@@ -1037,6 +1037,19 @@ def test_pointer_kept_only_by_recent_archive_read(home, cache, tmp_path, now):
     assert pointer.exists()
 
 
+def test_link_outside_the_archives_does_not_hide_the_archive_evidence(home, cache, tmp_path, now):
+    archive = make_dir(cache / "archive-v0" / "a1")
+    pointer = make_dir(cache / "wheels-v7" / "index" / "h")
+    (pointer / "p").symlink_to("../../../archive-v0/a1")
+    (pointer / "q").symlink_to(tmp_path / "elsewhere")
+    exe = fake_uv(tmp_path)
+    chore(home, cache, now, uv_exe=exe)
+    stamp_tree(archive, now + 2 * DAY)
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert pointer.exists()
+
+
 def test_shared_archive_is_looked_at_once(home, tmp_path, monkeypatch, uvchore, now):
     cache = tmp_path / "cache"
     make_dir(cache / "archive-v0" / "a1")
