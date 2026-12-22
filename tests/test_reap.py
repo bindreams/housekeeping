@@ -7,6 +7,7 @@ import sys
 from datetime import timedelta
 
 import pytest
+from conftest import deny_unlink
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, evidence, inuse, platform, trash
 from housekeeping import config as config_module
@@ -73,18 +74,6 @@ def make_unit(root, name="u1"):
 
 def busy(*units):
     return frozenset(platform.canonical(str(unit)) for unit in units)
-
-
-def keep_data_in_trash(monkeypatch):
-    """No file named `data` can be deleted, so each moved unit leaves a rest in the trash."""
-    real = os.unlink
-
-    def deny(path, *args, **kwargs):
-        if os.path.basename(path) == "data":
-            raise PermissionError(errno.EACCES, "denied", str(path))
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "unlink", deny)
 
 
 def refuse(monkeypatch, member, error, before=lambda: None):
@@ -429,7 +418,7 @@ def test_vanished_idle_unit_is_skipped(tmp_path, cycle, monkeypatch, capsys, dry
 def test_leftover_counts_as_deleted_with_error(tmp_path, cycle, monkeypatch):
     unit = make_unit(tmp_path)
     size = reap_module.look(unit, now=NOW, reset=False).size
-    keep_data_in_trash(monkeypatch)
+    deny_unlink(monkeypatch, tmp_path, "data")  # so each moved unit leaves a rest in the trash
     cycle(NOW, [unit])
     ctx, result = cycle(NOW + 3 * DAY, [unit])
     assert result == [unit] and not unit.exists()
@@ -439,7 +428,7 @@ def test_leftover_counts_as_deleted_with_error(tmp_path, cycle, monkeypatch):
 def test_every_leftover_of_a_group_is_reported(tmp_path, cycle, monkeypatch, capsys):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
-    keep_data_in_trash(monkeypatch)
+    deny_unlink(monkeypatch, tmp_path, "data")  # so each moved unit leaves a rest in the trash
     cycle(NOW, [group])
     ctx, result = cycle(NOW + 3 * DAY, [group])
     assert result == [group] and not first.exists() and not second.exists()
@@ -837,6 +826,17 @@ def test_unreadable_parent_is_an_error_not_a_vanish(tmp_path, cycle):
         ctx, result = cycle(NOW, [unit])
     finally:
         (tmp_path / "cache").chmod(0o755)
+    assert result == [] and len(ctx.errors) == 1
+
+
+def test_a_unit_that_lstat_may_not_see_is_an_error_not_a_vanish(tmp_path, cycle, monkeypatch):
+    unit = make_unit(tmp_path)
+
+    def denied(path):
+        raise PermissionError(errno.EACCES, "denied", str(path))
+
+    monkeypatch.setattr(platform, "lstat", denied)
+    ctx, result = cycle(NOW, [unit])
     assert result == [] and len(ctx.errors) == 1
 
 

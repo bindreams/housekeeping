@@ -833,6 +833,7 @@ def references_of(prekchore, root):
     return prekchore.references(ctx, root, lambda: prekchore.list_archives(ctx, uv_dir(root)))
 
 
+@pytest.mark.posix  # realpath on Windows gives the spelling on disk
 def test_prek_archive_named_in_another_spelling_is_a_doubt(
     home, tmp_path, monkeypatch, prekchore, capsys
 ):

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ import pytest
 from conftest import CHORES, hold_lock, run_chore, simulate_now, stamp
 from uvfixtures import make_git_package, make_sdist, make_wheel
 
-from housekeeping import config, references
+from housekeeping import config, platform, references
 from housekeeping.errors import Errors
 from housekeeping.inuse import InUseUnknown
 from housekeeping.reap import Context
@@ -864,23 +865,14 @@ class LstatFails:
 
 
 def fail_lstat_of(monkeypatch, directory, name):
-    real = os.scandir
+    real = platform.scandir
 
-    class Scan:
-        def __init__(self, top):
-            self._scan = real(top)
-            self._top = Path(top)
+    @contextmanager
+    def scandir(top):
+        with real(top) as scan:
+            yield (LstatFails(e) if Path(e.path) == directory / name else e for e in scan)
 
-        def __enter__(self):
-            entries = self._scan.__enter__()
-            return [
-                LstatFails(e) if self._top == directory and e.name == name else e for e in entries
-            ]
-
-        def __exit__(self, *exc):
-            return self._scan.__exit__(*exc)
-
-    monkeypatch.setattr(os, "scandir", Scan)
+    monkeypatch.setattr(platform, "scandir", scandir)
 
 
 @pytest.mark.parametrize("bucket", ["environments-v2", "wheels-v7", "sdists-v10"])
@@ -908,6 +900,7 @@ def test_unknown_references_build_no_env_link_units(home, cache, tmp_path, now):
     assert link.is_symlink() and archive.exists()
 
 
+@pytest.mark.posix  # realpath on Windows gives the spelling on disk
 def test_symlink_to_an_archive_name_that_is_not_on_disk_exactly_is_a_doubt(
     home, cache, tmp_path, monkeypatch, uvchore, now
 ):

@@ -47,7 +47,19 @@ def is_link(path: str | os.PathLike) -> bool:
     return os.path.islink(path)
 
 
+def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
+    return os.path.realpath(path, strict=strict)
+
+
 # Directories -----
+
+
+def mount_points() -> list[Path]:
+    return [Path(partition.mountpoint) for partition in psutil.disk_partitions(all=True)]
+
+
+def writable(directory: Path) -> bool:
+    return os.access(directory, os.W_OK | os.X_OK)
 
 
 class FdDir:

@@ -1,13 +1,20 @@
-"""Windows. Every operation is a stub until the driver is written."""
+"""Windows. The operations of Tasks 7 and 8 are stubs."""
 
+import errno
+import msvcrt
 import os
+import re
+import secrets
 import signal
-from collections.abc import Iterator
-from contextlib import AbstractContextManager
+import stat
+import winreg
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import NoReturn, Self
 
-from housekeeping.platform._common import Dir
+from housekeeping.platform import _win32
+from housekeeping.platform._common import InUse
 
 __all__ = [
     "TERMINATION_SIGNALS",
@@ -16,71 +23,395 @@ __all__ = [
     "canonical",
     "is_link",
     "lstat",
+    "mount_points",
     "move",
     "move_back",
     "open_dir",
     "raise_file_limit",
     "read_quietly",
+    "realpath",
     "rearm_atime",
     "scandir",
     "sync_file",
     "try_lock",
     "used_paths",
+    "writable",
 ]
 
 TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGBREAK)
+_ACCESS_DENIED = 5
+# Both rights take part in the share check, so another process cannot open the directory to
+# rename or delete it. READ_ATTRIBUTES alone would not.
+_TO_ENTER = _win32.TRAVERSE | _win32.READ_ATTRIBUTES
+_TO_LIST = _win32.LIST_DIRECTORY | _win32.READ_ATTRIBUTES
+_FILE_SYSTEM_KEY = r"SYSTEM\CurrentControlSet\Control\FileSystem"
+_LAST_ACCESS_SETTING = {
+    "NTFS": "NtfsDisableLastAccessUpdate",
+    "ReFS": "RefsDisableLastAccessUpdate",
+}
+
+
+# Paths -----
+
+_PREFIX = "\\\\?\\"
+_UNC_PREFIX = f"{_PREFIX}UNC\\"
+_ON_A_DRIVE = re.compile(r"\\\\\?\\[A-Za-z]:\\")
+
+
+def _extended(path: str | os.PathLike) -> str:
+    """The absolute path in the form that Windows takes as it is, at any length.
+
+    Otherwise Win32 drops a dot or a space at the end of a name, so that the path leads to another
+    file, and stops at 260 characters. Such a form gets no `.`, `..` or `/` resolved by Windows.
+    """
+    path = os.fspath(path)
+    if path.startswith((_PREFIX, "\\\\.\\")):
+        return os.path.normpath(path)
+    drive, root, _ = os.path.splitroot(path)
+    if not (drive and root):
+        path = os.path.join(os.path.abspath(drive) if drive else os.getcwd(), path)
+    path = os.path.normpath(path)
+    return _UNC_PREFIX + path[2:] if path.startswith("\\\\") else _PREFIX + path
+
+
+def _plain(path: str) -> str:
+    """The path without the prefix of `_extended`, as the tools and psutil spell it."""
+    if path.startswith(_UNC_PREFIX):
+        return "\\\\" + path.removeprefix(_UNC_PREFIX)
+    return path.removeprefix(_PREFIX) if _ON_A_DRIVE.match(path) else path
+
+
+@contextmanager
+def _errors_of(path: str | os.PathLike) -> Iterator[None]:
+    """Name the path as the caller gave it, and treat a bad name as `_win32.error` does.
+
+    For calls of Python's os. Those of _win32 do both.
+    """
+    try:
+        yield
+    except OSError as error:
+        if error.winerror == _win32.INVALID_NAME:
+            raise _win32.error(error.winerror, path) from error
+        error.filename = os.fspath(path)
+        raise
+
+
+def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
+    with _errors_of(path):
+        return _plain(os.path.realpath(_extended(path), strict=strict))
+
+
+def canonical(path: str) -> str:
+    """The real path in the case on disk, without a `\\\\?\\` prefix. A link keeps its own name."""
+    extended = _extended(path)
+    try:
+        with _win32.opened(
+            extended, _win32.READ_ATTRIBUTES, _win32.SHARE_ALL, path
+        ) as handle:  # only a link at the last name stays: Windows follows those above it
+            return _plain(_win32.final_path(handle))
+    except OSError:
+        parent, name = os.path.split(extended)
+        return _plain(os.path.join(os.path.realpath(parent), name))
+
+
+def mount_points() -> list[Path]:
+    """psutil's list does not return in reasonable time: it searches each whole volume.
+
+    A network drive and a `subst` drive are not in the list. They are always the root of a drive.
+    """
+    return _win32.volume_paths()
+
+
+# Links -----
+
+
+def lstat(path: str | os.PathLike, *, dir_fd: int | None = None) -> os.stat_result:
+    with _errors_of(path):
+        return _link_aware(os.lstat(_extended(path), dir_fd=dir_fd))
+
+
+def _link_aware(info: os.stat_result) -> os.stat_result:
+    """Python reports only a symlink as a link, and a junction as a directory."""
+    if not _win32.is_link_tag(info.st_reparse_tag):
+        return info
+    kind, (values, extra) = info.__reduce__()
+    return kind((stat.S_IFLNK | stat.S_IMODE(info.st_mode), *values[1:]), extra)
+
+
+class _Entry:
+    """An os.DirEntry that reports every link as one."""
+
+    def __init__(self, entry: os.DirEntry, directory: str) -> None:
+        self._entry = entry
+        self.name = entry.name
+        self.path = os.path.join(directory, entry.name)
+
+    def __fspath__(self) -> str:
+        return self.path
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        with _errors_of(self.path):
+            info = _link_aware(self._entry.stat(follow_symlinks=False))
+            if follow_symlinks and stat.S_ISLNK(info.st_mode):
+                return os.stat(self._entry.path)
+        return info
+
+    def is_symlink(self) -> bool:
+        return stat.S_ISLNK(self.stat(follow_symlinks=False).st_mode)
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return self._is(stat.S_ISDIR, follow_symlinks)
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return self._is(stat.S_ISREG, follow_symlinks)
+
+    def _is(self, kind: Callable[[int], bool], follow_symlinks: bool) -> bool:
+        try:
+            return kind(self.stat(follow_symlinks=follow_symlinks).st_mode)
+        except FileNotFoundError:
+            return False
+
+
+@contextmanager
+def scandir(path: str | os.PathLike) -> Iterator[Iterator[_Entry]]:
+    with _errors_of(path):
+        scan = os.scandir(_extended(path))
+    with scan:
+        yield _entries(scan, os.fspath(path))
+
+
+def _entries(scan: Iterator[os.DirEntry], directory: str) -> Iterator[_Entry]:
+    while True:
+        with _errors_of(directory):
+            entry = next(scan, None)
+        if entry is None:
+            return
+        yield _Entry(entry, directory)
+
+
+def is_link(path: str | os.PathLike) -> bool:
+    try:
+        return stat.S_ISLNK(lstat(path).st_mode)
+    except (OSError, ValueError):  # as os.path.islink
+        return False
+
+
+# Directories -----
+
+
+class HandleDir:
+    """A directory held by a handle that does not share the delete.
+
+    While it is open, Windows refuses to rename or delete the directory and every one above it.
+    An empty directory can still become a junction. So what opens or deletes an entry goes by the
+    handle, which then leads nowhere. `lstat` and `names` go by the path: what they say may be
+    wrong after such a change, but nothing outside is touched by it.
+    """
+
+    def __init__(self, handle: int, path: Path, real: str | None = None) -> None:
+        """Take over the handle. `real` is the path without links, if it is known."""
+        try:
+            self._real = real or _win32.final_path(handle)
+            self._fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        except BaseException:
+            _win32.close(handle)
+            raise
+        self._handle = handle
+        self.path = path
+
+    @classmethod
+    def at(cls, path: Path, seen: os.stat_result | None) -> Self | None:
+        """Without `seen`, follow links in the path, and need no right to list the directory."""
+        name, share = _extended(path), _win32.SHARE_READ_WRITE
+        if seen is not None:
+            opened = cls(_win32.open_handle(name, _TO_LIST, share, path), path)
+            return opened._if_it_is(seen)
+        opened = cls(_win32.open_handle(name, _TO_ENTER, share, path, follow=True), path)
+        with opened._closed_on_error():
+            if not stat.S_ISDIR(opened.stat().st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path))
+        return opened
+
+    def open(self, name: str, seen: os.stat_result) -> Self | None:
+        path, share = self.path / name, _win32.SHARE_READ_WRITE
+        handle = _win32.open_handle(name, _TO_LIST, share, path, root=self._handle)
+        return type(self)(handle, path, os.path.join(self._real, name))._if_it_is(seen)
+
+    def _if_it_is(self, seen: os.stat_result) -> Self | None:
+        """This directory if `seen` describes it. Otherwise close it and return None."""
+        with self._closed_on_error():
+            now, (_, tag) = self.stat(), _win32.attributes(self._handle)
+        # A directory that became a junction keeps its file ID.
+        if (now.st_dev, now.st_ino) == (seen.st_dev, seen.st_ino) and not _win32.is_link_tag(tag):
+            return self
+        self.close()
+        return None
+
+    @contextmanager
+    def _closed_on_error(self) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            self.close()
+            raise
+
+    def stat(self) -> os.stat_result:
+        """With the creation time as st_ctime, as lstat gives it. os.fstat gives the change time."""
+        info = os.fstat(self._fd)
+        kind, (values, extra) = info.__reduce__()
+        created = {"st_ctime": info.st_birthtime, "st_ctime_ns": info.st_birthtime_ns}
+        return kind((*values[:9], int(info.st_birthtime)), extra | created)
+
+    def names(self) -> list[str]:
+        with _errors_of(self.path):
+            return os.listdir(self._real)
+
+    def lstat(self, name: str) -> os.stat_result:
+        path = os.path.normpath(os.path.join(self._real, name))
+        shown = self.path / name
+        if len(path) > _win32.MAX_PATH_LENGTH:
+            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), str(shown))
+        with _errors_of(shown):
+            info = _link_aware(os.lstat(path))
+        if info.st_ino == 0:  # Python may not open the entry, and took what the listing says
+            with self._entry(name, _win32.READ_ATTRIBUTES):
+                pass  # raises why: another process is deleting the entry
+        return info
+
+    def unlink(self, name: str) -> None:
+        self._remove(name, is_directory=False)
+
+    def rmdir(self, name: str) -> None:
+        self._remove(name, is_directory=True)
+
+    def _remove(self, name: str, *, is_directory: bool) -> None:
+        """Delete the entry through one handle, so that it cannot be swapped meanwhile."""
+        shown = self.path / name
+        with self._entry(name, _win32.DELETE | _win32.READ_ATTRIBUTES) as entry:
+            attributes, tag = _win32.attributes(entry)
+            found = attributes & _win32.ATTRIBUTE_DIRECTORY and not _win32.is_link_tag(tag)
+            if bool(found) != is_directory:
+                code = errno.ENOTDIR if is_directory else errno.EISDIR
+                raise OSError(code, os.strerror(code), str(shown))
+            try:
+                return _win32.delete(entry, shown)
+            except PermissionError:
+                if not attributes & _win32.ATTRIBUTE_READONLY:
+                    raise
+            with self._entry(name, _win32.WRITE_ATTRIBUTES) as same:  # `entry` pins it
+                _win32.set_attributes(same, attributes & ~_win32.ATTRIBUTE_READONLY, shown)
+                try:
+                    _win32.delete(entry, shown)
+                finally:  # every hard link of a file shares the attribute, also one outside
+                    _win32.set_attributes(same, attributes, shown)
+
+    def _entry(self, name: str, access: int) -> AbstractContextManager[int]:
+        share, shown = _win32.SHARE_READ_WRITE, self.path / name
+        return _win32.opened(name, access, share, shown, root=self._handle)
+
+    def grant(self, name: str | None = None) -> None:
+        """Nothing to do: `unlink` and `rmdir` clear the attribute that refuses a delete."""
+
+    def rearm_atime(self, name: str, info: os.stat_result) -> bool:
+        """Nothing to do: Windows records the next read."""
+        return True
+
+    def sync(self) -> None:
+        """Nothing to do: NTFS logs the changes of its directories in order."""
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def open_dir(
+    path: Path, *, grantable: bool, seen: os.stat_result | None = None
+) -> HandleDir | None:
+    return HandleDir.at(Path(path), seen)
+
+
+def writable(directory: Path) -> bool:
+    """Try it, with a file and a directory that go at once. os.access does not read the ACL."""
+    name = f".housekeeping-probe-{secrets.token_hex(8)}"
+    with _win32.opened(
+        _extended(directory), _TO_ENTER, _win32.SHARE_ALL, directory, follow=True
+    ) as handle:
+        try:
+            for is_directory in (False, True):
+                _win32.probe(handle, name, directory, is_directory=is_directory)
+        except PermissionError:
+            return False
+    return True
+
+
+# Moves -----
+
+
+def move(src: Path, dst: Path) -> None:
+    """Rename through a handle that shares nothing, so any other handle on src refuses it.
+
+    Error 5 at the rename has two causes: something below src is open, or dst's directory takes no
+    entries. Only the first one is InUse.
+    """
+    with _win32.opened(_extended(src), _win32.DELETE, 0, src) as handle:
+        try:
+            return _win32.rename(handle, _extended(dst), src)
+        except PermissionError as error:
+            if error.winerror != _ACCESS_DENIED or not writable(dst.parent):
+                raise
+            raise InUse(None, error.strerror, str(src), error.winerror) from error
+
+
+move_back = move  # it never replaces anything
+
+
+def sync_file(fd: int) -> None:
+    os.fsync(fd)
+
+
+# Access times -----
+
+
+def rearm_atime(path: Path, info: os.stat_result) -> bool:
+    """Nothing to do, as in HandleDir.rearm_atime."""
+    return True
+
+
+def atime_tracked(path: Path) -> bool:
+    """NTFS and ReFS have a setting each. Its lowest bit says that reads are not recorded."""
+    with _win32.opened(
+        _extended(path), _win32.READ_ATTRIBUTES, _win32.SHARE_ALL, path, follow=True
+    ) as handle:
+        file_system = _win32.volume(handle)[0]
+    setting = _LAST_ACCESS_SETTING.get(file_system)
+    if setting is None:
+        return False
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _FILE_SYSTEM_KEY) as key:
+        try:
+            value, _ = winreg.QueryValueEx(key, setting)
+        except FileNotFoundError:
+            return False  # not known, so the idle rule must not count on it
+    return not value & 1
+
+
+# Stubs of Tasks 7 and 8 -----
 
 
 def _missing(name: str) -> NoReturn:
     raise NotImplementedError(f"housekeeping.platform._windows.{name}")
 
 
-def lstat(path: str | os.PathLike, *, dir_fd: int | None = None) -> os.stat_result:
-    _missing("lstat")
-
-
-def scandir(path: str | os.PathLike) -> AbstractContextManager[Iterator[os.DirEntry]]:
-    _missing("scandir")
-
-
-def is_link(path: str | os.PathLike) -> bool:
-    _missing("is_link")
-
-
-def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> Dir | None:
-    _missing("open_dir")
-
-
-def atime_tracked(path: Path) -> bool:
-    _missing("atime_tracked")
-
-
-def rearm_atime(path: Path, info: os.stat_result) -> bool:
-    _missing("rearm_atime")
-
-
 def read_quietly(path: Path) -> AbstractContextManager[int]:
     _missing("read_quietly")
 
 
-def move(src: Path, dst: Path) -> None:
-    _missing("move")
-
-
-def move_back(src: Path, dst: Path) -> None:
-    _missing("move_back")
-
-
-def sync_file(fd: int) -> None:
-    _missing("sync_file")
-
-
 def used_paths() -> frozenset[str]:
     _missing("used_paths")
-
-
-def canonical(path: str) -> str:
-    _missing("canonical")
 
 
 def try_lock(path: Path, *, create: bool = True) -> AbstractContextManager[bool]:

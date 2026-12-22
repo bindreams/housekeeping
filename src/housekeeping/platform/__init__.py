@@ -18,6 +18,7 @@ read_quietly(path): a context manager that yields an fd for reading a file this 
 not own. The atime stays as it was where the platform can keep it.
 move(src, dst): rename on one file system, atomically, to a path where nothing stands. Raises
 InUse when the platform refuses to move something in use, and OSError(EXDEV) across file systems.
+Dir.open, unlink and rmdir raise InUse when a process keeps the entry to itself.
 move_back(src, dst): undo a move. It never replaces a file, a link or a directory with entries:
 when the path was used again, it raises OSError and both stay.
 sync_file(fd): make what was written to an open file survive a power loss. Dir.sync does the
@@ -29,6 +30,10 @@ try_lock(path, *, create=True): a context manager that yields whether it took th
 the tools take on the file, without waiting.
 ChoreProcess: a started chore whose whole tree kill_tree kills.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
+realpath(path, *, strict=False): os.path.realpath, for any path that lstat accepts.
+mount_points(): the path of every mount point of a local volume. Raises OSError when they are not
+known.
+writable(directory): whether this user may create and delete entries in it.
 raise_file_limit(): raise the open-file limit; returns the notes to log.
 """
 
@@ -44,16 +49,19 @@ if sys.platform == "darwin":
         canonical,
         is_link,
         lstat,
+        mount_points,
         move,
         move_back,
         open_dir,
         raise_file_limit,
         read_quietly,
+        realpath,
         rearm_atime,
         scandir,
         sync_file,
         try_lock,
         used_paths,
+        writable,
     )
 elif sys.platform == "win32":
     from housekeeping.platform._windows import (
@@ -63,16 +71,19 @@ elif sys.platform == "win32":
         canonical,
         is_link,
         lstat,
+        mount_points,
         move,
         move_back,
         open_dir,
         raise_file_limit,
         read_quietly,
+        realpath,
         rearm_atime,
         scandir,
         sync_file,
         try_lock,
         used_paths,
+        writable,
     )
 else:
     from housekeeping.platform._linux import (
@@ -82,16 +93,19 @@ else:
         canonical,
         is_link,
         lstat,
+        mount_points,
         move,
         move_back,
         open_dir,
         raise_file_limit,
         read_quietly,
+        realpath,
         rearm_atime,
         scandir,
         sync_file,
         try_lock,
         used_paths,
+        writable,
     )
 
 __all__ = [
@@ -104,14 +118,17 @@ __all__ = [
     "canonical",
     "is_link",
     "lstat",
+    "mount_points",
     "move",
     "move_back",
     "open_dir",
     "raise_file_limit",
     "read_quietly",
+    "realpath",
     "rearm_atime",
     "scandir",
     "sync_file",
     "try_lock",
     "used_paths",
+    "writable",
 ]

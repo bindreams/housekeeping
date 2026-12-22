@@ -7,10 +7,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from conftest import WINDOWS, long_path, set_times, unlistable
+from conftest import WINDOWS, before, dir_type, long_path, set_times, unlistable
 
 from housekeeping import platform
 from housekeeping.evidence import Seen, look
+from housekeeping.platform import InUse
 
 if not WINDOWS:
     import resource
@@ -27,9 +28,9 @@ def touch(path: Path, *, atime: float, mtime: float, text: str = "x") -> Path:
 
 def replace_rearm(monkeypatch, tmp_path, fake) -> None:
     """Make the platform's Dir.rearm_atime call fake(name, info)."""
-    with platform.open_dir(tmp_path, grantable=False) as probe:
-        kind = type(probe)
-    monkeypatch.setattr(kind, "rearm_atime", lambda self, name, info: fake(name, info))
+    monkeypatch.setattr(
+        dir_type(tmp_path), "rearm_atime", lambda self, name, info: fake(name, info)
+    )
 
 
 def record_rearms(monkeypatch, tmp_path) -> list[str]:
@@ -144,29 +145,14 @@ def test_directory_swapped_for_symlink_is_not_entered(tmp_path, monkeypatch):
     unit = tmp_path / "unit"
     touch(unit / "sub" / "inside", atime=1_000_030, mtime=1_000_030)
     resets = record_rearms(monkeypatch, tmp_path)
-    real_open, real_scandir = os.open, os.scandir
-    swapped = []
 
-    def swap():  # after the walk checked "sub", before it lists or opens it
-        if not swapped:
-            swapped.append(True)
-            (unit / "sub").rename(unit / "moved")
-            (unit / "sub").symlink_to(outside)
+    def swap():  # after the walk checked "sub", before it opens it
+        (unit / "sub").rename(unit / "moved")
+        (unit / "sub").symlink_to(outside)
 
-    def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
-        if path == "sub" and dir_fd is not None:
-            swap()
-        return real_open(path, flags, mode, dir_fd=dir_fd)
-
-    def swapping_scandir(path=None):
-        if isinstance(path, str | Path) and Path(path).name == "sub":
-            swap()
-        return real_scandir(path)
-
-    monkeypatch.setattr(os, "open", swapping_open)
-    monkeypatch.setattr(os, "scandir", swapping_scandir)
+    swapped = before(monkeypatch, dir_type(tmp_path), "open", swap)
     seen = look(unit, now=NOW, reset=True)
-    assert swapped
+    assert swapped()
     assert seen.size == 0
     assert "victim" not in resets
     assert os.lstat(victim).st_atime_ns == 1_000_050 * 1_000_000_000
@@ -356,6 +342,21 @@ def test_unreadable_subdirectory_counts_by_its_own_times(tmp_path):
     with unlistable_and_newest(locked) as stamp:
         seen = look(unit, now=stamp, reset=False)
     assert seen.last_used == stamp and seen.size == 0
+
+
+def test_a_directory_that_another_process_keeps_to_itself_counts_by_its_own_times(
+    tmp_path, monkeypatch
+):
+    unit = tmp_path / "unit"
+    touch(unit / "sub" / "f", atime=1_000_090, mtime=1_000_090)
+    os.utime(unit / "sub", (1_000_030, 1_000_030))
+
+    def refused(self, name, seen):
+        raise InUse(errno.EBUSY, "open elsewhere", name)
+
+    monkeypatch.setattr(dir_type(tmp_path), "open", refused)
+    seen = look(unit, now=NOW, reset=False)
+    assert seen.last_used == 1_000_030 and seen.size == 0
 
 
 def test_unreadable_subdirectory_after_readable_siblings_counts(tmp_path):

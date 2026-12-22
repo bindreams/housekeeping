@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from ruamel.yaml import YAML
 
-from housekeeping import sibling_dirs, trash, units
+from housekeeping import platform, sibling_dirs, trash, units
 from housekeeping.config import Config
 from housekeeping.trash import purge
 
@@ -26,6 +26,8 @@ if WINDOWS:
 else:
     import fcntl
     import resource
+
+    collect_ignore = ["test_platform_windows.py"]  # it imports what only Windows has
 
 # The signals that end a run: Ctrl-C, the end of the session, and a plain kill.
 ENDING_SIGNALS = (signal.SIGINT, signal.SIGBREAK if WINDOWS else signal.SIGHUP, signal.SIGTERM)
@@ -203,6 +205,42 @@ def _launcher():
     [wheel] = Path(ensurepip.__file__).parent.glob("_bundled/pip-*.whl")
     with zipfile.ZipFile(wheel) as pip:
         return pip.read("pip/_vendor/distlib/t64.exe")
+
+
+def before(monkeypatch, owner, name, act, when=lambda *args: True):
+    """Run act() once, right before the first call of owner.name whose arguments `when` accepts.
+
+    Return a function that says whether act() ran.
+    """
+    real = getattr(owner, name)
+    todo = [act]
+
+    def hooked(*args, **kwargs):
+        if todo and when(*args):
+            todo.pop()()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, hooked)
+    return lambda: not todo
+
+
+def dir_type(directory):
+    """The platform's class of open directories, for a test that hooks one of its methods."""
+    with platform.open_dir(directory, grantable=False) as probe:
+        return type(probe)
+
+
+def deny_unlink(monkeypatch, directory, denied):
+    """Refuse to unlink every entry with the name `denied`. `directory` is any that exists."""
+    kind = dir_type(directory)
+    real = kind.unlink
+
+    def deny(self, name):
+        if name == denied:
+            raise PermissionError(errno.EACCES, "denied", str(self.path / name))
+        return real(self, name)
+
+    monkeypatch.setattr(kind, "unlink", deny)
 
 
 def spy_on_sync(monkeypatch, note):

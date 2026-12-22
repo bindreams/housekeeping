@@ -5,11 +5,17 @@ import shutil
 import stat
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
-import psutil
 import pytest
-from conftest import WINDOWS, long_path, spy_on_sync, unlistable
+from conftest import (
+    WINDOWS,
+    before,
+    deny_unlink,
+    dir_type,
+    long_path,
+    spy_on_sync,
+    unlistable,
+)
 
 from housekeeping import platform, trash
 from housekeeping.config import Config, state_dir
@@ -51,12 +57,12 @@ def entries(base: Path) -> list[Path]:
 
 
 def mounts(monkeypatch, *paths: Path) -> None:
-    parts = [SimpleNamespace(mountpoint=str(path)) for path in paths]
-    monkeypatch.setattr(psutil, "disk_partitions", lambda all=False: parts)
+    monkeypatch.setattr(platform, "mount_points", lambda: list(paths))
 
 
 def with_device(result: os.stat_result, delta: int = 1) -> os.stat_result:
-    return os.stat_result((result[0], result[1], result.st_dev + delta, *tuple(result)[3:]))
+    kind, (values, extra) = result.__reduce__()  # `extra`: also what only one platform has
+    return kind((*values[:2], result.st_dev + delta, *values[3:]), extra)
 
 
 def other_device(monkeypatch, *roots: Path) -> None:
@@ -273,14 +279,14 @@ def test_failed_second_rename_restores_mode(unit, base, monkeypatch):
 
 def test_exdev_tries_next_trash_dir(unit, tmp_path, monkeypatch):
     first, second = tmp_path / "first", tmp_path / "second"
-    real = os.rename
+    real = platform.move
 
     def fake(src, dst):
         if Path(dst).is_relative_to(first):
             raise OSError(errno.EXDEV, "cross-device", str(dst))
         return real(src, dst)
 
-    monkeypatch.setattr(os, "rename", fake)
+    monkeypatch.setattr(platform, "move", fake)
     monkeypatch.setattr(trash, "_delete", lambda *args, **kwargs: None)
     assert remove(unit, make_config(first, second)).removed == (0,)
     assert not unit.exists()
@@ -289,14 +295,14 @@ def test_exdev_tries_next_trash_dir(unit, tmp_path, monkeypatch):
 
 
 def test_exdev_everywhere_means_no_trash_dir(unit, base, monkeypatch):
-    real = os.rename
+    real = platform.move
 
     def fake(src, dst):
         if Path(dst).is_relative_to(base):
             raise OSError(errno.EXDEV, "cross-device", str(dst))
         return real(src, dst)
 
-    monkeypatch.setattr(os, "rename", fake)
+    monkeypatch.setattr(platform, "move", fake)
     assert remove(unit, make_config(base), in_place=False).kept
     assert unit.exists()
     assert remove(unit, make_config(base)).removed == (0,)
@@ -399,7 +405,7 @@ def test_mount_at_or_inside_unit_is_error_before_rename(unit, tmp_path, base, mo
     def forbidden(*args, **kwargs):
         raise AssertionError("must not rename or delete")
 
-    monkeypatch.setattr(os, "rename", forbidden)
+    monkeypatch.setattr(platform, "move", forbidden)
     monkeypatch.setattr(trash, "_delete", forbidden)
     with pytest.raises(MountInUnit):
         remove(given, make_config(base))
@@ -490,7 +496,7 @@ def test_unit_vanishing_during_rename_is_vanished(unit, base, monkeypatch):
         shutil.rmtree(src)
         raise FileNotFoundError(errno.ENOENT, "gone", str(src))
 
-    monkeypatch.setattr(os, "rename", vanish)
+    monkeypatch.setattr(platform, "move", vanish)
     with pytest.raises(Vanished):
         remove(unit, make_config(base))
 
@@ -499,34 +505,22 @@ def test_failed_rename_with_the_unit_still_there_is_an_error(unit, base, monkeyp
     def broken(src, dst):
         raise FileNotFoundError(errno.ENOENT, "no such directory", str(dst))
 
-    monkeypatch.setattr(os, "rename", broken)
+    monkeypatch.setattr(platform, "move", broken)
     with pytest.raises(FileNotFoundError) as raised:
         remove(unit, make_config(base))
     assert not isinstance(raised.value, Vanished)
     assert unit.exists()
 
 
-def deny_unlink_of_file(monkeypatch):
-    real = os.unlink
-
-    def deny(path, *args, **kwargs):
-        if os.path.basename(path) == "file":
-            raise PermissionError(errno.EACCES, "denied", str(path))
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "unlink", deny)
-    return real
-
-
 def test_undeletable_file_raises_leftover_and_purge_retries(unit, base, monkeypatch):
-    real = deny_unlink_of_file(monkeypatch)
-    with pytest.raises(Leftover):
-        remove(unit, make_config(base))
-    assert not unit.exists()
-    [entry] = entries(base)
-    assert (entry / "a" / "b" / "file").exists()
-    assert len(purge(make_config(base))) == 1
-    monkeypatch.setattr(os, "unlink", real)
+    with monkeypatch.context() as patch:
+        deny_unlink(patch, unit, "file")
+        with pytest.raises(Leftover):
+            remove(unit, make_config(base))
+        assert not unit.exists()
+        [entry] = entries(base)
+        assert (entry / "a" / "b" / "file").exists()
+        assert len(purge(make_config(base))) == 1
     assert purge(make_config(base)) == []
     assert entries(base) == []
 
@@ -541,6 +535,51 @@ def test_in_place_never_changes_the_mode_of_the_units_parent(unit):
         assert stat.S_IMODE(parent.stat().st_mode) == 0o555
     finally:
         parent.chmod(0o755)
+
+
+def test_a_member_that_cannot_be_looked_up_after_a_failed_move_is_an_error(
+    unit, tmp_path, base, monkeypatch
+):
+    """Access denied does not say that the member is gone."""
+    real = platform.lstat
+    moved = []
+
+    def move(src, dst):
+        moved.append(src)
+        src.rename(tmp_path / "hidden")
+        raise FileNotFoundError(errno.ENOENT, "gone", str(src))
+
+    def lstat(path):
+        if moved:
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(platform, "move", move)
+    monkeypatch.setattr(platform, "lstat", lstat)
+    with pytest.raises(FileNotFoundError) as raised:
+        remove(unit, make_config(base))
+    assert not isinstance(raised.value, Vanished)
+
+
+def test_a_trash_dir_that_takes_no_entries_is_skipped(unit, tmp_path, monkeypatch, capsys):
+    first, second = tmp_path / "first", tmp_path / "second"
+    real = platform.writable
+    monkeypatch.setattr(
+        platform, "writable", lambda path: not path.is_relative_to(first) and real(path)
+    )
+    assert remove(unit, make_config(first, second)).removed == (0,)
+    assert (second / ".housekeeping-trash").is_dir()
+    assert str(first / ".housekeeping-trash") in capsys.readouterr().err.replace("\\\\", "\\")
+
+
+def test_unknown_mount_points_refuse_the_delete(unit, base, monkeypatch):
+    def fail():
+        raise OSError(errno.EIO, "no list of volumes")
+
+    monkeypatch.setattr(platform, "mount_points", fail)
+    with pytest.raises(OSError, match="no list of volumes"):
+        remove(unit, make_config(base))
+    assert is_whole(unit) and not base.exists()
 
 
 # Walk safety =====
@@ -746,7 +785,7 @@ def test_root_fd_is_closed_when_fstat_of_the_root_fails(unit, monkeypatch):
 
 
 def test_in_place_log_comes_after_the_delete(unit, monkeypatch, capsys):
-    deny_unlink_of_file(monkeypatch)
+    deny_unlink(monkeypatch, unit, "file")
     with pytest.raises(OSError):
         remove(unit, make_config())
     assert "deleted in place" not in capsys.readouterr().err
@@ -888,14 +927,14 @@ def test_mount_in_a_later_member_moves_nothing(three, base, monkeypatch):
 
 
 def test_group_is_kept_whole_when_one_member_has_no_trash_dir(three, base, monkeypatch):
-    real = os.rename
+    real = platform.move
 
     def fake(src, dst):
         if Path(src) == three[1]:
             raise OSError(errno.EXDEV, "cross-device", str(dst))
         return real(src, dst)
 
-    monkeypatch.setattr(os, "rename", fake)
+    monkeypatch.setattr(platform, "move", fake)
     outcome = remove(Group(three), make_config(base), in_place=False)
     assert outcome.kept and outcome.removed == ()
     assert all(is_whole(member) for member in three)
@@ -910,14 +949,7 @@ def test_trash_dir_inside_another_member_is_skipped(three, tmp_path):
 def test_leftover_in_one_member_does_not_stop_the_others(three, base, monkeypatch):
     (three[0] / "stuck").write_text("x")
     (three[2] / "stuck").write_text("x")
-    real = os.unlink
-
-    def deny(path, *args, **kwargs):
-        if os.path.basename(path) == "stuck":
-            raise PermissionError(errno.EACCES, "denied", str(path))
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "unlink", deny)
+    deny_unlink(monkeypatch, three[0], "stuck")
     with pytest.raises(Leftover) as raised:
         remove(Group(three), make_config(base))
     assert raised.value.removed == (0, 1, 2) and len(raised.value.others) == 1
@@ -970,23 +1002,6 @@ def test_rollback_ends_at_the_first_member_that_cannot_go_back(tmp_path, base, m
 # Interleavings =====
 
 
-def before(monkeypatch, owner, name: str, act, when=lambda *args: True):
-    """Run act() once, right before the first call of owner.name whose arguments `when` accepts.
-
-    Return a function that says whether act() ran.
-    """
-    real = getattr(owner, name)
-    todo = [act]
-
-    def hooked(*args, **kwargs):
-        if todo and when(*args):
-            todo.pop()()
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(owner, name, hooked)
-    return lambda: not todo
-
-
 class Killed(BaseException):
     """Stands for a kill of the process."""
 
@@ -1020,7 +1035,8 @@ def test_rollback_during_a_purge_never_restores_a_partly_emptied_unit(
     first, second, _ = three
     halfway, resume = threading.Event(), threading.Event()
     errors = []
-    real = os.unlink
+    kind = dir_type(first)
+    real = kind.unlink
 
     def run_purge():
         try:
@@ -1030,8 +1046,8 @@ def test_rollback_during_a_purge_never_restores_a_partly_emptied_unit(
 
     purger = threading.Thread(target=run_purge)
 
-    def unlink(path, *args, **kwargs):
-        real(path, *args, **kwargs)
+    def unlink(self, name):
+        real(self, name)
         if threading.current_thread() is purger and not halfway.is_set():
             halfway.set()
             resume.wait()
@@ -1040,7 +1056,7 @@ def test_rollback_during_a_purge_never_restores_a_partly_emptied_unit(
         purger.start()
         halfway.wait()
 
-    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(kind, "unlink", unlink)
     refuse(monkeypatch, second, InUse(errno.EBUSY, "in use"), before=start_purge)
     try:
         with pytest.raises(OSError):
@@ -1100,9 +1116,7 @@ def test_a_purge_that_takes_over_at_any_step_of_a_delete_causes_no_error(
     if run == "purge":
         strand(unit, config, monkeypatch)
     errors = []
-    with platform.open_dir(unit.parent, grantable=False) as probe:
-        kind = type(probe)
-    fired = before(monkeypatch, kind, step, lambda: errors.extend(purge(config)))
+    fired = before(monkeypatch, dir_type(unit.parent), step, lambda: errors.extend(purge(config)))
     if run == "remove":
         assert remove(unit, config).removed == (0,)
     else:
@@ -1122,11 +1136,36 @@ def test_a_claim_refused_as_in_use_is_skipped(unit, base, monkeypatch, via, conf
     assert left(via, unit, base) == []
 
 
+@pytest.mark.parametrize("step", ["open", "unlink", "rmdir"])
+@pytest.mark.parametrize("run", ["remove", "purge"])
+def test_a_delete_refused_because_another_run_has_the_entry_open_is_no_error(
+    unit, base, monkeypatch, capsys, via, config, run, step
+):
+    if run == "purge":
+        strand(unit, config, monkeypatch)
+    kind = dir_type(unit.parent)
+
+    def refused(self, name, *args):
+        raise InUse(errno.EBUSY, "open in another run", str(self.path / name))
+
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        patch.setattr(kind, step, refused)
+        if run == "remove":
+            assert remove(unit, config).removed == (0,)
+        else:
+            assert purge(config) == []
+    assert "open in another run" in capsys.readouterr().err
+    assert not unit.exists() and len(left(via, unit, base)) == 1
+    assert purge(config) == []
+    assert left(via, unit, base) == []
+
+
 def claimed_in_vain(via, unit, base, config, monkeypatch) -> Path:
     """The entry of the unit after a purge that claimed it and could not delete its file."""
     strand(unit, config, monkeypatch)
     with monkeypatch.context() as patch:
-        deny_unlink_of_file(patch)
+        deny_unlink(patch, unit.parent, "file")
         assert len(purge(config)) == 1
     [entry] = left(via, unit, base)
     return entry
@@ -1138,7 +1177,7 @@ def test_a_leftover_is_claimed_once(unit, base, monkeypatch, via, config):
     assert entry.name.endswith("-claimed")
     changed = entry.parent.stat().st_ctime_ns
     with monkeypatch.context() as patch:
-        deny_unlink_of_file(patch)
+        deny_unlink(patch, unit.parent, "file")
         for _ in range(3):
             [message] = purge(config)
             assert str(entry) in message
@@ -1319,7 +1358,7 @@ def test_purge_deletes_only_exact_sibling_names(tmp_path):
 def test_purge_that_fails_reports_and_a_later_one_finishes(unit, monkeypatch):
     strand(unit, make_config(), monkeypatch)
     with monkeypatch.context() as patch:
-        deny_unlink_of_file(patch)
+        deny_unlink(patch, unit.parent, "file")
         assert len(purge(make_config())) == 1
     [sibling] = siblings(unit.parent)
     with monkeypatch.context() as patch:

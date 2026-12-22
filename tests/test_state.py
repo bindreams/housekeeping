@@ -1,9 +1,11 @@
+import errno
 import json
 import os
 
 import pytest
 from conftest import WINDOWS
 
+from housekeeping import platform
 from housekeeping.state import State
 from housekeeping.units import Group
 
@@ -161,6 +163,20 @@ def test_save_keeps_the_time_of_an_unseen_unit_whose_path_cannot_be_checked(tmp_
         state.save()
     finally:
         parent.chmod(0o755)
+    assert State.load(path(tmp_path)).last_used(unit) == 5.0
+
+
+def test_save_keeps_the_time_of_an_unseen_unit_that_lstat_may_not_see(tmp_path, monkeypatch):
+    unit = tmp_path / "cache" / "a"
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+
+    def denied(path):
+        raise PermissionError(errno.EACCES, "denied", str(path))
+
+    monkeypatch.setattr(platform, "lstat", denied)
+    state.save()
+    State.load(path(tmp_path)).save()
     assert State.load(path(tmp_path)).last_used(unit) == 5.0
 
 

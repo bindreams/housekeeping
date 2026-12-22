@@ -24,7 +24,7 @@ class GrantFailed(OSError):
 
 
 class InUse(OSError):
-    """The platform refused to move something because a process uses it."""
+    """The platform refused to move, open or remove something because a process uses it."""
 
 
 class Dir(Protocol):
@@ -41,14 +41,18 @@ class Dir(Protocol):
         ...
 
     def lstat(self, name: str) -> os.stat_result:
-        """An entry's stat, by the rule of platform.lstat: a link is not followed."""
+        """An entry's stat, by the rule of platform.lstat: a link is not followed.
+
+        Raises InUse for an entry that another process is deleting.
+        """
         ...
 
     def open(self, name: str, seen: os.stat_result) -> "Dir | None":
         """The child directory that `seen` (from lstat) describes.
 
         Raises FileNotFoundError when the entry vanished. None when another object stands at the
-        name: a swapped directory, a link, a file. The child is grantable.
+        name: a swapped directory, a link, a file. The child is grantable. Raises InUse when a
+        process keeps the entry to itself, as unlink and rmdir do.
         """
         ...
 

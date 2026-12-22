@@ -233,6 +233,7 @@ def test_check_names_accepts_a_listed_archive_and_a_dangling_link(uv):
     archives.check_names(found, [uv / "archive-v0" / "a1", uv / "archive-v0" / "a2"])
 
 
+@pytest.mark.posix  # on Windows two paths that differ in case are equal
 def test_check_names_makes_an_archive_that_exists_under_another_name_a_doubt(uv, monkeypatch):
     real = os.path.lexists
     monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name == "A1" or real(p))

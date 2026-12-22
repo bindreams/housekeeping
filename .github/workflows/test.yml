@@ -21,9 +21,9 @@ jobs:
       matrix:
         include:
           - runner: macos-latest
-            markers: not linux
+            markers: not linux and not windows
           - runner: ubuntu-latest
-            markers: not macos
+            markers: not macos and not windows
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 

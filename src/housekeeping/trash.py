@@ -22,8 +22,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-import psutil
-
 from housekeeping import log, platform, sibling_dirs
 from housekeeping.config import Config
 from housekeeping.platform import Dir, InUse
@@ -103,7 +101,7 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
             try:
                 moved.append(_move_away(index, paths, config, in_place=in_place))
             except FileNotFoundError:
-                if os.path.lexists(path):
+                if _may_exist(path):
                     raise
     except OSError as error:
         refusal = _roll_back(moved)
@@ -118,6 +116,8 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
     for member in moved:
         try:
             _delete(member.entry, grantable=member.in_trash)
+        except InUse as error:
+            log.info(f"{member.entry} is open elsewhere, so a later purge deletes it: {error}")
         except Leftover as error:
             errors.append(error)
         else:
@@ -132,6 +132,16 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
     return RemoveOutcome(removed, kept=False)
 
 
+def _may_exist(path: Path) -> bool:
+    try:
+        platform.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:  # a refused look does not say that it is gone
+        return True
+    return True
+
+
 def _move_away(index: int, unit: tuple[Path, ...], config: Config, *, in_place: bool) -> _Moved:
     """Move one member of the unit into a trash dir, or to a sibling.
 
@@ -140,7 +150,7 @@ def _move_away(index: int, unit: tuple[Path, ...], config: Config, *, in_place: 
     """
     member = unit[index]
     dev = platform.lstat(member).st_dev
-    parent = Path(os.path.realpath(member.parent, strict=True))
+    parent = Path(platform.realpath(member.parent, strict=True))
     path = parent / member.name
     for base in config.trash_dirs:
         trash = _prepare(base, unit, dev)
@@ -204,7 +214,8 @@ def _purge_directory(directory: Path, errors: list[str], record: Path | None = N
     is_entry = _ENTRY_NAME.fullmatch if record is None else is_sibling
     grantable = record is None
     try:
-        names = os.listdir(directory)
+        with platform.scandir(directory) as scan:
+            names = [entry.name for entry in scan]
     except (FileNotFoundError, NotADirectoryError):
         if record is not None:
             log.debug(f"{directory} is missing, so it is not purged. {record} records it")
@@ -219,6 +230,8 @@ def _purge_directory(directory: Path, errors: list[str], record: Path | None = N
             claimed = _claim(directory / name, grantable=grantable)
             if claimed is not None:
                 _delete(claimed, grantable=grantable)
+        except InUse as error:
+            log.debug(f"{directory / name} is open elsewhere, so it is skipped: {error}")
         except OSError as error:
             errors.append(str(error))
 
@@ -244,14 +257,13 @@ def _claim(entry: Path, *, grantable: bool) -> Path | None:
 def check_mounts(unit: Path) -> None:
     """Refuse a unit that is, or holds, a mount point. A symlink unit counts as the link."""
     own_path = Path(platform.canonical(str(unit)))
-    for partition in psutil.disk_partitions(all=True):
-        mount = Path(partition.mountpoint)
+    for mount in platform.mount_points():
         if mount == own_path or own_path in mount.parents:
             raise MountInUnit(errno.EBUSY, f"{unit} holds the mount point {mount}")
 
 
 def _mount_of(unit: Path) -> Path:
-    path = Path(os.path.realpath(unit.parent))
+    path = Path(platform.realpath(unit.parent))
     while not os.path.ismount(path):
         path = path.parent
     return path
@@ -265,14 +277,14 @@ def _prepare(base: Path, unit: tuple[Path, ...], dev: int) -> Path | None:
             probe = probe.parent
         if os.stat(probe).st_dev != dev:
             return None
-        real_base = Path(os.path.realpath(base))
+        real_base = Path(platform.realpath(base))
         for member in unit:
-            if real_base.is_relative_to(Path(os.path.realpath(member.parent)) / member.name):
+            if real_base.is_relative_to(Path(platform.realpath(member.parent)) / member.name):
                 log.warning(f"skipped trash dir {base}: it is inside the unit {member}")
                 return None
         trash = base / TRASH_NAME
         trash.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not os.access(trash, os.W_OK | os.X_OK):
+        if not platform.writable(trash):
             raise PermissionError(errno.EACCES, "cannot write", str(trash))
     except OSError as error:
         log.warning(f"skipped trash dir {base}: {error}")
@@ -292,7 +304,8 @@ def _delete(top: Path, *, grantable: bool) -> None:
     """Delete the tree bottom up, relative to open directories.
 
     It never follows a symlink and never crosses a file system. A failure raises
-    Leftover (MountInTrash for a mount). The mode of the directory that holds the top path
+    Leftover (MountInTrash for a mount), but InUse when a process keeps an entry to itself: another
+    purge that deletes the same tree, or a scanner. The mode of the directory that holds the top path
     changes only if that is `grantable`.
     """
     try:

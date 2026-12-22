@@ -17,12 +17,15 @@ from housekeeping.platform._posix import (
     canonical_with,
     is_link,
     lstat,
+    mount_points,
     move,
     move_back,
     processes_of_user,
     raise_file_limit,
+    realpath,
     scandir,
     try_lock,
+    writable,
 )
 
 __all__ = [
@@ -32,16 +35,19 @@ __all__ = [
     "canonical",
     "is_link",
     "lstat",
+    "mount_points",
     "move",
     "move_back",
     "open_dir",
     "raise_file_limit",
     "read_quietly",
+    "realpath",
     "rearm_atime",
     "scandir",
     "sync_file",
     "try_lock",
     "used_paths",
+    "writable",
 ]
 
 _NOT_OPEN = (errno.ENOENT, errno.ESRCH)  # the fd or the process is gone

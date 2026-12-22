@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 
 from housekeeping import log, platform
-from housekeeping.platform import Dir
+from housekeeping.platform import Dir, InUse
 from housekeeping.units import is_own
 
 
@@ -121,7 +121,7 @@ class _Walk:
             return opening()
         except FileNotFoundError:
             return None
-        except PermissionError:
+        except (PermissionError, InUse):
             self.note(info.st_mtime, info.st_ctime)  # the parent did this, but the top has none
             log.debug(f"{path} cannot be read, so its contents are skipped")
             return None
@@ -155,10 +155,10 @@ class _Walk:
             log.debug(f"{current.path} cannot be searched, so its contents are skipped")
 
     def entry(self, parent: Dir, name: str) -> os.stat_result | None:
-        """None for an entry that vanished, or that a directory without search permission hides."""
+        """None for an entry that is gone or going, or that a directory without search permission hides."""
         try:
             return parent.lstat(name)
-        except FileNotFoundError:
+        except (FileNotFoundError, InUse):
             return None
         except PermissionError:
             self.hidden = True
