@@ -13,6 +13,7 @@ import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -21,7 +22,7 @@ from conftest import _windows_handle, before, dir_type, long_path, set_times, un
 from housekeeping import platform, trash, units
 from housekeeping.config import Config
 from housekeeping.evidence import look
-from housekeeping.platform import InUse
+from housekeeping.platform import InUse, _win32
 from housekeeping.trash import Leftover, Vanished, purge, remove
 from housekeeping.units import Group
 
@@ -85,6 +86,42 @@ def set_read_only(path: Path) -> None:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     if not kernel32.SetFileAttributesW(str(path), READ_ONLY):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def older_file_system(monkeypatch):
+    """As exFAT and FAT: only the older delete request, which NTFS takes too."""
+    monkeypatch.setattr("housekeeping.platform._win32.volume", lambda handle: ("exFAT", 0))
+
+
+def older_windows(monkeypatch):
+    """As Windows 10 1803: POSIX deletes, and none that passes over the read-only attribute."""
+    monkeypatch.setattr(sys, "getwindowsversion", lambda: SimpleNamespace(build=17134))
+
+
+def watch_read_only(monkeypatch, outside: Path, *, directory: str | None = None) -> list:
+    """Collect (name, is read-only) around every delete: of `outside` after it, and of the
+    directory of that name before it."""
+    seen = []
+    real = _win32.delete
+
+    def delete(handle, shown):
+        if shown.name == directory:
+            seen.append((directory, read_only(shown)))
+        try:
+            real(handle, shown)
+        finally:  # before anything could set the attribute again
+            seen.append(("outside", read_only(outside)))
+
+    monkeypatch.setattr(_win32, "delete", delete)
+    return seen
+
+
+@contextmanager
+def running(program: Path):
+    """Run the program, a copy of cmd.exe. Its file is mapped as soon as Popen returns."""
+    null = subprocess.DEVNULL
+    with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=null, stderr=null):
+        yield  # the exit closes stdin, and then waits: cmd.exe ends at the end of its input
 
 
 @contextmanager
@@ -312,7 +349,55 @@ def test_read_only_outside_the_unit_never_changes(tmp_path, unit, config, rest):
     assert read_only(outside / "top") and read_only(outside / "a")
 
 
-def test_a_read_only_attribute_that_cannot_be_cleared_is_reported(unit, config, rest):
+def test_a_read_only_entry_keeps_its_attribute_while_it_is_deleted(
+    tmp_path, unit, config, rest, monkeypatch
+):
+    """Every hard link of a file shares the attribute, so a kill after a change would leave the
+    one outside writable."""
+    outside = tmp_path / "outside"
+    outside.write_text("x")
+    os.link(outside, unit / "a" / "hard-link")
+    set_read_only(outside)
+    set_read_only(unit / "a")
+    seen = watch_read_only(monkeypatch, outside, directory="a")
+    assert remove(unit, config).removed == (0,)
+    assert not unit.exists() and rest() == []
+    assert set(seen) == {("outside", True), ("a", True)}
+
+
+def test_a_read_only_entry_is_deleted_where_its_attribute_cannot_be_written(
+    tmp_path, unit, config, rest
+):
+    outside = tmp_path / "outside"
+    outside.write_text("x")
+    os.link(outside, unit / "a" / "hard-link")
+    set_read_only(outside)
+    set_read_only(unit / "a")
+    with denied(outside, "WA"), denied(unit / "a", "WA"):
+        assert remove(unit, config).removed == (0,)
+        assert not unit.exists() and rest() == [] and read_only(outside)
+
+
+def test_a_read_only_program_that_is_running_keeps_its_attribute(unit, monkeypatch):
+    """Windows refuses to delete it, with the same error as for the attribute."""
+    program = unit / "program.exe"
+    shutil.copyfile(os.environ["COMSPEC"], program)
+    set_read_only(program)
+    seen = watch_read_only(monkeypatch, program)
+    with (
+        platform.open_dir(unit, grantable=True) as top,
+        running(program),
+        pytest.raises(PermissionError),
+    ):
+        top.unlink("program.exe")
+    assert set(seen) == {("outside", True)} and read_only(program)
+
+
+@pytest.mark.parametrize("lacking", [older_file_system, older_windows])
+def test_a_read_only_attribute_that_cannot_be_cleared_is_reported(
+    unit, config, rest, monkeypatch, lacking
+):
+    lacking(monkeypatch)
     file = unit / "a" / "b" / "file"
     set_read_only(file)
     with denied(file, "WA"):
@@ -348,14 +433,16 @@ def test_a_leftover_beyond_max_path_is_purged(tmp_path, config, monkeypatch, via
     assert [*parent.iterdir()] == []
 
 
-def test_a_file_system_without_posix_deletes_is_enough(tmp_path, unit, config, rest, monkeypatch):
-    """exFAT and FAT have only the older request. NTFS takes it too."""
+@pytest.mark.parametrize("lacking", [older_file_system, older_windows])
+def test_read_only_entries_are_deleted_by_clearing_the_attribute(
+    tmp_path, unit, config, rest, monkeypatch, lacking
+):
     outside = tmp_path / "outside"
     outside.write_text("x")
     set_read_only(outside)
     os.link(outside, unit / "a" / "hard-link")
     set_read_only(unit / "a")
-    monkeypatch.setattr("housekeeping.platform._win32.volume", lambda handle: ("exFAT", 0))
+    lacking(monkeypatch)
     assert remove(unit, config).removed == (0,)
     assert not unit.exists() and rest() == [] and read_only(outside)
 

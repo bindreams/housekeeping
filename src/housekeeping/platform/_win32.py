@@ -7,6 +7,7 @@ directory, and reports a file that another process is deleting as "access denied
 import ctypes
 import errno
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -51,6 +52,8 @@ _MORE_DATA = 234
 _BASIC_INFO, _RENAME_INFO, _DISPOSITION_INFO = 0, 3, 4  # FILE_INFO_BY_HANDLE_CLASS
 _ATTRIBUTE_TAG_INFO, _DISPOSITION_INFO_EX = 9, 21
 _DISPOSITION_DELETE, _DISPOSITION_POSIX_SEMANTICS = 0x1, 0x2
+_DISPOSITION_IGNORE_READONLY = 0x10
+_FIRST_BUILD_TO_IGNORE_READONLY = 17763  # Windows 10 1809, as WinBase.h states
 _SUPPORTS_POSIX_UNLINK_RENAME = 0x400
 
 MAX_PATH_LENGTH = 32767  # what a UNICODE_STRING holds
@@ -284,15 +287,30 @@ def rename(handle: int, target: str, shown: str | os.PathLike) -> None:
 
 
 def delete(handle: int, shown: str | os.PathLike) -> None:
-    """Delete the open object once the handle closes. The handle needs DELETE.
+    """Delete the open object once the handle closes. The handle needs DELETE, and no other right.
 
     Where the file system can, the name goes even if another process still has the object open.
+    Where `ignores_read_only` is False, a read-only object is refused with PermissionError.
     """
-    if volume(handle)[1] & _SUPPORTS_POSIX_UNLINK_RENAME:
-        flags = wintypes.DWORD(_DISPOSITION_DELETE | _DISPOSITION_POSIX_SEMANTICS)
-        _set(handle, _DISPOSITION_INFO_EX, flags, shown)
+    if flags := _extended_disposition(handle):
+        _set(handle, _DISPOSITION_INFO_EX, wintypes.DWORD(flags), shown)
     else:
         _set(handle, _DISPOSITION_INFO, wintypes.BOOLEAN(True), shown)
+
+
+def ignores_read_only(handle: int) -> bool:
+    """Whether `delete` takes a read-only object as it is."""
+    return bool(_extended_disposition(handle) & _DISPOSITION_IGNORE_READONLY)
+
+
+def _extended_disposition(handle: int) -> int:
+    """The flags of the newer delete request, or 0 where the file system has only the older one."""
+    if not volume(handle)[1] & _SUPPORTS_POSIX_UNLINK_RENAME:
+        return 0
+    flags = _DISPOSITION_DELETE | _DISPOSITION_POSIX_SEMANTICS
+    if sys.getwindowsversion().build >= _FIRST_BUILD_TO_IGNORE_READONLY:
+        flags |= _DISPOSITION_IGNORE_READONLY
+    return flags
 
 
 def _set(handle: int, kind: int, info: Any, shown: str | os.PathLike) -> None:

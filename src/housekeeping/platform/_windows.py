@@ -296,7 +296,8 @@ class HandleDir:
             try:
                 return _win32.delete(entry, shown)
             except PermissionError:
-                if not attributes & _win32.ATTRIBUTE_READONLY:
+                # Where the attribute is ignored, it is not why, and it must not change.
+                if not attributes & _win32.ATTRIBUTE_READONLY or _win32.ignores_read_only(entry):
                     raise
             with self._entry(name, _win32.WRITE_ATTRIBUTES) as same:  # `entry` pins it
                 _win32.set_attributes(same, attributes & ~_win32.ATTRIBUTE_READONLY, shown)
@@ -310,7 +311,7 @@ class HandleDir:
         return _win32.opened(name, access, share, shown, root=self._handle)
 
     def grant(self, name: str | None = None) -> None:
-        """Nothing to do: `unlink` and `rmdir` clear the attribute that refuses a delete."""
+        """Nothing to do: the read-only attribute does not stop `unlink` or `rmdir`."""
 
     def rearm_atime(self, name: str, info: os.stat_result) -> bool:
         """Nothing to do: Windows records the next read."""
