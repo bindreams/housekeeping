@@ -57,7 +57,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 
 ### General temp directories
 
-By default, housekeeping deletes nothing from a general temp directory such as `/tmp` or `%TEMP%`.
+Housekeeping deletes nothing from a general temp directory such as `/tmp` or `%TEMP%`.
 
 A chore for one tool knows which files are its cache, how the tool locks them, and that the tool can make them again.
 For a file in a general temp directory, nothing tells a cleaner which program made it or who still needs it.
