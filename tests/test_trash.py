@@ -962,6 +962,32 @@ def test_in_place_unit_goes_through_sibling(unit, base, monkeypatch, capsys):
     assert "deleted in place: no trash dir on " in capsys.readouterr().err
 
 
+def test_the_entry_is_durable_before_the_unit_moves(unit, monkeypatch):
+    calls = []
+    open_dir, move = platform.open_dir, platform.move
+
+    def spy_open(path, **kwargs):
+        opened = open_dir(path, **kwargs)
+        sync = opened.sync
+
+        def spy_sync():
+            sync()
+            calls.append(("sync", Path(path), len(journal())))
+
+        opened.sync = spy_sync
+        return opened
+
+    def spy_move(src, dst):
+        calls.append(("move", src, len(journal())))
+        move(src, dst)
+
+    monkeypatch.setattr(platform, "open_dir", spy_open)
+    monkeypatch.setattr(platform, "move", spy_move)
+    remove(unit, make_config())
+    state = state_dir()
+    assert calls == [("sync", state / "trash-journal", 1), ("sync", state, 1), ("move", unit, 1)]
+
+
 def leave_sibling(unit: Path, monkeypatch, taken=()) -> tuple[Path, Path]:
     """A delete that fails. Return the sibling and its journal entry, not one in `taken`."""
     with monkeypatch.context() as patch:

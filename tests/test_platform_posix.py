@@ -92,6 +92,23 @@ def test_open_gives_the_child_by_path(tmp_path):
             assert child.stat().st_ino == (tmp_path / "sub").stat().st_ino
 
 
+@pytest.mark.parametrize("via", ["open_dir", "Dir.open"])
+def test_sync_reaches_the_disk_with_the_directory_itself(tmp_path, monkeypatch, via):
+    (tmp_path / "sub").mkdir()
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (real(fd), synced.append(os.fstat(fd).st_ino)))
+    before = len(os.listdir("/dev/fd"))
+    with platform.open_dir(tmp_path, grantable=False) as top:
+        if via == "open_dir":
+            top.sync()
+        else:
+            with top.open("sub", top.lstat("sub")) as child:
+                child.sync()
+    assert synced == [(tmp_path if via == "open_dir" else tmp_path / "sub").stat().st_ino]
+    assert len(os.listdir("/dev/fd")) == before
+
+
 # Links =====
 
 IS_LINK = {"dir": False, "to-dir": True, "dangling": True}

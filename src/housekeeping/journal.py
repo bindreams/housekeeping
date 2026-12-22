@@ -44,6 +44,10 @@ def sibling(unit: Path) -> Iterator[Path]:
             out.write(b"%s\0%d\0" % (os.fsencode(target), inode))
             out.flush()
             os.fsync(out.fileno())
+        # The state directory too: this call, or another chore a moment ago, may have made the journal.
+        for made_in in (directory(), state_dir()):
+            with platform.open_dir(made_in, grantable=False) as opened:
+                opened.sync()
         with _locked_size(entry) as size:
             if size is None:
                 continue  # a purge took the entry between its creation and its lock

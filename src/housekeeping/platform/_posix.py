@@ -126,6 +126,13 @@ class FdDir:
         elif self.grantable:
             _fgrant(self.fd)
 
+    def sync(self) -> None:
+        fd = os.open(".", _OPEN_DIR, dir_fd=self.fd)  # fsync refuses the O_PATH fd of `at`
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def close(self) -> None:
         os.close(self.fd)
 
