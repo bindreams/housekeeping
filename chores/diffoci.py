@@ -52,6 +52,9 @@ def main() -> None:
     if listing_errors:  # a group without the entry that failed would split the store
         log.warning(f"{root}: an entry cannot be read, so the chore keeps the whole store")
         entries = []
+    # Members go back last first, and one that cannot go back ends that. So the database comes
+    # first: it never returns to a store whose blobs are gone.
+    entries.sort(key=lambda path: path.name != "diffoci.db")
     reap(ctx, [Group(tuple(entries))] if entries else [], idle=TRACKED)
     finish(ctx)
 
