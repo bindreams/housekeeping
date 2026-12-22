@@ -16,8 +16,10 @@ from housekeeping.errors import Errors
 if TYPE_CHECKING:
     from housekeeping.reap import Context
 
-SIBLING_PREFIX = ".housekeeping-trash-"
-_SIBLING = re.compile(re.escape(SIBLING_PREFIX) + "[0-9a-f]{16}")
+TRASH_NAME = ".housekeeping-trash"
+SIBLING_PREFIX = f"{TRASH_NAME}-"
+CLAIMED_SUFFIX = "-claimed"
+_SIBLING = re.compile(re.escape(SIBLING_PREFIX) + f"[0-9a-f]{{16}}({CLAIMED_SUFFIX})?")
 
 _reported: set[Path] = set()  # symlinks already warned about in this run
 
@@ -30,12 +32,17 @@ def warn_symlink(path: Path) -> None:
 
 
 def is_sibling(name: str) -> bool:
-    """True for the exact name that `trash.remove` gives a unit that it deletes in place.
-
-    Such an entry belongs to `trash.purge`, which renames it on every run. So it is no unit, and
-    its contents say nothing about the units beside it.
-    """
+    """True for the exact name of a unit that `trash.remove` deletes in place, also once claimed."""
     return _SIBLING.fullmatch(name) is not None
+
+
+def is_own(name: str) -> bool:
+    """True for the exact name of a trash directory or of a sibling.
+
+    Such an entry belongs to `trash.purge`. So it is no unit, and neither its contents nor its
+    times say anything about the units beside it or around it.
+    """
+    return name == TRASH_NAME or is_sibling(name)
 
 
 @dataclass(frozen=True)
@@ -102,7 +109,7 @@ def at_depth(
 
     The walk uses lstat and never enters a symlink. A symlink at the target depth is a unit.
     Any other symlink is skipped, with one warning per path and run.
-    An entry that `is_sibling` names is never listed or entered.
+    An entry that `is_own` names is never listed or entered.
     `skip` holds fnmatch patterns for names, matched at every level that the walk enters.
     With `dirs_only`, only real directories count as units.
     A missing root gives []. Another OSError skips that subtree and goes to `errors`, which logs
@@ -138,7 +145,7 @@ class _Walk:
             self.fail(error)
             return
         for entry in entries:
-            if is_sibling(entry.name):
+            if is_own(entry.name):
                 continue
             if any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in self.skip):
                 continue

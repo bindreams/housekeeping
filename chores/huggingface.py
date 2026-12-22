@@ -103,8 +103,7 @@ def absolute(name: str, value: str) -> Path:
 def cache_units(guard: Guard, hub: Path | None, xet: Path | None) -> list[Unit]:
     """The kind directories of the hub and the entries of the xet cache, except `logs`.
 
-    A directory that is None is skipped. One root can be inside the other. An entry that is or
-    holds a root is no unit, because the entries of that root are units of their own.
+    A directory that is None is skipped.
     """
     errors = guard.ctx.errors
     units: list[Unit] = []
@@ -116,8 +115,7 @@ def cache_units(guard: Guard, hub: Path | None, xet: Path | None) -> list[Unit]:
         ]
     if xet is not None and guard.real_dir(xet):
         units += children(xet, skip={"logs"}, errors=errors)
-    roots = {path for root in (hub, xet) if root is not None for path in (root, *root.parents)}
-    return [unit for unit in units if unit not in roots]
+    return units
 
 
 if __name__ == "__main__":

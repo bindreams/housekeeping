@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from housekeeping import log, platform
 from housekeeping.platform import canonical
-from housekeeping.units import is_sibling
+from housekeeping.units import is_own
 
 if TYPE_CHECKING:
     from housekeeping.reap import Context
@@ -76,7 +76,7 @@ class Archives:
 
         The walk uses lstat and never enters a symlink. A top must be a real directory. A path in
         `gone`, with everything below it, is skipped: it went, or in a dry run would go. So is an
-        entry that `is_sibling` names: no tool uses it again.
+        entry that `is_own` names: no tool uses it again.
         A symlink that names no archive goes to `other`, which may raise `Doubt`, or ignore the
         link when the caller only collects archives. Without `other` it is a doubt. An OSError
         is raised as it is.
@@ -88,7 +88,7 @@ class Archives:
                 entries = sorted(scan, key=lambda entry: entry.name)
             for entry in entries:
                 path = Path(entry.path)
-                if path in gone or is_sibling(entry.name):
+                if path in gone or is_own(entry.name):
                     continue
                 if entry.is_symlink():
                     if (archive := self.archive_of(path)) is not None:

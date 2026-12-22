@@ -45,6 +45,27 @@ def test_newest_timestamp_wins(tmp_path):
     assert not seen.unresettable
 
 
+@pytest.mark.parametrize(
+    ("name", "counts"),
+    [
+        (".housekeeping-trash", False),
+        (".housekeeping-trash-0123456789abcdef", False),
+        (".housekeeping-trash-0123456789abcdef-claimed", False),
+        (".housekeeping-trash-0123456789abcdef-other", True),
+    ],
+)
+@pytest.mark.parametrize("below", ["", "sub"])
+def test_what_belongs_to_the_purge_is_no_use(tmp_path, monkeypatch, name, counts, below):
+    unit = tmp_path / "unit"
+    touch(unit / "sub" / "a", atime=1_000_010, mtime=1_000_010)
+    touch(unit / below / name / "dir" / "b", atime=1_000_080, mtime=1_000_020)
+    calls = record_rearms(monkeypatch, tmp_path)
+    seen = look(unit, now=NOW, reset=True)
+    assert seen.last_used == (1_000_080 if counts else 1_000_010)
+    assert seen.size == (2 if counts else 1)
+    assert ("b" in calls) is counts
+
+
 def test_dir_uses_mtime_and_ctime_not_atime(tmp_path):
     unit = tmp_path / "unit"
     unit.mkdir()

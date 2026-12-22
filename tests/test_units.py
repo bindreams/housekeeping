@@ -84,12 +84,19 @@ def test_symlink_unit_and_skipped_name_give_no_warning(tmp_path, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_a_sibling_that_waits_for_the_purge_is_never_listed(tmp_path, capsys):
+@pytest.mark.parametrize(
+    "own",
+    [
+        ".housekeeping-trash",
+        ".housekeeping-trash-0123456789abcdef",
+        ".housekeeping-trash-0123456789abcdef-claimed",
+    ],
+)
+def test_a_trash_dir_and_a_sibling_are_never_listed(tmp_path, capsys, own):
     root = tmp_path / "root"
-    sibling = ".housekeeping-trash-0123456789abcdef"
-    make(root, f"{sibling}/a/", f"a/{sibling}/", "a/b/")
+    make(root, f"{own}/a/", f"a/{own}/", "a/b/")
     (root / "c").mkdir()
-    (root / "c" / sibling).symlink_to(tmp_path)
+    (root / "c" / own).symlink_to(tmp_path)
     assert children(root) == children(root, dirs_only=True) == [root / "a", root / "c"]
     assert at_depth(root, 2) == at_depth(root, 2, dirs_only=True) == [root / "a" / "b"]
     assert capsys.readouterr().err == ""
@@ -98,12 +105,14 @@ def test_a_sibling_that_waits_for_the_purge_is_never_listed(tmp_path, capsys):
 @pytest.mark.parametrize(
     "name",
     [
-        ".housekeeping-trash", ".housekeeping-trash-", ".housekeeping-trash-0123456789abcde",
+        ".housekeeping-trash-", ".housekeeping-trash-0123456789abcde",
         ".housekeeping-trash-0123456789abcdef0", ".housekeeping-trash-0123456789ABCDEF",
+        ".housekeeping-trash-0123456789abcdef-claimed2", ".housekeeping-trash-claimed",
+        "0123456789abcdef-claimed", ".housekeeping-trash2", ".Housekeeping-trash", ".housekeeping-trash\n",
         ".housekeeping-trash-0123456789abcdef\n", "x.housekeeping-trash-0123456789abcdef",
     ],
 )  # fmt: skip
-def test_a_name_that_is_not_exactly_that_of_a_sibling_is_listed(tmp_path, name):
+def test_a_name_that_only_resembles_one_of_housekeeping_is_listed(tmp_path, name):
     (tmp_path / "root" / name).mkdir(parents=True)
     assert children(tmp_path / "root") == [tmp_path / "root" / name]
 

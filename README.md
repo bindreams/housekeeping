@@ -27,15 +27,17 @@ A chore can delete a cache one day too early or one day too late.
   Each file in `${XDG_STATE_HOME:-~/.local/state}/housekeeping/sibling-dirs` holds the path of one such directory. The runner keeps these files. When a directory is missing, for example because its disk is not mounted, the runner looks again in the next run.
   When the runner cannot read a directory, it reports an error in each run. The error names the file that holds the path. Delete that file to end the error.
   When the runner can never delete a leftover, for example because another user owns it or it is immutable, it reports an error in each run.
-  Delete the path that the error of the last run names, with `sudo` if needed. For an immutable file, remove the immutable flag first.
+  The error of the last run names a path in the leftover. Delete the whole leftover, not only this path, with `sudo` if needed.
+  The leftover is the entry `.housekeeping-trash-<16 hex digits>-claimed` that contains the path, or the entry `<16 hex digits>-claimed` in the trash directory. The runner adds `-claimed` in its first purge of a leftover, so the name can also be without it.
+  For an immutable file, remove the immutable flag first.
   Do not delete the file in `sibling-dirs` for this: that only hides the leftover.
-  Chores ignore the renamed units, so a leftover does not stop the cleaning of anything else.
+  Chores ignore the renamed units, so a leftover does not stop the cleaning of anything else. It can delay the cleaning of a unit that contains it, once, by about 2 days.
   The runner does not find a renamed unit again in these cases:
   - The directory, or a directory above it, was moved or renamed.
   - The disk is now mounted at another path.
   - The state directory or the file in `sibling-dirs` was deleted, or `XDG_STATE_HOME` changed.
 
-  Such a unit only takes disk space. To free the space, find `.housekeeping-trash-<16 hex digits>` and delete it.
+  Such a unit only takes disk space. To free the space, find `.housekeeping-trash-<16 hex digits>`, with or without `-claimed` at the end, and delete it.
 - A root is a cache directory that a chore takes from its `root` key or from the default rule of the tool, before any subdirectory.
 - A chore follows a symlink at a root. It resolves the root once, and logs the debug line `<root> resolves to <target>`. All other rules apply below the resolved path.
 - A chore does not follow a symlink below a root. It skips it and logs one warning for each run. A symlink that is a unit is removed as a link.
@@ -435,7 +437,6 @@ The release commit and D differ only in the pin lines.
   The xet cache is `$HF_XET_CACHE`, else `HF_HOME/xet`. huggingface_hub does not expand it, so the chore does not either.
   An empty or relative value is an error. The chore does not read `HF_HOME` when both are set.
 - With `root`, the hub is `root/hub` and the xet cache is `root/xet`. No variable counts.
-- When the hub is inside the xet cache, or the other way round, the directory that holds it is no unit. Its entries are cleaned by the rules above.
 - The scheduler does not read the shell profile, so the chore does not see a variable that only the profile sets. Set `root` for `HF_HOME`.
 - The chore follows a symlink at `HF_HOME`, at the hub and at the xet cache. A symlink that is a unit is removed. The chore does not follow it.
 

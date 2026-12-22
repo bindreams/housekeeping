@@ -7,6 +7,9 @@ before every member has moved, so a refused member leaves the whole unit in plac
 `purge` deletes the entries that a failed or killed delete left. Another run may still use such an
 entry, so `purge` first claims it with a rename. Whoever renames an entry first owns it: a
 rollback finds a claimed entry gone, and never brings back a unit that is partly deleted.
+A claim happens once. No rollback knows a claimed name, so every later purge deletes the entry
+under that name. Another rename would change the times of the directory around it every night, and
+keep a unit that contains it in use for good.
 """
 
 import errno
@@ -24,10 +27,16 @@ import psutil
 from housekeeping import log, platform, sibling_dirs
 from housekeeping.config import Config
 from housekeeping.platform import Dir, InUse
-from housekeeping.units import SIBLING_PREFIX, Group, is_sibling, members
+from housekeeping.units import (
+    CLAIMED_SUFFIX,
+    SIBLING_PREFIX,
+    TRASH_NAME,
+    Group,
+    is_sibling,
+    members,
+)
 
-TRASH_NAME = ".housekeeping-trash"
-_ENTRY_NAME = re.compile(r"[0-9a-f]{16}")
+_ENTRY_NAME = re.compile(f"[0-9a-f]{{16}}({CLAIMED_SUFFIX})?")
 
 
 class MountInUnit(OSError):
@@ -192,7 +201,7 @@ def purge(config: Config) -> list[str]:
 
 def _purge_directory(directory: Path, errors: list[str], record: Path | None = None) -> None:
     """Delete the own entries of a trash dir, or with a record, the siblings in a directory."""
-    prefix, is_own = ("", _ENTRY_NAME.fullmatch) if record is None else (SIBLING_PREFIX, is_sibling)
+    is_entry = _ENTRY_NAME.fullmatch if record is None else is_sibling
     grantable = record is None
     try:
         names = os.listdir(directory)
@@ -204,26 +213,32 @@ def _purge_directory(directory: Path, errors: list[str], record: Path | None = N
         errors.append(str(error) if record is None else f"{error}, recorded in {record}")
         return
     for name in sorted(names):
-        if not is_own(name):
+        if not is_entry(name):
             continue
-        claimed = directory / f"{prefix}{secrets.token_hex(8)}"
         try:
-            if _claim(directory / name, claimed, grantable=grantable):
+            claimed = _claim(directory / name, grantable=grantable)
+            if claimed is not None:
                 _delete(claimed, grantable=grantable)
         except OSError as error:
             errors.append(str(error))
 
 
-def _claim(entry: Path, claimed: Path, *, grantable: bool) -> bool:
-    """Rename the entry, so that this run owns it. False: it belongs to another run."""
+def _claim(entry: Path, *, grantable: bool) -> Path | None:
+    """Give the entry its claimed name, unless it has one, and return its path.
+
+    None: it belongs to another run.
+    """
     try:
         check_mounts(entry)
+        if entry.name.endswith(CLAIMED_SUFFIX):
+            return entry
+        claimed = entry.with_name(entry.name + CLAIMED_SUFFIX)
         with platform.open_dir(entry.parent, grantable=grantable) as parent:
             _attempt(lambda: platform.move(entry, claimed), entry, parent.grant)
     except (FileNotFoundError, InUse) as error:
         log.debug(f"{entry} belongs to another run, so it is skipped: {error}")
-        return False
-    return True
+        return None
+    return claimed
 
 
 def check_mounts(unit: Path) -> None:

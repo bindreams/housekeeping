@@ -17,6 +17,8 @@ from uvfixtures import make_git_package, make_sdist, make_wheel
 
 from housekeeping import config, references
 from housekeeping.errors import Errors
+from housekeeping.inuse import InUseUnknown
+from housekeeping.reap import Context
 from housekeeping.units import children
 
 DAY = 86400
@@ -1068,7 +1070,78 @@ def test_shared_archive_is_looked_at_once(home, tmp_path, monkeypatch, uvchore, 
     assert looked.count(cache / "archive-v0" / "a1") == 1
 
 
-# Removing an emptied group directory -----
+# Removing an empty group directory -----
+
+
+@pytest.fixture
+def empty_group(cache):
+    """An environment group directory that no run of the chore emptied."""
+    group = cache / "environments-v2" / "g"
+    group.mkdir(parents=True)
+    return group
+
+
+def test_an_empty_group_dir_goes_once_it_is_idle(home, cache, tmp_path, now, empty_group):
+    exe = fake_uv(tmp_path)
+    for night, stays in ((now, True), (now + DAY, True), (now + 3 * DAY, False)):
+        result = chore(home, cache, night, uv_exe=exe)
+        assert result.returncode == 0, result.stderr
+        assert empty_group.exists() is stays
+
+
+def test_a_dry_run_only_names_an_idle_empty_group_dir(home, cache, tmp_path, now, empty_group):
+    exe = fake_uv(tmp_path)
+    assert chore(home, cache, now, uv_exe=exe).returncode == 0
+    dry = {"HOUSEKEEPING_DRY_RUN": "1"}
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe, env=dry)
+    assert result.returncode == 0, result.stderr
+    assert f"would delete {empty_group}" in result.stderr
+    assert empty_group.exists()
+
+
+def clean_with(uvchore, monkeypatch, cache, at, used_paths):
+    """Clean the cache in this process, with the given in-use check. Return the context."""
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(at))
+    monkeypatch.setattr("housekeeping.reap.used_paths", used_paths)
+    ctx = Context.start("uv")
+    try:
+        uvchore.clean(ctx, cache)
+    finally:
+        ctx.close()
+    return ctx
+
+
+def test_an_unknown_in_use_check_keeps_an_idle_empty_group_dir(
+    home, cache, tmp_path, now, empty_group, uvchore, monkeypatch
+):
+    assert chore(home, cache, now, uv_exe=fake_uv(tmp_path)).returncode == 0
+
+    def unknown():
+        raise InUseUnknown("lsof failed")
+
+    ctx = clean_with(uvchore, monkeypatch, cache, now + 3 * DAY, unknown)
+    assert empty_group.exists()
+    assert len(ctx.errors) == 1 and "nothing is deleted" in ctx.errors[0]
+
+
+@pytest.mark.parametrize("change", ["filled", "removed"])
+def test_an_empty_group_dir_that_changes_before_its_delete_is_no_error(
+    home, cache, tmp_path, now, empty_group, uvchore, monkeypatch, change
+):
+    """The change comes with the second in-use check, after the chore decided to delete."""
+    assert chore(home, cache, now, uv_exe=fake_uv(tmp_path)).returncode == 0
+    checks = []
+
+    def used_paths():
+        checks.append(None)
+        if len(checks) == 2:
+            (empty_group / "new").touch() if change == "filled" else empty_group.rmdir()
+        return frozenset()
+
+    ctx = clean_with(uvchore, monkeypatch, cache, now + 3 * DAY, used_paths)
+    assert len(checks) == 2
+    assert ctx.errors == [] and ctx.deleted == 0
+    assert (empty_group / "new").exists() is (change == "filled")
 
 
 def test_failure_to_remove_emptied_group_dir_is_reported(home, cache, tmp_path, now):

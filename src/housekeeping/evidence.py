@@ -9,6 +9,7 @@ from pathlib import Path
 
 from housekeeping import log, platform
 from housekeeping.platform import Dir
+from housekeeping.units import is_own
 
 
 @dataclass(frozen=True)
@@ -20,7 +21,10 @@ class Seen:
 
 
 def look(path: Path, *, now: float, reset: bool) -> Seen:
-    """Gather evidence for the unit. With reset, re-arm the atime of each file that was read."""
+    """Gather evidence for the unit. With reset, re-arm the atime of each file that was read.
+
+    An entry that `is_own` names shows no use of the unit, and does not count in its size.
+    """
     path = Path(path)
     try:
         top = platform.lstat(path)
@@ -136,6 +140,8 @@ class _Walk:
                 names = []
                 self.hidden = True
             for name in names:
+                if is_own(name):
+                    continue
                 entry = self.entry(current, name)
                 if entry is None:
                     continue

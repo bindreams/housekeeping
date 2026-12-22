@@ -754,7 +754,10 @@ def test_purge_removes_only_own_entries(tmp_path, base):
         trash_dir / "0123456789abcdef0",
         trash_dir / "0123456789abcdeg",
         trash_dir / "0123456789abcdef\n",
+        trash_dir / "0123456789abcdef-claimed2",
+        trash_dir / "0123456789abcdef-claimed-claimed",
     ]
+    make_tree(trash_dir / "3333333333333333-claimed")
     for path in keep:
         path.mkdir()
     sibling = base / "other"
@@ -1087,6 +1090,60 @@ def test_a_claim_refused_as_in_use_is_skipped(unit, base, monkeypatch, via, conf
     assert left(via, unit, base) == []
 
 
+def claimed_in_vain(via, unit, base, config, monkeypatch) -> Path:
+    """The entry of the unit after a purge that claimed it and could not delete its file."""
+    strand(unit, config, monkeypatch)
+    with monkeypatch.context() as patch:
+        deny_unlink_of_file(patch)
+        assert len(purge(config)) == 1
+    [entry] = left(via, unit, base)
+    return entry
+
+
+def test_a_leftover_is_claimed_once(unit, base, monkeypatch, via, config):
+    """A rename on every run would change the times of the directory around it for good."""
+    entry = claimed_in_vain(via, unit, base, config, monkeypatch)
+    assert entry.name.endswith("-claimed")
+    changed = entry.parent.stat().st_ctime_ns
+    with monkeypatch.context() as patch:
+        deny_unlink_of_file(patch)
+        for _ in range(3):
+            [message] = purge(config)
+            assert str(entry) in message
+    assert left(via, unit, base) == [entry]
+    assert entry.parent.stat().st_ctime_ns == changed
+    assert purge(config) == []
+    assert left(via, unit, base) == []
+
+
+def test_a_claimed_leftover_that_holds_a_mount_is_not_deleted(unit, base, monkeypatch, via, config):
+    entry = claimed_in_vain(via, unit, base, config, monkeypatch)
+    assert entry.name.endswith("-claimed")
+    with monkeypatch.context() as patch:
+        mounts(patch, entry / "a")
+        [message] = purge(config)
+    assert "mount point" in message
+    assert (entry / "a" / "b" / "file").exists()
+
+
+def test_a_purge_killed_after_its_claim_is_finished_by_the_next(
+    unit, base, monkeypatch, via, config
+):
+    strand(unit, config, monkeypatch)
+
+    def kill(*args, **kwargs):
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trash, "_delete", kill)
+        with pytest.raises(Killed):
+            purge(config)
+    [entry] = left(via, unit, base)
+    assert entry.name.endswith("-claimed") and is_whole(entry)
+    assert purge(config) == []
+    assert left(via, unit, base) == []
+
+
 def test_purge_empties_a_trash_dir_without_write_permission(unit, base, monkeypatch):
     strand(unit, make_config(base), monkeypatch)
     (base / ".housekeeping-trash").chmod(0o500)
@@ -1211,7 +1268,9 @@ def test_purge_deletes_only_exact_sibling_names(tmp_path):
     keep = [
         HEX16, ".housekeeping-trash", prefix, f"{prefix}{HEX16[1:]}", f"{prefix}{HEX16}0",
         f"{prefix}{HEX16[1:]}g", f"{prefix}{HEX16.upper()}", f"{prefix}{HEX16}\n", f"x{prefix}{HEX16}",
+        f"{HEX16}-claimed", f"{prefix}{HEX16}-claimed2", f"{prefix}claimed",
     ]  # fmt: skip
+    make_tree(parent / f"{prefix}3333333333333333-claimed")
     for name in keep:
         (parent / name).mkdir()
     assert purge(make_config()) == []

@@ -172,15 +172,23 @@ def test_walk_skips_what_has_gone(uv):
     assert Archives(uv).walk([uv / "wheels-v7"], gone={gone}) == {uv / "archive-v0" / "a2": [kept]}
 
 
-def test_walk_skips_a_sibling_that_waits_for_the_purge(uv, tmp_path):
-    sibling = uv / "wheels-v7" / "x" / ".housekeeping-trash-0123456789abcdef"
-    link(sibling / "p", uv / "archive-v0" / "a1")
-    link(sibling / "q", tmp_path / "outside")  # would be a doubt
-    sibling.chmod(0)  # would be an error
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".housekeeping-trash",
+        ".housekeeping-trash-0123456789abcdef",
+        ".housekeeping-trash-0123456789abcdef-claimed",
+    ],
+)
+def test_walk_skips_a_trash_dir_and_a_sibling(uv, tmp_path, name):
+    own = uv / "wheels-v7" / "x" / name
+    link(own / "p", uv / "archive-v0" / "a1")
+    link(own / "q", tmp_path / "outside")  # would be a doubt
+    own.chmod(0)  # would be an error
     try:
         assert Archives(uv).walk([uv / "wheels-v7"]) == {}
     finally:
-        sibling.chmod(0o755)
+        own.chmod(0o755)
     link(uv / "wheels-v7" / ".housekeeping-trash-0" / "p", uv / "archive-v0" / "a2")
     assert set(Archives(uv).walk([uv / "wheels-v7" / ".housekeeping-trash-0"])) == {
         uv / "archive-v0" / "a2"

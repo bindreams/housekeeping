@@ -32,6 +32,7 @@ from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.references import Archives, Doubt, unless_in_doubt
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
+from housekeeping.trash import Vanished
 from housekeeping.units import (
     Group,
     Guard,
@@ -374,11 +375,14 @@ def clean(ctx: Context, root: Path) -> None:
     cache.scan_root()
     refs = cache.references()
     plain, linked, group_dirs = cache.idle_units(refs, symlinks)
-    reap(ctx, plain, idle=TRACKED, shows_use=cache.shows_use)
-    reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
+    done = reap(ctx, plain, idle=TRACKED, shows_use=cache.shows_use)
+    done += reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
+    emptied = {path.parent for unit in done for path in members(unit)} & group_dirs
     if not dry_run():
-        # Also one that an earlier night emptied, when a leftover of its unit was still inside.
-        remove_empty(ctx, {path for path in group_dirs if not children(path, errors=ctx.errors)})
+        remove_empty(ctx, emptied)
+    others = sorted(group_dirs - emptied)
+    empty = [path for path in others if not children(path, errors=ctx.errors)]
+    reap(ctx, empty, idle=TRACKED, delete=remove_if_empty, keep=leftover_inside)
     if symlinks:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
@@ -388,14 +392,32 @@ def clean(ctx: Context, root: Path) -> None:
 def remove_empty(ctx: Context, directories: set[Path]) -> None:
     for directory in sorted(directories):
         try:
-            directory.rmdir()
-        except FileNotFoundError:
+            removed = remove_if_empty(directory)
+        except Vanished:
             continue
         except OSError as error:
-            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):  # an entry is still inside
-                ctx.fail(f"{directory}: {error}", directory)
+            ctx.fail(f"{directory}: {error}", directory)
             continue
-        log.info(f"deleted {directory} (empty)")
+        if removed is True:  # else a kept unit is still inside
+            log.info(f"deleted {directory} (empty)")
+
+
+def remove_if_empty(directory: Path) -> bool | str:
+    """True, or why the directory stays. Raises `Vanished` when it is gone."""
+    try:
+        directory.rmdir()
+    except FileNotFoundError as error:
+        raise Vanished(error.errno, error.strerror, error.filename) from error
+    except OSError as error:
+        if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return "not empty"
+        raise
+    return True
+
+
+def leftover_inside(directory: Path) -> str | None:
+    """Why a directory without units stays: `children` does not list a leftover of housekeeping."""
+    return "not empty" if os.listdir(directory) else None
 
 
 if __name__ == "__main__":
