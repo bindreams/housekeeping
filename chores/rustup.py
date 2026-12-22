@@ -178,14 +178,15 @@ def remove_toolchain(config: Config, root: Path, unit: Path) -> bool | str:
 
     The order matters: a toolchain without its hash is whole, and rustup handles it. A hash
     without its toolchain would make rustup think that the toolchain is up to date. Without a
-    trash directory on the file system of the toolchain, the toolchain stays, because a
-    delete in place can leave it half removed.
+    trash directory on the file system of the toolchain, the toolchain stays: a delete in place
+    that fails leaves a sibling in `toolchains`, which rustup lists as a toolchain until the
+    next purge.
     """
     with suppress(FileNotFoundError):
         os.unlink(root / "update-hashes" / unit.name)
-    if trash.remove(unit, config, in_place=False):
-        return True
-    return "no trash dir on its file system"
+    if trash.remove(unit, config, in_place=False).kept:
+        return "no trash dir on its file system"
+    return True
 
 
 if __name__ == "__main__":

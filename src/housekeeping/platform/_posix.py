@@ -187,6 +187,44 @@ def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -
         raise PermissionError(errno.EPERM, "cannot change a mode without following a symlink")
 
 
+# Moves -----
+
+
+def move(src: Path, dst: Path) -> None:
+    """Rename to a free path. A refused rename is tried once more with u+rwx on the source.
+
+    The source has its own mode again afterwards, wherever it then is.
+    """
+    before = lstat(src)
+    try:
+        return os.rename(src, dst)
+    except PermissionError:
+        if stat.S_ISLNK(before.st_mode):
+            raise
+    mode = stat.S_IMODE(before.st_mode)
+    _chmod_nofollow(src, mode | stat.S_IRWXU)
+    try:
+        os.rename(src, dst)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            _chmod_nofollow(src, mode)
+        raise
+    with suppress(OSError):  # it has moved, so a failure here must not read as a failed move
+        _chmod_nofollow(dst, mode)
+
+
+def move_back(src: Path, dst: Path) -> None:
+    """Return to dst what `move` took from it. Only an empty directory at dst is replaced.
+
+    A rename would replace a file or a link, so anything but a directory goes by a hard link.
+    """
+    if stat.S_ISDIR(lstat(src).st_mode):
+        return move(src, dst)
+    os.link(src, dst, follow_symlinks=False)
+    with suppress(OSError):  # it is back at dst; the spare name is left for the purge
+        os.unlink(src)
+
+
 # The in-use snapshot -----
 
 

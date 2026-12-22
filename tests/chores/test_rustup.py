@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import textwrap
 import time
+from dataclasses import replace
 
 import pytest
 from conftest import CHORES, run_chore, simulate_now, stamp
@@ -15,6 +16,7 @@ from hookfixtures import put, snapshot, without
 from housekeeping import config as housekeeping_config
 from housekeeping.errors import Errors
 from housekeeping.state import VERSION
+from housekeeping.trash import RemoveOutcome
 from housekeeping.units import Guard
 
 DAY = 86400
@@ -456,25 +458,24 @@ def test_rustup_hash_removed_before_toolchain(root, monkeypatch):
 
     def spy(path, config, *, in_place=True):
         seen.append((path, (root / "update-hashes" / OLD).exists(), in_place))
-        return True
+        return RemoveOutcome((0,), kept=False)
 
     monkeypatch.setattr(chore_module.trash, "remove", spy)
     assert chore_module.remove_toolchain(housekeeping_config.load(), root, unit) is True
     assert seen == [(unit, False, False)]  # the hash is gone first, and no delete in place
 
 
-def test_rustup_missing_hash_is_no_error(root, monkeypatch):
+def test_rustup_missing_hash_is_no_error(root):
     unit = toolchain(root, OLD, hash=False)
     chore_module = load_chore()
-    monkeypatch.setattr(chore_module.trash, "remove", lambda *args, **kw: True)
     assert chore_module.remove_toolchain(housekeeping_config.load(), root, unit) is True
 
 
-def test_rustup_no_trash_dir_keeps_the_toolchain_whole_without_its_hash(root, monkeypatch):
+def test_rustup_no_trash_dir_keeps_the_toolchain_whole_without_its_hash(root):
     unit = toolchain(root, OLD)
     chore_module = load_chore()
-    monkeypatch.setattr(chore_module.trash, "remove", lambda *args, **kw: False)
-    result = chore_module.remove_toolchain(housekeeping_config.load(), root, unit)
+    config = replace(housekeeping_config.load(), trash_dirs=())
+    result = chore_module.remove_toolchain(config, root, unit)
     assert isinstance(result, str) and result
     assert (unit / "bin" / "rustc").exists()
     assert hashes(root) == []

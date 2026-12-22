@@ -16,6 +16,10 @@ atime_tracked(path): whether the file system that holds the path records reads.
 rearm_atime(path, info): Dir.rearm_atime for a file reached by its path, not following a link.
 read_quietly(path): a context manager that yields an fd for reading a file this program does
 not own. The atime stays as it was where the platform can keep it.
+move(src, dst): rename on one file system, atomically, to a path where nothing stands. Raises
+InUse when the platform refuses to move something in use, and OSError(EXDEV) across file systems.
+move_back(src, dst): undo a move. It never replaces a file, a link or a directory with entries:
+when the path was used again, it raises OSError and both stay.
 used_paths(): the paths that processes of this user use, without the directories above them.
 Raises InUseUnknown. A process that hides what it uses is logged.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
@@ -28,7 +32,7 @@ raise_file_limit(): raise the open-file limit; returns the notes to log.
 
 import sys
 
-from housekeeping.platform._common import Dir, InUseUnknown
+from housekeeping.platform._common import Dir, InUse, InUseUnknown
 
 if sys.platform == "darwin":
     from housekeeping.platform._macos import (
@@ -38,6 +42,8 @@ if sys.platform == "darwin":
         canonical,
         is_link,
         lstat,
+        move,
+        move_back,
         open_dir,
         raise_file_limit,
         read_quietly,
@@ -54,6 +60,8 @@ else:
         canonical,
         is_link,
         lstat,
+        move,
+        move_back,
         open_dir,
         raise_file_limit,
         read_quietly,
@@ -67,11 +75,14 @@ __all__ = [
     "TERMINATION_SIGNALS",
     "ChoreProcess",
     "Dir",
+    "InUse",
     "InUseUnknown",
     "atime_tracked",
     "canonical",
     "is_link",
     "lstat",
+    "move",
+    "move_back",
     "open_dir",
     "raise_file_limit",
     "read_quietly",

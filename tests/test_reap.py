@@ -1,3 +1,4 @@
+import errno
 import os
 import re
 import shutil
@@ -8,11 +9,13 @@ from datetime import timedelta
 import pytest
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, evidence, inuse, platform, trash
+from housekeeping import config as config_module
 from housekeeping import reap as reap_module
 from housekeeping.evidence import Seen
 from housekeeping.inuse import InUseUnknown
+from housekeeping.platform import InUse
 from housekeeping.reap import Context, dry_run, finish, reap
-from housekeeping.trash import Leftover, MountInUnit
+from housekeeping.trash import MountInUnit
 from housekeeping.units import Group, children, members
 
 NOW = 1_700_000_000.0
@@ -70,6 +73,31 @@ def make_unit(root, name="u1"):
 
 def busy(*units):
     return frozenset(platform.canonical(str(unit)) for unit in units)
+
+
+def keep_data_in_trash(monkeypatch):
+    """No file named `data` can be deleted, so each moved unit leaves a rest in the trash."""
+    real = os.unlink
+
+    def deny(path, *args, **kwargs):
+        if os.path.basename(path) == "data":
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", deny)
+
+
+def refuse(monkeypatch, member, error, before=lambda: None):
+    """The move of `member` fails with `error`, right after `before` ran."""
+    real = platform.move
+
+    def move(src, dst):
+        if src == member:
+            before()
+            raise error
+        return real(src, dst)
+
+    monkeypatch.setattr(platform, "move", move)
 
 
 def seen(last_used=None, *, tracked=True, unresettable=False):
@@ -400,46 +428,54 @@ def test_vanished_idle_unit_is_skipped(tmp_path, cycle, monkeypatch, capsys, dry
 
 def test_leftover_counts_as_deleted_with_error(tmp_path, cycle, monkeypatch):
     unit = make_unit(tmp_path)
-
-    def leftover(path, config, **kwargs):
-        raise Leftover("part of the trash entry stays")
-
-    monkeypatch.setattr(trash, "remove", leftover)
+    size = reap_module.look(unit, now=NOW, reset=False).size
+    keep_data_in_trash(monkeypatch)
     cycle(NOW, [unit])
     ctx, result = cycle(NOW + 3 * DAY, [unit])
-    assert result == [unit] and ctx.deleted == 1 and len(ctx.errors) == 1
+    assert result == [unit] and not unit.exists()
+    assert ctx.deleted == 1 and ctx.freed == size and len(ctx.errors) == 1
 
 
-def test_leftover_in_a_group_still_removes_the_other_members(tmp_path, cycle, monkeypatch):
+def test_every_leftover_of_a_group_is_reported(tmp_path, cycle, monkeypatch, capsys):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
-    real = trash.remove
-
-    def first_leaves_a_rest(path, config, **kwargs):
-        real(path, config, **kwargs)
-        if path == first:
-            raise Leftover("a rest stays")
-
-    monkeypatch.setattr(trash, "remove", first_leaves_a_rest)
+    keep_data_in_trash(monkeypatch)
     cycle(NOW, [group])
     ctx, result = cycle(NOW + 3 * DAY, [group])
-    assert result == [group] and not second.exists() and len(ctx.errors) == 1
+    assert result == [group] and not first.exists() and not second.exists()
+    assert ctx.deleted == 1 and len(ctx.errors) == 2
+    assert "partial" not in capsys.readouterr().err
 
 
 def test_delete_error_recorded_and_others_continue(tmp_path, cycle, monkeypatch):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
-    real = trash.remove
-
-    def refuse_first(path, config, **kwargs):
-        if path == first:
-            raise MountInUnit("holds a mount point")
-        return real(path, config, **kwargs)
-
-    monkeypatch.setattr(trash, "remove", refuse_first)
+    refuse(monkeypatch, first, PermissionError(errno.EACCES, "denied"))
     cycle(NOW, [first, second])
     ctx, result = cycle(NOW + 3 * DAY, [first, second])
     assert result == [second] and first.exists() and not second.exists()
     assert ctx.deleted == 1 and len(ctx.errors) == 1 and str(first) in ctx.errors[0]
+
+
+@pytest.mark.parametrize("own_delete", [False, True])
+def test_reap_marks_in_use_on_refusal(tmp_path, cycle, monkeypatch, capsys, own_delete):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    refuse(monkeypatch, unit, InUse(errno.EBUSY, "in use"))
+    config = config_module.load()
+    options = {"delete": lambda unit: bool(trash.remove(unit, config))} if own_delete else {}
+    ctx, result = cycle(NOW + 3 * DAY, [unit], **options)
+    assert result == [] and (unit / "data").read_text() == "x"
+    assert ctx.errors == [] and ctx.deleted == 0
+    assert ctx.state.last_used(unit) == NOW + 3 * DAY
+    assert f"kept {unit}: in use" in capsys.readouterr().err
+
+
+def test_a_file_that_an_own_delete_misses_is_an_error_not_a_vanished_unit(tmp_path, cycle):
+    unit = make_unit(tmp_path)
+    cycle(NOW, [unit])
+    delete = lambda unit: os.unlink(tmp_path / "missing")
+    ctx, result = cycle(NOW + 3 * DAY, [unit], delete=delete)
+    assert result == [] and len(ctx.errors) == 1
 
 
 def test_scan_error_recorded_and_others_continue(tmp_path, cycle):
@@ -749,54 +785,28 @@ def test_idle_size_comes_from_the_evidence_look(tmp_path, cycle, monkeypatch):
     assert result == [unit] and len(calls) == 1 and ctx.freed > 0
 
 
-# Half-deleted groups =====
+# Refused and half-deleted groups =====
 
 
-def test_group_member_removed_then_mount_error_still_counts(tmp_path, cycle, monkeypatch):
+def test_group_with_a_refused_member_is_kept_whole(tmp_path, cycle, monkeypatch):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
-    real = trash.remove
-
-    def mount_in_second(path, config, **kwargs):
-        if path == second:
-            raise MountInUnit("holds a mount point")
-        return real(path, config, **kwargs)
-
-    monkeypatch.setattr(trash, "remove", mount_in_second)
+    refuse(monkeypatch, second, PermissionError(errno.EACCES, "denied"))
     cycle(NOW, [group])
     ctx, result = cycle(NOW + 3 * DAY, [group])
-    assert result == [group] and not first.exists() and second.exists()
-    assert ctx.deleted == 1 and len(ctx.errors) == 1 and str(group.members[0]) in ctx.errors[0]
+    assert result == [] and (first / "data").exists() and (second / "data").exists()
+    assert ctx.deleted == 0 and len(ctx.errors) == 1 and str(first) in ctx.errors[0]
 
 
-def test_group_leftover_then_oserror_reports_both(tmp_path, cycle, monkeypatch):
+def test_group_that_cannot_go_back_reports_both_errors(tmp_path, cycle, monkeypatch):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
-    real = trash.remove
-
-    def faulty(path, config, **kwargs):
-        if path == second:
-            raise PermissionError("denied")
-        real(path, config, **kwargs)
-        raise Leftover("a rest stays")
-
-    monkeypatch.setattr(trash, "remove", faulty)
+    recreate = lambda: make_unit(tmp_path, "a")
+    refuse(monkeypatch, second, PermissionError(errno.EACCES, "denied"), before=recreate)
     cycle(NOW, [group])
     ctx, result = cycle(NOW + 3 * DAY, [group])
-    assert result == [group] and ctx.deleted == 1 and len(ctx.errors) == 2
-
-
-def test_group_with_no_member_gone_reports_every_error(tmp_path, cycle, monkeypatch):
-    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
-    group = Group((first, second))
-
-    def denied(path, config, **kwargs):
-        raise PermissionError(f"denied {path.name}")
-
-    monkeypatch.setattr(trash, "remove", denied)
-    cycle(NOW, [group])
-    ctx, result = cycle(NOW + 3 * DAY, [group])
-    assert result == [] and ctx.deleted == 0 and len(ctx.errors) == 2
+    assert result == [group] and first.exists() and second.exists()
+    assert ctx.deleted == 1 and len(ctx.errors) == 2
 
 
 def test_mount_in_a_later_member_deletes_no_member(tmp_path, cycle, monkeypatch):
@@ -871,14 +881,8 @@ def test_age_of_a_group_uses_the_first_member_that_exists(tmp_path, cycle):
 def test_half_deleted_group_frees_only_the_removed_members(tmp_path, cycle, monkeypatch):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
-    real = trash.remove
-
-    def mount_in_second(path, config, **kwargs):
-        if path == second:
-            raise MountInUnit("holds a mount point")
-        return real(path, config, **kwargs)
-
-    monkeypatch.setattr(trash, "remove", mount_in_second)
+    recreate = lambda: make_unit(tmp_path, "a")
+    refuse(monkeypatch, second, PermissionError(errno.EACCES, "denied"), before=recreate)
     measured = reap_module.look(first, now=NOW, reset=False).size
     cycle(NOW, [group])
     ctx, result = cycle(NOW + 3 * DAY, [group])
@@ -890,14 +894,8 @@ def test_half_deleted_group_with_a_whole_unit_size_logs_partial(
 ):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
-    real = trash.remove
-
-    def mount_in_second(path, config, **kwargs):
-        if path == second:
-            raise MountInUnit("holds a mount point")
-        return real(path, config, **kwargs)
-
-    monkeypatch.setattr(trash, "remove", mount_in_second)
+    recreate = lambda: make_unit(tmp_path, "a")
+    refuse(monkeypatch, second, PermissionError(errno.EACCES, "denied"), before=recreate)
     cycle(NOW, [group])
     capsys.readouterr()
     ctx, result = cycle(NOW + 3 * DAY, [group], size=lambda unit: 1000)

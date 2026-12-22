@@ -2,16 +2,18 @@ import errno
 import os
 import shutil
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
 import pytest
 
-from housekeeping import trash
-from housekeeping.config import Config
-from housekeeping.platform import _posix
-from housekeeping.trash import Leftover, MountInTrash, MountInUnit, purge, remove
+from housekeeping import platform, trash
+from housekeeping.config import Config, state_dir
+from housekeeping.platform import InUse, _posix
+from housekeeping.trash import Leftover, MountInTrash, MountInUnit, Vanished, purge, remove
+from housekeeping.units import Group
 
 HEX16 = "0123456789abcdef"
 REAL_CHMOD = os.chmod  # tests patch os.chmod, and the cleanup must not see that
@@ -26,6 +28,15 @@ def make_tree(root: Path) -> Path:
     (root / "a" / "b" / "file").write_text("x")
     (root / "top").write_text("y")
     return root
+
+
+def siblings(parent: Path) -> list[Path]:
+    return sorted(parent.glob(".housekeeping-trash-*"))
+
+
+def journal() -> list[Path]:
+    directory = state_dir() / "trash-journal"
+    return sorted(directory.iterdir()) if directory.exists() else []
 
 
 def entries(base: Path) -> list[Path]:
@@ -97,7 +108,7 @@ def test_unit_renamed_into_trash_then_removed(unit, base, monkeypatch):
         return real(path, **kwargs)
 
     monkeypatch.setattr(trash, "_delete", spy)
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert not unit.exists()
     [(path, complete, unit_existed)] = seen
     assert path.parent == base / ".housekeeping-trash"
@@ -108,7 +119,7 @@ def test_unit_renamed_into_trash_then_removed(unit, base, monkeypatch):
 
 def test_tool_never_sees_partial_unit(unit, base, monkeypatch):
     monkeypatch.setattr(trash, "_delete", lambda *args, **kwargs: None)
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert not unit.exists()
     [entry] = entries(base)
     assert (entry / "a" / "b" / "file").read_text() == "x"
@@ -135,7 +146,7 @@ def test_first_trash_dir_on_other_device_is_skipped(unit, tmp_path, monkeypatch)
 
 def test_missing_trash_dir_created(unit, tmp_path):
     base = tmp_path / "new" / "deeper" / "trash"
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert (base / ".housekeeping-trash").is_dir()
     assert stat.S_IMODE((base / ".housekeeping-trash").stat().st_mode) == 0o700
 
@@ -160,7 +171,7 @@ def test_unwritable_trash_dir_skipped(unit, tmp_path, readonly, capsys):
         locked.mkdir()
     locked.chmod(0o555)
     try:
-        assert remove(unit, make_config(first, second)) is True
+        assert remove(unit, make_config(first, second)).removed == (0,)
     finally:
         locked.chmod(0o755)
     assert (second / ".housekeeping-trash").is_dir()
@@ -170,7 +181,7 @@ def test_unwritable_trash_dir_skipped(unit, tmp_path, readonly, capsys):
 def test_no_trash_dir_deletes_in_place(unit, base, monkeypatch, capsys):
     base.mkdir()
     other_device(monkeypatch, base)
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert not unit.exists()
     assert not (base / ".housekeeping-trash").exists()
     assert "deleted in place: no trash dir on " in capsys.readouterr().err
@@ -179,15 +190,15 @@ def test_no_trash_dir_deletes_in_place(unit, base, monkeypatch, capsys):
 def test_no_trash_dir_with_in_place_false_keeps_unit(unit, base, monkeypatch):
     base.mkdir()
     other_device(monkeypatch, base)
-    assert remove(unit, make_config(base), in_place=False) is False
+    assert remove(unit, make_config(base), in_place=False).kept
     assert (unit / "a" / "b" / "file").read_text() == "x"
     assert not (base / ".housekeeping-trash").exists()
 
 
 def test_no_trash_dirs_at_all(unit):
-    assert remove(unit, make_config(), in_place=False) is False
+    assert remove(unit, make_config(), in_place=False).kept
     assert unit.exists()
-    assert remove(unit, make_config()) is True
+    assert remove(unit, make_config()).removed == (0,)
     assert not unit.exists()
 
 
@@ -198,7 +209,7 @@ def test_readonly_dirs_removed(unit, base, mode, via):
     (unit / "a" / "b").chmod(mode)
     (unit / "a").chmod(mode)
     config = make_config(base) if via == "trash" else make_config()
-    assert remove(unit, config) is True
+    assert remove(unit, config).removed == (0,)
     assert not unit.exists()
     if via == "trash":
         assert entries(base) == []
@@ -206,7 +217,7 @@ def test_readonly_dirs_removed(unit, base, mode, via):
 
 def test_readonly_unit_renamed(unit, base):
     unit.chmod(0o555)
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert not unit.exists()
     assert entries(base) == []
 
@@ -223,7 +234,7 @@ def test_readonly_unit_gets_write_access_before_the_second_rename(unit, base, mo
         return real(src, dst)
 
     monkeypatch.setattr(os, "rename", fake)
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert modes == [0o555, 0o755]
 
 
@@ -256,28 +267,32 @@ def test_exdev_tries_next_trash_dir(unit, tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "rename", fake)
     monkeypatch.setattr(trash, "_delete", lambda *args, **kwargs: None)
-    assert remove(unit, make_config(first, second)) is True
+    assert remove(unit, make_config(first, second)).removed == (0,)
     assert not unit.exists()
     assert len(entries(second)) == 1
     assert entries(first) == []
 
 
 def test_exdev_everywhere_means_no_trash_dir(unit, base, monkeypatch):
+    real = os.rename
+
     def fake(src, dst):
-        raise OSError(errno.EXDEV, "cross-device", str(dst))
+        if Path(dst).is_relative_to(base):
+            raise OSError(errno.EXDEV, "cross-device", str(dst))
+        return real(src, dst)
 
     monkeypatch.setattr(os, "rename", fake)
-    assert remove(unit, make_config(base), in_place=False) is False
+    assert remove(unit, make_config(base), in_place=False).kept
     assert unit.exists()
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     assert not unit.exists()
 
 
 def test_trash_dir_inside_unit_refused(unit, tmp_path):
     inside, outside = unit / "trash", tmp_path / "outside"
-    assert remove(unit, make_config(inside), in_place=False) is False
+    assert remove(unit, make_config(inside), in_place=False).kept
     assert not (inside / ".housekeeping-trash").exists()
-    assert remove(unit, make_config(inside, outside)) is True
+    assert remove(unit, make_config(inside, outside)).removed == (0,)
     assert not unit.exists()
     assert (outside / ".housekeeping-trash").is_dir()
 
@@ -285,7 +300,7 @@ def test_trash_dir_inside_unit_refused(unit, tmp_path):
 def test_trash_dir_inside_unit_via_symlink_refused(unit, tmp_path):
     link = tmp_path / "link"
     link.symlink_to(unit)
-    assert remove(unit, make_config(link / "trash"), in_place=False) is False
+    assert remove(unit, make_config(link / "trash"), in_place=False).kept
     assert not (unit / "trash").exists()
 
 
@@ -297,7 +312,7 @@ def test_symlink_unit_keeps_target(tmp_path, base):
     link = tmp_path / "cache" / "link"
     link.parent.mkdir()
     link.symlink_to(target)
-    assert remove(link, make_config(base)) is True
+    assert remove(link, make_config(base)).removed == (0,)
     assert not link.is_symlink()
     assert (target / "a" / "b" / "file").read_text() == "x"
 
@@ -306,7 +321,7 @@ def test_symlink_unit_in_place_keeps_target(tmp_path):
     target = make_tree(tmp_path / "target")
     link = tmp_path / "link"
     link.symlink_to(target)
-    assert remove(link, make_config()) is True
+    assert remove(link, make_config()).removed == (0,)
     assert not link.is_symlink()
     assert (target / "a" / "b" / "file").read_text() == "x"
 
@@ -343,7 +358,7 @@ def test_symlink_never_chmodded(tmp_path, base, monkeypatch):
     monkeypatch.setattr(os, "supports_follow_symlinks", {*os.supports_follow_symlinks, spy})
     monkeypatch.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, spy})
     try:
-        assert remove(unit, make_config(base)) is True
+        assert remove(unit, make_config(base)).removed == (0,)
         assert len(chmodded) >= 2 and not any(chmodded)
         assert stat.S_IMODE(outside.stat().st_mode) == 0o500
         assert stat.S_IMODE(secret.lstat().st_mode) == 0o000
@@ -391,7 +406,7 @@ def test_mount_at_symlink_target_is_not_in_the_unit(tmp_path, base, monkeypatch)
     link = tmp_path / "link"
     link.symlink_to(target)
     mounts(monkeypatch, tmp_path, target)
-    assert remove(link, make_config(base)) is True
+    assert remove(link, make_config(base)).removed == (0,)
     assert not link.is_symlink()
     assert target.exists()
 
@@ -427,13 +442,13 @@ def test_mount_appearing_inside_trash_entry_stops_delete(tmp_path, base, monkeyp
     assert len(purge(make_config(base))) == 1
 
 
-def test_mount_appearing_inside_unit_in_place_is_mount_in_unit(tmp_path, monkeypatch):
+def test_mount_appearing_inside_unit_in_place_stops_delete(tmp_path, monkeypatch):
     unit = make_mnt_unit(tmp_path)
     fake_mount_named_mnt(monkeypatch)
-    with pytest.raises(MountInUnit) as raised:
+    with pytest.raises(MountInTrash):
         remove(unit, make_config())
-    assert not isinstance(raised.value, Leftover)
-    assert (unit / "mnt" / "file").exists()
+    [sibling] = siblings(unit.parent)
+    assert (sibling / "mnt" / "file").exists()
 
 
 def test_purge_runs_mount_check(base, monkeypatch):
@@ -448,18 +463,20 @@ def test_purge_runs_mount_check(base, monkeypatch):
 # Failures and no-ops =====
 
 
-def test_vanished_unit_is_noop(tmp_path, base):
-    assert remove(tmp_path / "nothing", make_config(base)) is True
+def test_vanished_unit_changes_nothing(tmp_path, base):
+    with pytest.raises(Vanished):
+        remove(tmp_path / "nothing", make_config(base))
     assert not base.exists()
 
 
-def test_unit_vanishing_during_rename_is_noop(unit, base, monkeypatch):
+def test_unit_vanishing_during_rename_is_vanished(unit, base, monkeypatch):
     def vanish(src, dst):
         shutil.rmtree(src)
         raise FileNotFoundError(errno.ENOENT, "gone", str(src))
 
     monkeypatch.setattr(os, "rename", vanish)
-    assert remove(unit, make_config(base)) is True
+    with pytest.raises(Vanished):
+        remove(unit, make_config(base))
 
 
 def test_failed_rename_with_the_unit_still_there_is_an_error(unit, base, monkeypatch):
@@ -467,8 +484,9 @@ def test_failed_rename_with_the_unit_still_there_is_an_error(unit, base, monkeyp
         raise FileNotFoundError(errno.ENOENT, "no such directory", str(dst))
 
     monkeypatch.setattr(os, "rename", broken)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError) as raised:
         remove(unit, make_config(base))
+    assert not isinstance(raised.value, Vanished)
     assert unit.exists()
 
 
@@ -495,13 +513,6 @@ def test_undeletable_file_raises_leftover_and_purge_retries(unit, base, monkeypa
     monkeypatch.setattr(os, "unlink", real)
     assert purge(make_config(base)) == []
     assert entries(base) == []
-
-
-def test_in_place_failure_is_a_plain_oserror(unit, monkeypatch):
-    deny_unlink_of_file(monkeypatch)
-    with pytest.raises(OSError) as raised:
-        remove(unit, make_config())
-    assert not isinstance(raised.value, Leftover)
 
 
 def test_in_place_never_changes_the_mode_of_the_units_parent(unit):
@@ -542,7 +553,7 @@ def test_tree_deeper_than_path_max_is_removed(tmp_path, base, via):
     unit.parent.mkdir()
     make_deep_tree(unit)
     config = make_config(base) if via == "trash" else make_config()
-    assert remove(unit, config) is True
+    assert remove(unit, config).removed == (0,)
     assert not unit.exists()
     if via == "trash":
         assert entries(base) == []
@@ -564,13 +575,13 @@ def swapped_for_symlink(monkeypatch, victim: str, outside: Path):
 def test_directory_swapped_for_another_directory_is_not_entered(tmp_path, base, monkeypatch, via):
     outside = make_tree(tmp_path / "outside")
     unit = tmp_path / "cache" / "unit"
-    victim = make_tree(unit / "victim")
+    make_tree(unit / "victim")
     swapped_for_symlink(monkeypatch, "victim", outside)  # lstat describes another directory
     config = make_config(base) if via == "trash" else make_config()
-    with pytest.raises(Leftover if via == "trash" else OSError):
+    with pytest.raises(Leftover):
         remove(unit, config)
-    remaining = victim if via == "in place" else entries(base)[0] / "victim"
-    assert (remaining / "a" / "b" / "file").read_text() == "x"
+    [moved] = entries(base) if via == "trash" else siblings(unit.parent)
+    assert (moved / "victim" / "a" / "b" / "file").read_text() == "x"
     assert (outside / "a" / "b" / "file").read_text() == "x"
 
 
@@ -582,7 +593,7 @@ def test_directory_swapped_for_symlink_never_deletes_outside(tmp_path, base, mon
     (unit / "victim").symlink_to(outside)
     swapped_for_symlink(monkeypatch, "victim", outside)
     config = make_config(base) if via == "trash" else make_config()
-    with pytest.raises(Leftover if via == "trash" else OSError):
+    with pytest.raises(Leftover):
         remove(unit, config)
     assert (outside / "a" / "b" / "file").read_text() == "x"
     assert (outside / "top").read_text() == "y"
@@ -605,18 +616,6 @@ def test_symlink_unit_whose_rename_is_denied_never_chmods_the_target(tmp_path, b
     monkeypatch.setattr(os, "chmod", forbidden)
     with pytest.raises(PermissionError):
         remove(link, make_config(base))
-    assert stat.S_IMODE(target.stat().st_mode) == 0o500
-
-
-def test_chmod_of_a_symlink_unit_is_skipped_without_lchmod(tmp_path, base, monkeypatch):
-    """Without lchmod, the unit is checked again before the chmod."""
-    target = make_tree(tmp_path / "target")
-    target.chmod(0o500)
-    link = tmp_path / "cache" / "link"
-    link.parent.mkdir()
-    link.symlink_to(target)
-    monkeypatch.setattr(os, "supports_follow_symlinks", set())
-    trash._chmod_unit(link, 0o777)
     assert stat.S_IMODE(target.stat().st_mode) == 0o500
 
 
@@ -648,16 +647,14 @@ def test_a_failed_grant_is_a_failure_even_for_enoent(tmp_path, base, monkeypatch
 
     monkeypatch.setattr(_posix, grant, vanished)
     config = make_config(base) if via == "trash" else make_config()
-    with pytest.raises(Leftover if via == "trash" else OSError) as raised:
+    with pytest.raises(Leftover) as raised:
         remove(unit, config)
     assert raised.value.errno == errno.ENOENT  # the grant error, not a later ENOTEMPTY
-    if via == "in place":
-        assert unit.exists()
 
 
 def test_parent_with_search_permission_only_is_enough_in_place(unit):
     unit.parent.chmod(0o333)
-    assert remove(unit, make_config()) is True
+    assert remove(unit, make_config()).removed == (0,)
     unit.parent.chmod(0o700)
     assert not unit.exists()
 
@@ -666,7 +663,7 @@ def test_trash_dir_with_search_permission_only_is_enough(unit, base):
     subdir = base / ".housekeeping-trash"
     subdir.mkdir(parents=True)
     subdir.chmod(0o300)
-    assert remove(unit, make_config(base)) is True
+    assert remove(unit, make_config(base)).removed == (0,)
     subdir.chmod(0o700)
     assert not unit.exists()
     assert entries(base) == []
@@ -677,12 +674,14 @@ def test_mount_at_the_top_in_place_is_caught_by_lstat(unit, monkeypatch):
 
     def fake(path, *args, **kwargs):
         result = real(path, *args, **kwargs)
-        return with_device(result) if os.path.basename(path) == "unit" else result
+        is_sibling = os.path.basename(path).startswith(".housekeeping-trash-")
+        return with_device(result) if is_sibling else result
 
     monkeypatch.setattr(os, "lstat", fake)
-    with pytest.raises(MountInUnit):
+    with pytest.raises(MountInTrash):
         remove(unit, make_config())
-    assert (unit / "a" / "b" / "file").exists()
+    [sibling] = siblings(unit.parent)
+    assert (sibling / "a" / "b" / "file").exists()
 
 
 def test_mount_at_the_top_in_place_is_caught_by_fstat(unit, monkeypatch):
@@ -694,9 +693,10 @@ def test_mount_at_the_top_in_place_is_caught_by_fstat(unit, monkeypatch):
         return with_device(result) if result.st_ino == inode else result
 
     monkeypatch.setattr(os, "fstat", fake)
-    with pytest.raises(OSError, match="was replaced"):
+    with pytest.raises(Leftover, match="was replaced"):
         remove(unit, make_config())
-    assert (unit / "a" / "b" / "file").exists()
+    [sibling] = siblings(unit.parent)
+    assert (sibling / "a" / "b" / "file").exists()
 
 
 def test_root_fd_is_closed_when_fstat_of_the_root_fails(unit, monkeypatch):
@@ -712,7 +712,7 @@ def test_root_fd_is_closed_when_fstat_of_the_root_fails(unit, monkeypatch):
 
     monkeypatch.setattr(os, "fstat", fake)
     with pytest.raises(OSError, match="fstat failed"):
-        trash._delete(unit, in_trash=False)
+        trash._delete(unit, grantable=False)
     assert len(os.listdir("/dev/fd")) == before
     assert (unit / "a" / "b" / "file").exists()
 
@@ -775,3 +775,335 @@ def test_purge_reports_an_unreadable_trash_dir(base):
     finally:
         trash_dir.chmod(0o755)
     assert len(errors) == 1
+
+
+# Units of several members =====
+
+
+@pytest.fixture
+def three(tmp_path):
+    """Three members, each a tree in a parent of its own."""
+    return tuple(make_tree(tmp_path / name / "unit") for name in ("one", "two", "three"))
+
+
+def is_whole(unit: Path) -> bool:
+    return (unit / "a" / "b" / "file").read_text() == "x" and (unit / "top").read_text() == "y"
+
+
+def refuse(monkeypatch, member: Path, error: OSError, before=lambda: None) -> None:
+    """The move of `member` fails with `error`, right after `before` ran."""
+    real = platform.move
+
+    def move(src, dst):
+        if src == member:
+            before()
+            raise error
+        return real(src, dst)
+
+    monkeypatch.setattr(platform, "move", move)
+
+
+@pytest.mark.parametrize("via", ["trash", "in place"])
+def test_every_member_moves_before_any_is_deleted(three, base, monkeypatch, via):
+    present = []
+    real = trash._delete
+
+    def spy(path, **kwargs):
+        present.append([member.exists() for member in three])
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(trash, "_delete", spy)
+    outcome = remove(Group(three), make_config(base) if via == "trash" else make_config())
+    assert outcome.removed == (0, 1, 2) and not outcome.kept
+    assert present == [[False] * 3] * 3
+    assert [siblings(member.parent) for member in three] == [[]] * 3 and journal() == []
+
+
+@pytest.mark.parametrize("via", ["trash", "in place"])
+def test_group_rolls_back_when_second_member_fails(three, base, via):
+    first, second, _ = three
+    first.chmod(0o555)  # the move needs write access, and the member returns with its own mode
+    second.parent.chmod(0o500)
+    with pytest.raises(PermissionError):
+        remove(Group(three), make_config(base) if via == "trash" else make_config())
+    assert all(is_whole(member) for member in three)
+    assert stat.S_IMODE(first.stat().st_mode) == 0o555
+    assert siblings(first.parent) == [] and journal() == []
+    if via == "trash":
+        assert entries(base) == []
+
+
+def test_refused_member_rolls_back_the_group(three, base, monkeypatch):
+    refuse(monkeypatch, three[2], InUse(errno.EBUSY, "in use"))
+    with pytest.raises(InUse):
+        remove(Group(three), make_config(base))
+    assert all(is_whole(member) for member in three)
+
+
+def test_member_that_vanished_is_skipped(three, base):
+    shutil.rmtree(three[1])
+    assert remove(Group(three), make_config(base)).removed == (0, 2)
+    assert not three[0].exists() and not three[2].exists()
+
+
+def test_group_of_vanished_members_is_vanished(tmp_path, base):
+    with pytest.raises(Vanished):
+        remove(Group((tmp_path / "x", tmp_path / "y")), make_config(base))
+
+
+def test_mount_in_a_later_member_moves_nothing(three, base, monkeypatch):
+    mounts(monkeypatch, three[2] / "a")
+    with pytest.raises(MountInUnit):
+        remove(Group(three), make_config(base))
+    assert all(is_whole(member) for member in three) and not base.exists()
+
+
+def test_group_is_kept_whole_when_one_member_has_no_trash_dir(three, base, monkeypatch):
+    real = os.rename
+
+    def fake(src, dst):
+        if Path(src) == three[1]:
+            raise OSError(errno.EXDEV, "cross-device", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "rename", fake)
+    outcome = remove(Group(three), make_config(base), in_place=False)
+    assert outcome.kept and outcome.removed == ()
+    assert all(is_whole(member) for member in three)
+
+
+def test_trash_dir_inside_another_member_is_skipped(three, tmp_path):
+    inside, outside = three[1] / "trash", tmp_path / "outside"
+    assert remove(Group(three), make_config(inside, outside)).removed == (0, 1, 2)
+    assert not any(member.exists() for member in three) and entries(outside) == []
+
+
+def test_leftover_in_one_member_does_not_stop_the_others(three, base, monkeypatch):
+    (three[0] / "stuck").write_text("x")
+    (three[2] / "stuck").write_text("x")
+    real = os.unlink
+
+    def deny(path, *args, **kwargs):
+        if os.path.basename(path) == "stuck":
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", deny)
+    with pytest.raises(Leftover) as raised:
+        remove(Group(three), make_config(base))
+    assert raised.value.removed == (0, 1, 2) and len(raised.value.others) == 1
+    assert not any(member.exists() for member in three)
+    assert [(entry / "stuck").exists() for entry in entries(base)] == [True, True]
+
+
+@pytest.mark.parametrize("via", ["trash", "in place"])
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_rollback_never_replaces_what_the_tool_recreated(tmp_path, base, monkeypatch, kind, via):
+    first, second = tmp_path / "one" / "unit", make_tree(tmp_path / "two" / "unit")
+    first.parent.mkdir()
+
+    def make(text):
+        if kind == "file":
+            first.write_text(text)
+        else:
+            first.symlink_to(text)
+
+    make("old")
+    refused = PermissionError(errno.EACCES, "denied")
+    refuse(monkeypatch, second, refused, before=lambda: make("new"))
+    with pytest.raises(Leftover) as raised:
+        remove(Group((first, second)), make_config(base) if via == "trash" else make_config())
+    assert raised.value.removed == (0,) and raised.value.others == (refused,)
+    assert (first.read_text() if kind == "file" else os.readlink(first)) == "new"
+    assert is_whole(second)
+    assert siblings(first.parent) == [] and journal() == []
+    if via == "trash":
+        assert entries(base) == []
+
+
+def test_rollback_ends_at_the_first_member_that_cannot_go_back(tmp_path, base, monkeypatch):
+    members = [make_tree(tmp_path / name / "unit") for name in ("1", "2", "3", "4")]
+
+    def recreate():
+        members[1].mkdir()
+        (members[1] / "new").write_text("new")
+
+    refuse(monkeypatch, members[3], InUse(errno.EBUSY, "in use"), before=recreate)
+    with pytest.raises(Leftover) as raised:
+        remove(Group(tuple(members)), make_config(base))
+    assert raised.value.removed == (0, 1)
+    assert not members[0].exists()  # deleted, not restored
+    assert [path.name for path in members[1].iterdir()] == ["new"]
+    assert is_whole(members[2]) and is_whole(members[3])
+    assert entries(base) == []
+
+
+# Siblings and the journal =====
+
+
+def test_in_place_unit_goes_through_sibling(unit, base, monkeypatch, capsys):
+    base.mkdir()
+    other_device(monkeypatch, base)
+    seen = []
+    real = trash._delete
+
+    def spy(path, **kwargs):
+        [entry] = journal()
+        seen.append((path, is_whole(path), unit.exists(), entry.name, entry.read_bytes()))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(trash, "_delete", spy)
+    assert remove(unit, make_config(base)).removed == (0,)
+    [(path, whole, unit_existed, hex16, data)] = seen
+    assert path == unit.parent / f".housekeeping-trash-{hex16}" and len(hex16) == 16
+    assert whole and not unit_existed
+    assert data == b"%s\0%d\0" % (os.fsencode(path), unit.parent.stat().st_ino)
+    assert siblings(unit.parent) == [] and journal() == []
+    assert "deleted in place: no trash dir on " in capsys.readouterr().err
+
+
+def leave_sibling(unit: Path, monkeypatch, taken=()) -> tuple[Path, Path]:
+    """A delete that fails. Return the sibling and its journal entry, not one in `taken`."""
+    with monkeypatch.context() as patch:
+        deny_unlink_of_file(patch)
+        with pytest.raises(Leftover):
+            remove(unit, make_config())
+    [sibling] = siblings(unit.parent)
+    [entry] = [entry for entry in journal() if entry not in taken]
+    assert not unit.exists() and sibling.name.endswith(entry.name)
+    return sibling, entry
+
+
+def test_purge_finishes_journalled_sibling(unit, monkeypatch):
+    leave_sibling(unit, monkeypatch)
+    assert purge(make_config()) == []
+    assert siblings(unit.parent) == [] and journal() == []
+
+
+def test_purge_that_fails_keeps_sibling_and_entry(unit, monkeypatch):
+    sibling, entry = leave_sibling(unit, monkeypatch)
+    with monkeypatch.context() as patch:
+        deny_unlink_of_file(patch)
+        assert len(purge(make_config())) == 1
+    mounts(monkeypatch, sibling / "a")
+    assert len(purge(make_config())) == 1
+    assert sibling.exists() and entry.exists()
+
+
+def test_purge_skips_locked_journal_entry(unit, monkeypatch):
+    sibling, entry = leave_sibling(unit, monkeypatch)
+    with platform.try_lock(entry, create=False) as held:
+        assert held
+        assert purge(make_config()) == []
+        assert sibling.exists() and entry.exists()
+    assert purge(make_config()) == []
+    assert not sibling.exists() and not entry.exists()
+
+
+def before_first_lock(monkeypatch, act) -> None:
+    """Run act(path) right before the first try_lock takes `path`."""
+    real = platform.try_lock
+    todo = [act]
+
+    def try_lock(path, **kwargs):
+        if todo:
+            todo.pop()(path)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(platform, "try_lock", try_lock)
+
+
+def test_writer_starts_again_when_purge_took_its_entry(unit, monkeypatch):
+    taken = []
+
+    def take(entry):
+        assert purge(make_config()) == []
+        assert not entry.exists()
+        taken.append(entry)
+
+    before_first_lock(monkeypatch, take)
+    sibling, entry = leave_sibling(unit, monkeypatch)
+    assert len(taken) == 1 and entry != taken[0]
+    assert purge(make_config()) == []
+    assert not sibling.exists() and journal() == []
+
+
+def test_writer_starts_again_when_purge_holds_its_entry(unit, monkeypatch):
+    held = ExitStack()
+    real = platform.try_lock
+    taken = []
+
+    def hold(entry):
+        assert held.enter_context(real(entry, create=False))
+        taken.append(entry)
+
+    before_first_lock(monkeypatch, hold)
+    with held:
+        _, entry = leave_sibling(unit, monkeypatch, taken)
+        assert entry != taken[0]
+
+
+def test_purge_keeps_an_entry_that_was_completed_after_its_read(unit, monkeypatch):
+    sibling, entry = leave_sibling(unit, monkeypatch)
+    data = entry.read_bytes()
+    entry.write_bytes(data[:10])  # purge reads it while its writer is still writing
+    before_first_lock(monkeypatch, lambda path: path.write_bytes(data))
+    assert purge(make_config()) == []
+    assert sibling.exists() and entry.exists()
+    assert purge(make_config()) == []
+    assert not sibling.exists() and not entry.exists()
+
+
+def test_purge_keeps_entry_while_parent_is_missing_or_another_directory(unit, monkeypatch):
+    parent, away = unit.parent, unit.parent.with_name("away")
+    _, entry = leave_sibling(unit, monkeypatch)
+    parent.rename(away)
+    assert purge(make_config()) == [] and entry.exists()
+    parent.mkdir()
+    assert purge(make_config()) == [] and entry.exists()
+    parent.rmdir()
+    away.rename(parent)
+    assert purge(make_config()) == []
+    assert siblings(parent) == [] and not entry.exists()
+
+
+def test_purge_drops_the_entry_of_a_unit_that_never_moved(unit, monkeypatch):
+    sibling, entry = leave_sibling(unit, monkeypatch)
+    sibling.rename(unit)  # as after a crash between the entry and the rename
+    assert purge(make_config()) == []
+    assert unit.exists() and not entry.exists()
+
+
+@pytest.mark.parametrize("data", [b"", b"/some/path", b"/some/path\x0012", b"\0\0\0\0"])
+def test_purge_unlinks_incomplete_entry(data):
+    directory = state_dir() / "trash-journal"
+    directory.mkdir(parents=True)
+    (directory / HEX16).write_bytes(data)
+    assert purge(make_config()) == []
+    assert journal() == []
+
+
+def test_purge_never_deletes_a_path_that_is_not_the_sibling_of_its_entry(unit):
+    directory = state_dir() / "trash-journal"
+    directory.mkdir(parents=True)
+    data = b"%s\0%d\0" % (os.fsencode(unit), unit.parent.stat().st_ino)
+    (directory / HEX16).write_bytes(data)
+    assert purge(make_config()) == []
+    assert is_whole(unit)
+
+
+@pytest.mark.linux
+def test_journal_holds_a_path_with_newline_and_undecodable_bytes(tmp_path, monkeypatch):
+    unit = make_tree(tmp_path / os.fsdecode(b"new\nline \xff") / "unit")
+    sibling, _ = leave_sibling(unit, monkeypatch)
+    assert sibling.parent == unit.parent
+    assert purge(make_config()) == []
+    assert siblings(unit.parent) == [] and journal() == []
+
+
+def test_unit_stays_when_the_journal_cannot_be_written(unit):
+    state_dir().mkdir(parents=True)
+    (state_dir() / "trash-journal").write_text("in the way")
+    with pytest.raises(OSError):
+        remove(unit, make_config())
+    assert is_whole(unit) and siblings(unit.parent) == []

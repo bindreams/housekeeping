@@ -12,7 +12,12 @@ A chore can delete a cache one day too early or one day too late.
 - The first-sighting rule: a unit that a chore sees for the first time counts as used now.
 - A chore moves a deleted unit to a trash directory on the file system of the unit. Then the chore deletes it there at once.
 - When no trash directory is on that file system, a chore deletes the unit in place. Some chores keep the unit instead.
-- The runner purges leftovers from the trash directories at the start of each run.
+  To delete in place, the chore first renames the unit to `.housekeeping-trash-<16 hex digits>` in the same directory. So a tool never sees half a unit.
+- A unit can have several paths. The chore deletes none of them before it has moved all of them.
+  When one path cannot move, the chore moves the others back, keeps the unit and reports an error.
+  When a tool used a path again in the meantime, the chore keeps the new file, deletes the old one, and logs the unit as `(partial)`.
+- The runner purges leftovers at the start of each run: the entries of the trash directories, and each renamed unit that a chore did not finish.
+  The files in `${XDG_STATE_HOME:-~/.local/state}/housekeeping/trash-journal` list the renamed units. When the volume of a renamed unit is not mounted, the runner tries again in the next run.
 - A root is a cache directory that a chore takes from its `root` key or from the default rule of the tool, before any subdirectory.
 - A chore follows a symlink at a root. It resolves the root once, and logs the debug line `<root> resolves to <target>`. All other rules apply below the resolved path.
 - A chore does not follow a symlink below a root. It skips it and logs one warning for each run. A symlink that is a unit is removed as a link.
@@ -188,7 +193,7 @@ housekeeping run [--dry-run] [--chore NAME]
 
 - `--dry-run` is described in the next section.
 - `--chore NAME` runs only the chore `NAME`. `NAME` is the file name of the chore without `.py`.
-  The runner still purges the trash directories and prunes the private uv cache.
+  The runner still purges the leftovers and prunes the private uv cache.
   When no chore has this name, the run exits 1.
 - Each chore has a time limit of 7200 seconds. The prune of the private uv cache has the same limit.
   Set `HOUSEKEEPING_CHORE_TIMEOUT` to a number of seconds above zero to change the limit.
@@ -392,7 +397,7 @@ The release commit and D differ only in the pin lines.
   The chore runs `rustup` only when `toolchains` has an entry that it can remove.
   When rustup reports no default toolchain, no toolchain is kept for that reason.
   When `rustup default` fails in another way, or names a toolchain without a directory, the chore deletes nothing and reports an error.
-- When no trash directory is on the file system of the toolchain, the chore keeps the toolchain. A delete in place can leave a half toolchain.
+- When no trash directory is on the file system of the toolchain, the chore keeps the toolchain. After a failed delete in place, rustup would list the renamed directory as a toolchain.
   The chore has already deleted its hash file. rustup handles a toolchain without a hash file.
 - The chore follows a symlink at `root`. It skips a symlink at `toolchains` or `update-hashes`, and logs a warning.
   With a symlinked `update-hashes`, it keeps every toolchain.

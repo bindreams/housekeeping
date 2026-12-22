@@ -20,9 +20,9 @@ from housekeeping.errors import Errors
 from housekeeping.evidence import last_used, look
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
 from housekeeping.mode import dry_run
-from housekeeping.platform import try_lock
+from housekeeping.platform import InUse, try_lock
 from housekeeping.state import State
-from housekeeping.trash import Leftover
+from housekeeping.trash import Leftover, Vanished
 from housekeeping.units import Unit, key, members
 
 
@@ -325,72 +325,35 @@ class _Reap:
         if self.dry:
             self.tell(f"would delete {_named(name, size)}")
             return True, size
+        removed: tuple[int, ...] | None = None  # None: the unit counts as whole
         try:
-            result = self.delete(unit) if self.delete else self.trash_all(unit, plan)
-        except _Vanished:
+            if self.delete:
+                result = self.delete(unit)
+            else:
+                removed = trash.remove(unit, self.ctx.config).removed
+                result = True
+        except InUse:
+            self.mark_in_use(unit)
+            return False, None
+        except Vanished:
             log.debug(f"{name} vanished, so it is skipped")
             return False, None
-        except Leftover as error:
-            self.fail(unit, error)  # the unit is gone from its path; purge finishes the rest
-            result = True
+        except Leftover as error:  # members left their paths; purge finishes the rest
+            for each in (error, *error.others):
+                self.fail(unit, each)
+            removed, result = error.removed, True
         except OSError as error:
             self.fail(unit, error)
             return False, None
-        if isinstance(result, _Partial):
-            self.ctx.deleted += 1
-            self.tell(f"deleted {_named(name, result.size, partial=True)}")
-            return True, result.size
-        if result is True:
-            self.ctx.deleted += 1
-            self.tell(f"deleted {_named(name, size)}")
-            return True, size
-        self.tell(f"kept {name}: {result or 'not deleted'}")
-        return False, None
-
-    def trash_all(self, unit: Unit, plan: "_Plan") -> "bool | _Partial":
-        """Remove each member in order, after a mount check of all of them.
-
-        The unit counts as deleted once a member is gone. Every error is reported.
-        A member that vanished or failed makes the result partial, with the removed size
-        if the plan has member sizes.
-        """
-        paths = members(unit)
-        for path in paths:
-            trash.check_mounts(path)
-        errors: list[OSError] = []
-        removed: list[int] = []
-        partial = False
-        for index, path in enumerate(paths):
-            try:
-                platform.lstat(path)
-            except FileNotFoundError:
-                partial = True
-                continue
-            except OSError as error:
-                errors.append(error)
-                partial = True
-                continue
-            try:
-                trash.remove(path, self.ctx.config)
-            except Leftover as error:  # the member left its path; purge finishes the rest
-                errors.append(error)
-            except OSError as error:
-                errors.append(error)
-                partial = True
-                continue
-            removed.append(index)
-        if not removed:
-            if not errors:
-                raise _Vanished
-            for error in errors[1:]:
-                self.fail(unit, error)
-            raise errors[0]
-        for error in errors:
-            self.fail(unit, error)
-        if not partial:
-            return True
-        parts = plan.parts
-        return _Partial(None if parts is None else sum(parts[i] for i in removed))
+        if result is not True:
+            self.tell(f"kept {name}: {result or 'not deleted'}")
+            return False, None
+        partial = removed is not None and len(removed) < len(members(unit))
+        if partial:
+            size = None if plan.parts is None else sum(plan.parts[i] for i in removed)
+        self.ctx.deleted += 1
+        self.tell(f"deleted {_named(name, size, partial=partial)}")
+        return True, size
 
 
 def _present(paths: tuple[Path, ...]) -> tuple[Path, ...]:
@@ -409,17 +372,6 @@ def _named(name: str, size: int | None, *, partial: bool = False) -> str:
     if size is None:
         return f"{name} (partial)" if partial else name
     return f"{name} ({humanfriendly.format_size(size, binary=True)})"
-
-
-class _Vanished(Exception):
-    """No member of the unit existed when its delete began."""
-
-
-@dataclass
-class _Partial:
-    """Some members are removed and some are not. `size` is what the removed ones freed, if known."""
-
-    size: int | None
 
 
 @dataclass

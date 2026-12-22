@@ -203,6 +203,78 @@ def test_chmod_by_name_without_lchmod_skips_symlinks_and_fails_closed(tmp_path, 
         target.chmod(0o700)
 
 
+def test_chmod_by_path_without_lchmod_skips_a_symlink(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir(mode=0o500)
+    (tmp_path / "link").symlink_to(target)
+    monkeypatch.setattr(os, "supports_follow_symlinks", set())
+    _posix._chmod_nofollow(tmp_path / "link", 0o777)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o500
+
+
+# Moves =====
+
+
+def test_move_keeps_the_mode_of_a_readonly_directory(locked, tmp_path):
+    (tmp_path / "other").mkdir()
+    moved = tmp_path / "other" / "moved"
+    platform.move(locked, moved)
+    assert not locked.exists() and (moved / "f").read_text() == "x"
+    assert stat.S_IMODE(moved.stat().st_mode) == 0o500
+    platform.move_back(moved, locked)  # the fixture restores the mode at this path
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+@pytest.mark.parametrize("recreated", ["file", "symlink", "directory"])
+def test_move_back_never_replaces(tmp_path, kind, recreated):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+
+    def make(path, what, text):
+        if what == "file":
+            path.write_text(text)
+        elif what == "symlink":
+            path.symlink_to(text)
+        else:
+            path.mkdir()
+
+    make(src, kind, "old")
+    make(dst, recreated, "new")
+    before = os.lstat(dst).st_ino
+    with pytest.raises(FileExistsError):
+        platform.move_back(src, dst)
+    assert os.lstat(dst).st_ino == before and os.path.lexists(src)
+
+
+def test_move_back_of_a_directory_keeps_a_recreated_file_and_a_filled_directory(tmp_path):
+    src = tmp_path / "src"
+    (src / "old").mkdir(parents=True)
+    (tmp_path / "file").write_text("new")
+    (tmp_path / "filled" / "new").mkdir(parents=True)
+    for name in ("file", "filled"):
+        with pytest.raises(OSError):
+            platform.move_back(src, tmp_path / name)
+    assert (tmp_path / "file").read_text() == "new"
+    assert (tmp_path / "filled" / "new").exists() and (src / "old").exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink", "directory"])
+def test_move_back_restores(tmp_path, kind):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    if kind == "file":
+        src.write_text("x")
+    elif kind == "symlink":
+        src.symlink_to("missing")
+    else:
+        src.mkdir()
+    before = os.lstat(src)
+    platform.move_back(src, dst)
+    after = os.lstat(dst)
+    assert (after.st_ino, after.st_mode, after.st_nlink) == (
+        before.st_ino, before.st_mode, before.st_nlink,
+    )  # fmt: skip
+    assert not os.path.lexists(src)
+
+
 # atime =====
 
 

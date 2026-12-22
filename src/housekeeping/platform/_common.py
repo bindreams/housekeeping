@@ -23,6 +23,10 @@ class GrantFailed(OSError):
     """The permission fix before a retry failed. Not FileNotFoundError: the entry is still there."""
 
 
+class InUse(OSError):
+    """The platform refused to move something because a process uses it."""
+
+
 class Dir(Protocol):
     """An open directory. Its entries are reached relative to it, never through a swapped path."""
 
