@@ -176,7 +176,14 @@ FAILING_STAT = textwrap.dedent(
             return (Entry(entry) for entry in self.scan)
 
 
-    os.scandir = lambda path=".": Scan(real(path))
+
+    def scandir(path="."):
+        if str(path) == failing:
+            raise PermissionError(13, "Permission denied", failing)
+        return Scan(real(path))
+
+
+    os.scandir = scandir
     """
 )
 
@@ -201,22 +208,18 @@ def test_an_entry_that_cannot_be_read_keeps_the_whole_store(home, root, now, tmp
     assert all((root / name).exists() for name in PARTS)
 
 
-@pytest.mark.parametrize("part", [pytest.param(None, marks=pytest.mark.posix), *PARTS])
+@pytest.mark.parametrize("part", [None, *PARTS])
 def test_an_entry_or_root_that_was_reported_earlier_still_keeps_the_whole_store(
     home, root, now, tmp_path, monkeypatch, capsys, part
 ):
     """The earlier report must not hide the failed read from the keep-whole decision."""
     store(root)
     failing = root if part is None else root / part
-    if part is None:
-        root.chmod(0o300)  # no read permission: the listing fails
-    else:
-        real = os.scandir
-        monkeypatch.setattr(os, "scandir", real)  # restores it after the test
-        monkeypatch.setenv("DIFFOCI_TEST_FAILING_ENTRY", str(failing))
-        inject = tmp_path / "inject.py"
-        inject.write_text(FAILING_STAT)
-        runpy.run_path(str(inject))  # replaces os.scandir
+    monkeypatch.setattr(os, "scandir", os.scandir)  # restores it after the test
+    monkeypatch.setenv("DIFFOCI_TEST_FAILING_ENTRY", str(failing))
+    inject = tmp_path / "inject.py"
+    inject.write_text(FAILING_STAT)
+    runpy.run_path(str(inject))  # replaces os.scandir
     monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
     monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", str(root))
     monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * 86400))
@@ -237,11 +240,8 @@ def test_an_entry_or_root_that_was_reported_earlier_still_keeps_the_whole_store(
     monkeypatch.setattr(module, "Context", SimpleNamespace(start=start))
 
     monkeypatch.setattr(module, "children", children)
-    try:
-        with pytest.raises(SystemExit) as stop:
-            module.main()
-    finally:
-        root.chmod(0o755)
+    with pytest.raises(SystemExit) as stop:
+        module.main()
     err = capsys.readouterr().err
     assert stop.value.code == 1
     assert err.count("keeps the whole store") == 1, err

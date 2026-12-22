@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from conftest import ENDING_SIGNALS, WINDOWS, hold_lock, program
+from conftest import ENDING_SIGNALS, WINDOWS, hold_lock, program, unlistable
 
 from housekeeping import cli
 from housekeeping.config import cache_dir, config_dir, state_dir
@@ -696,6 +696,7 @@ def test_real_uv_runs_chore(tmp_path, monkeypatch):
     sha = subprocess.run(
         ["git", "-C", str(clone), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))  # the user's uv cache
     marker = tmp_path / "marker"
     chore(
         "real.py",
@@ -708,7 +709,7 @@ def test_real_uv_runs_chore(tmp_path, monkeypatch):
             '# requires-python = ">=3.12"\n'
             '# dependencies = ["housekeeping"]\n'
             "# [tool.uv.sources]\n"
-            f'# housekeeping = {{ git = "file://{clone}", rev = "{sha}" }}\n'
+            f'# housekeeping = {{ git = "{clone.as_uri()}", rev = "{sha}" }}\n'
             "# ///\n"
         ),
     )
@@ -880,15 +881,11 @@ def test_run_lock_that_is_a_directory_exits_1_without_chores(env, monkeypatch, c
     assert not order.exists()
 
 
-@pytest.mark.posix
 def test_unreadable_chores_dir_exits_1(env, capfd):
     chore("a.py", "")
     directory = config_dir() / "chores"
-    directory.chmod(0)
-    try:
+    with unlistable(directory):
         assert cli.main(["run"]) == 1
-    finally:
-        directory.chmod(0o700)
     assert f"cannot list {directory}" in log_text()
     assert "ERROR" in log_text()
 

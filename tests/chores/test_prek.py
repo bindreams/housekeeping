@@ -90,6 +90,7 @@ def project(home, tmp_path):
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 def test_prek_cache_reaped_and_prek_recovers(home, tmp_path, project, now):
     env, work = project
     root = Path(env["PREK_HOME"])
@@ -128,6 +129,7 @@ def links_into_archives(root):
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 def test_prek_symlink_mode_hook_venv_keeps_its_archive(home, tmp_path, now):
     """With UV_LINK_MODE=symlink the hook venv links into its archive, so the archive stays."""
     env, work = python_project(home, tmp_path, "symlink")
@@ -153,6 +155,7 @@ def test_prek_symlink_mode_hook_venv_keeps_its_archive(home, tmp_path, now):
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 def test_prek_default_link_mode_archive_goes_after_14_days(home, tmp_path, now):
     """Without symlinks, no venv points into an archive. The archive goes by its age."""
     env, work = python_project(home, tmp_path, None)
@@ -183,6 +186,7 @@ def pointer_files(root):
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 @pytest.mark.parametrize("link_mode", [None, "symlink"], ids=["default", "symlink"])
 def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
     home, tmp_path, link_mode
@@ -205,6 +209,7 @@ def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 def test_prek_pointer_keeps_its_archive_and_prek_recovers(home, tmp_path, now):
     """The pointer is in use, so the archive stays past 14 days. A new hook venv needs it."""
     env, work = python_project(home, tmp_path, None)
@@ -252,6 +257,7 @@ def test_prek_waits_while_the_chore_holds_the_cache_lock(home, tmp_path):
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
     """prek holds a shared flock on `<cache>/.lock` while it runs, and the chore's exclusive
     flock of the same file finds it busy."""
@@ -268,6 +274,7 @@ def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
 
 
 @pytest.mark.prek
+@pytest.mark.posix
 def test_prek_dry_run_changes_nothing(home, tmp_path, now):
     """No file below the cache, the fake home or the tool directories changes in a dry run.
 

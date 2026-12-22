@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, run_chore, simulate_now
+from conftest import CHORES, home_env, run_chore, simulate_now
 from hookfixtures import put, snapshot, without
 
 from housekeeping.errors import Errors
@@ -261,6 +261,7 @@ def real_cargo():
 
 
 @pytest.mark.cargo
+@pytest.mark.posix
 def test_cargo_chore_dry_run_real(home, tmp_path, now):
     """The chore runs the real cargo with a private CARGO_HOME and RUSTUP_HOME and no network."""
     exe = real_cargo()
@@ -269,6 +270,7 @@ def test_cargo_chore_dry_run_real(home, tmp_path, now):
         cargo_home, "registry", "cache", "index.crates.io-0000000000000000", "foo-1.0.0.crate"
     )
     env = {
+        **home_env(home),
         "CARGO_HOME": str(cargo_home),
         "RUSTUP_HOME": str(tmp_path / "rustup-home"),
         "CARGO_NET_OFFLINE": "true",

@@ -2,6 +2,7 @@ import errno
 import io
 import os
 import signal
+import stat
 import subprocess
 import sys
 import zipfile
@@ -105,36 +106,58 @@ def long_path(path):
 
 
 def set_times(path, *times, **ns):
-    """os.utime that never follows a symlink. Python has no such call on Windows."""
+    """os.utime that never follows a link. Python has no such call on Windows."""
     if not WINDOWS:
         os.utime(path, *times, **ns, follow_symlinks=False)
-    elif os.path.islink(path):
-        _set_link_times(path, ns["ns"] if ns else [int(time * 10**9) for time in times[0]])
-    else:
-        os.utime(path, *times, **ns)
+        return
+    values = ns["ns"] if ns else [int(time * 10**9) for time in times[0]]
+    ticks = [value // 100 + 116444736000000000 for value in values]  # 100 ns units since 1601
+    atime, mtime = (wintypes.FILETIME(t & 0xFFFFFFFF, t >> 32) for t in ticks)
+    write_attributes, the_link_itself = 0x100, 0x00200000  # OPEN_REPARSE_POINT
+    with _windows_handle(path, write_attributes, flags=the_link_itself) as (kernel32, handle):
+        kernel32.SetFileTime.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 3]
+        if not kernel32.SetFileTime(handle, None, ctypes.byref(atime), ctypes.byref(mtime)):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _set_link_times(path, ns):
+@contextmanager
+def unlistable(path, mode=0):
+    """Make a read of the directory `path` raise PermissionError, until the block ends.
+
+    POSIX gives it `mode`. Windows holds a handle that shares nothing: lstat still works, a
+    listing, a rename and a delete do not.
+    """
+    if WINDOWS:
+        list_directory = 0x1
+        with _windows_handle(path, list_directory, share=0):
+            yield
+        return
+    before = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, mode)
+    try:
+        yield
+    finally:
+        os.chmod(path, before)
+
+
+@contextmanager
+def _windows_handle(path, access, *, share=0x7, flags=0):
+    """Hold a handle on a file or a directory. Yield kernel32 and the handle."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.restype = wintypes.HANDLE
     kernel32.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
     ]  # fmt: skip
-    kernel32.SetFileTime.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 3]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    write_attributes, share_all, open_existing = 0x100, 0x7, 3
-    the_link_itself = 0x02000000 | 0x00200000  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    open_existing, backup_semantics = 3, 0x02000000  # the latter opens a directory
     handle = kernel32.CreateFileW(
-        str(path), write_attributes, share_all, None, open_existing, the_link_itself, None
+        str(path), access, share, None, open_existing, backup_semantics | flags, None
     )
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        ticks = [time // 100 + 116444736000000000 for time in ns]  # 100 ns units since 1601
-        atime, mtime = (wintypes.FILETIME(t & 0xFFFFFFFF, t >> 32) for t in ticks)
-        if not kernel32.SetFileTime(handle, None, ctypes.byref(atime), ctypes.byref(mtime)):
-            raise ctypes.WinError(ctypes.get_last_error())
+        yield kernel32, handle
     finally:
         kernel32.CloseHandle(handle)
 
@@ -149,7 +172,11 @@ def hold_lock(path):
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        try:
+            yield
+        finally:
+            if WINDOWS:  # a close alone frees the lock only when the system gets to it
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(fd)
 

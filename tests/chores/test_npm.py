@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import run_chore, simulate_now, stamp
+from conftest import home_env, run_chore, simulate_now, stamp
 
 DAY = 86400
 
@@ -111,7 +111,7 @@ def npm(home, cache, logs, *args, cwd, check=True, offline=True):
     `offline=False` allows the network. The test then passes `--registry` for its own server.
     """
     env = {
-        "HOME": str(home),
+        **home_env(home),
         "PATH": os.environ["PATH"],
         "npm_config_cache": str(cache),
         "npm_config_logs_dir": str(logs),
@@ -162,6 +162,7 @@ def install(home, cache, tmp_path, tarball, name):
 
 
 @pytest.mark.npm
+@pytest.mark.posix
 def test_aged_cache_reaped_and_npm_recovers(home, tmp_path, tarball, now):
     cache = tmp_path / "private-cache"
     first = install(home, cache, tmp_path, tarball, "first")
@@ -182,6 +183,7 @@ def test_aged_cache_reaped_and_npm_recovers(home, tmp_path, tarball, now):
 
 
 @pytest.mark.npm
+@pytest.mark.posix
 def test_content_gone_but_index_kept_npm_recovers(home, tmp_path, tarball, now):
     """The accepted case: an index entry stays, its content is deleted. npm fails once at most."""
     cache = tmp_path / "private-cache"
@@ -285,6 +287,7 @@ def registry(tarball):
 
 
 @pytest.mark.npm
+@pytest.mark.posix
 def test_content_gone_but_index_kept_registry_install_fails_once(home, tmp_path, registry, now):
     """The accepted case with a registry, like the real one: its answers stay fresh for one year.
 
@@ -351,6 +354,7 @@ def test_executable_override_used(home, tmp_path, now):
 
 
 @pytest.mark.npm
+@pytest.mark.posix
 def test_user_logs_untouched_and_npm_logs_private(home, tmp_path, now):
     """The wrapper runs the real npm, and notes the logs directory that it got."""
     user_logs = home / ".npm" / "_logs"
@@ -392,6 +396,7 @@ def test_user_logs_untouched_and_npm_logs_private(home, tmp_path, now):
 
 
 @pytest.mark.npm
+@pytest.mark.posix
 @pytest.mark.parametrize("where", ["home-default", "env-cache"])
 def test_root_default_from_npm(home, tmp_path, now, where):
     if where == "home-default":
@@ -409,6 +414,7 @@ def test_root_default_from_npm(home, tmp_path, now, where):
 
 
 @pytest.mark.npm
+@pytest.mark.posix
 def test_npm_dry_run_changes_nothing(home, tmp_path, tarball, now):
     """The default root makes the chore run the real npm, so the dry run covers that npm.
 

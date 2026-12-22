@@ -166,6 +166,7 @@ def work(tmp_path):
 
 
 @pytest.mark.uv
+@pytest.mark.posix
 def test_aged_cache_reaped_and_uv_recovers(home, cache, work, find_links, now):
     make_env(cache, find_links, work, "foo", "bar")
     make_venv(cache, find_links, work / "old", "foo", "bar", cwd=work)
@@ -181,6 +182,7 @@ def test_aged_cache_reaped_and_uv_recovers(home, cache, work, find_links, now):
 
 
 @pytest.mark.uv
+@pytest.mark.posix
 def test_cached_environment_used_today_kept(home, cache, work, find_links, now):
     make_env(cache, find_links, work, "foo")
     assert chore(home, cache, now).returncode == 0
@@ -195,6 +197,7 @@ def test_cached_environment_used_today_kept(home, cache, work, find_links, now):
 
 
 @pytest.mark.uv
+@pytest.mark.posix
 def test_archive_behind_fresh_wheel_pointer_kept(home, cache, work, find_links, now):
     make_venv(cache, find_links, work / "v", "foo", cwd=work)
     assert chore(home, cache, now).returncode == 0
@@ -216,6 +219,7 @@ def test_archive_behind_fresh_wheel_pointer_kept(home, cache, work, find_links, 
 
 
 @pytest.mark.uv
+@pytest.mark.posix
 def test_git_and_sdist_caches_reaped_and_uv_recovers(home, cache, work, find_links, now):
     requirement = make_git_package(work / "git", "baz")
     uv(cache, "venv", "--python", sys.executable, str(work / "v"), cwd=work)
@@ -234,6 +238,7 @@ def test_git_and_sdist_caches_reaped_and_uv_recovers(home, cache, work, find_lin
 
 
 @pytest.mark.uv
+@pytest.mark.posix
 def test_default_root_ignores_private_uv_cache_dir(home, tmp_path, now):
     default = Path(
         subprocess.run(

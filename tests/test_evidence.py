@@ -3,10 +3,11 @@ import os
 import stat
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from conftest import WINDOWS, long_path, set_times
+from conftest import WINDOWS, long_path, set_times, unlistable
 
 from housekeeping import platform
 from housekeeping.evidence import Seen, look
@@ -80,6 +81,7 @@ def test_dir_uses_mtime_and_ctime_not_atime(tmp_path):
     assert seen.last_used < atime
 
 
+@pytest.mark.posix
 def test_dir_ctime_counts(tmp_path):
     unit = tmp_path / "unit"
     unit.mkdir()
@@ -331,35 +333,39 @@ def test_look_reports_untracked_atime(tmp_path, monkeypatch):
     assert not look(unit, now=NOW, reset=False).atime_tracked
 
 
-@pytest.mark.posix
+@contextmanager
+def unlistable_and_newest(directory: Path, mode: int = 0):
+    """`unlistable`, with a time of the directory that is newer than all others in it. Yield it."""
+    if not WINDOWS:
+        with unlistable(directory, mode):
+            yield directory.lstat().st_ctime  # the chmod made this the newest time
+        return
+    before = directory.stat()
+    later = int(time.time()) + 1000  # st_ctime is the creation time there, so set the mtime
+    set_times(directory, (later, later))
+    with unlistable(directory):
+        yield later
+    set_times(directory, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
 def test_unreadable_subdirectory_counts_by_its_own_times(tmp_path):
     unit = tmp_path / "unit"
     locked = unit / "locked"
     locked.mkdir(parents=True)
     (locked / "f").write_text("xyz")
-    locked.chmod(0)
-    try:
-        stamp = locked.lstat().st_ctime  # the chmod made this the newest time
+    with unlistable_and_newest(locked) as stamp:
         seen = look(unit, now=stamp, reset=False)
-    finally:
-        locked.chmod(0o755)
     assert seen.last_used == stamp and seen.size == 0
 
 
-@pytest.mark.posix
 def test_unreadable_subdirectory_after_readable_siblings_counts(tmp_path):
     unit = tmp_path / "unit"
     names = ["a", "b", "c"]
     for name in names:
         touch(unit / name / "sub" / "f", atime=1_000_030, mtime=1_000_030)
     for name in names:  # in some run, the locked one comes after a walked sibling
-        locked = unit / name
-        locked.chmod(0)
-        try:
-            stamp = locked.lstat().st_ctime  # the chmod made this the newest time
+        with unlistable_and_newest(unit / name) as stamp:
             seen = look(unit, now=stamp, reset=False)
-        finally:
-            locked.chmod(0o755)
         assert seen.last_used == stamp and seen.size == len(names) - 1
 
 
@@ -428,18 +434,15 @@ def test_subdirectory_without_search_permission_counts_by_its_own_times(
     assert "hidden cannot be searched, so its contents are skipped" in capsys.readouterr().err
 
 
-@pytest.mark.posix
-@pytest.mark.parametrize("mode", [0, 0o100, 0o200, 0o300, 0o444])
+@pytest.mark.parametrize(
+    "mode", [0, *(pytest.param(m, marks=pytest.mark.posix) for m in (0o100, 0o200, 0o300, 0o444))]
+)
 def test_unreadable_unit_root_counts_by_its_own_times(tmp_path, mode, file_system, capsys):
     unit = tmp_path / "unit"
     unit.mkdir()
     (unit / "f").write_text("xyz")
-    unit.chmod(mode)
-    try:
-        stamp = unit.lstat().st_ctime  # the chmod made this the newest time
+    with unlistable_and_newest(unit, mode) as stamp:
         seen = look(unit, now=stamp, reset=False)
-    finally:
-        unit.chmod(0o755)
     assert seen == Seen(stamp, 0, True, False)
     assert "unit cannot be" in capsys.readouterr().err
 

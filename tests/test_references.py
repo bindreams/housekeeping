@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import unlistable
 
 from housekeeping.errors import Errors
 from housekeeping.references import Archives, Doubt, unless_in_doubt
@@ -202,16 +203,11 @@ def test_walk_does_not_follow_a_link_to_an_archive_into_it(uv):
     assert set(Archives(uv).walk([uv / "wheels-v7"])) == {uv / "archive-v0" / "a1"}
 
 
-@pytest.mark.posix
 def test_walk_raises_the_os_error_of_a_directory_it_cannot_read(uv):
     hidden = uv / "wheels-v7" / "x" / "hidden"
     hidden.mkdir()
-    hidden.chmod(0)
-    try:
-        with pytest.raises(PermissionError):
-            Archives(uv).walk([uv / "wheels-v7"])
-    finally:
-        hidden.chmod(0o755)
+    with unlistable(hidden), pytest.raises(PermissionError):
+        Archives(uv).walk([uv / "wheels-v7"])
 
 
 def test_walk_of_a_missing_top_raises_the_os_error(uv):

@@ -4,6 +4,7 @@ import stat
 from types import SimpleNamespace
 
 import pytest
+from conftest import unlistable
 
 from housekeeping.errors import Errors
 from housekeeping.units import Guard, Unreadable, at_depth, warn_symlink
@@ -279,7 +280,6 @@ def test_warn_symlink_warns_once_and_shares_its_record_with_kind(tmp_path, capsy
 # One report for each failing path -----
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("guard_first", [True, False])
 def test_a_failure_reported_by_a_guard_and_by_at_depth_appears_once(
     tmp_path, monkeypatch, guard_first
@@ -295,12 +295,9 @@ def test_a_failure_reported_by_a_guard_and_by_at_depth_appears_once(
         fail_lstat(monkeypatch, errno.EIO, only=tmp_path / "shut")
         Guard(ctx).mode(tmp_path / "shut")
 
-    (tmp_path / "shut").chmod(0)
-    try:
+    with unlistable(tmp_path / "shut"):
         for step in (guard, walk) if guard_first else (walk, guard):
             step()
-    finally:
-        (tmp_path / "shut").chmod(0o755)
     assert len(errors) == 1
 
 

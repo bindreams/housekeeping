@@ -1,4 +1,5 @@
 import pytest
+from conftest import unlistable
 
 from housekeeping.errors import Errors
 from housekeeping.units import Group, at_depth, children, key, resolve_root
@@ -136,50 +137,38 @@ def test_empty_group_is_rejected():
         Group(())
 
 
-@pytest.mark.posix
 def test_unreadable_subdirectory_is_reported_and_skipped(tmp_path, capsys):
     root = tmp_path / "root"
     make(root, "open/pkg/", "shut/pkg/")
-    (root / "shut").chmod(0)
     errors = Errors(announce=True)
-    try:
+    with unlistable(root / "shut"):
         found = at_depth(root, 2, errors=errors)
-    finally:
-        (root / "shut").chmod(0o755)
     assert found == [root / "open" / "pkg"]
     assert len(errors) == 1 and "shut" in errors[0]
     assert "ERROR" in capsys.readouterr().err
     assert at_depth(root, 2) == [root / "open" / "pkg", root / "shut" / "pkg"]
 
 
-@pytest.mark.posix
 def test_a_directory_that_failed_to_read_is_counted_once_in_one_record(tmp_path, capsys):
     root = tmp_path / "root"
     make(root, "shut/pkg/")
-    (root / "shut").chmod(0)
     errors = Errors(announce=True)
-    try:
+    with unlistable(root / "shut"):
         at_depth(root, 2, errors=errors)
         at_depth(root, 2, errors=errors)
-    finally:
-        (root / "shut").chmod(0o755)
     assert len(errors) == 1
     assert capsys.readouterr().err.count("ERROR") == 1
 
 
-@pytest.mark.posix
 def test_a_walk_records_every_failure_in_the_list_it_gets(tmp_path):
     """A caller that decides from its own list must see a failure that the run reported before."""
     root = tmp_path / "root"
     make(root, "shut/pkg/")
-    (root / "shut").chmod(0)
     run = Errors(announce=True)
     local = Errors()
-    try:
+    with unlistable(root / "shut"):
         at_depth(root, 2, errors=run)
         at_depth(root, 2, errors=local)
-    finally:
-        (root / "shut").chmod(0o755)
     assert len(run) == 1 and len(local) == 1
     run.extend(local)
     assert len(run) == 1

@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from conftest import hold_lock
+from conftest import hold_lock, home_env
 
 HOOKS_YAML = """\
 - id: say
@@ -26,7 +26,7 @@ FAILURE_BOUND = 60  # seconds; the failure bound on an external child process
 def tool_env(tmp_path: Path, home: Path, *, prek_home=None, pre_commit_home=None) -> dict[str, str]:
     """The environment of every prek, pre-commit and git call: all of it below tmp_path."""
     return {
-        "HOME": str(home),
+        **home_env(home),
         "PATH": os.environ["PATH"],
         "PREK_HOME": str(prek_home or tmp_path / "prek-home"),
         "PRE_COMMIT_HOME": str(pre_commit_home or tmp_path / "pre-commit-home"),

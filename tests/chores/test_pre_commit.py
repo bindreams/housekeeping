@@ -93,6 +93,7 @@ def pre_commit(env, cwd, *args):
 
 
 @pytest.mark.precommit
+@pytest.mark.posix
 def test_pre_commit_repo_reaped_with_db_rows(home, tmp_path, project, now):
     env, work = project
     root = Path(env["PRE_COMMIT_HOME"])
@@ -113,6 +114,7 @@ def test_pre_commit_repo_reaped_with_db_rows(home, tmp_path, project, now):
 
 
 @pytest.mark.precommit
+@pytest.mark.posix
 def test_pre_commit_lock_kind(home, tmp_path, project):
     """pre-commit waits on a held flock of `<cache>/.lock`, so the chore takes the same kind.
 
@@ -131,6 +133,7 @@ def test_pre_commit_lock_kind(home, tmp_path, project):
 
 
 @pytest.mark.precommit
+@pytest.mark.posix
 def test_pre_commit_rows_deleted_through_symlinked_home(home, tmp_path, now):
     """pre-commit stores real paths. The chore reaches the cache through a symlink."""
     real = tmp_path / "real-home"
@@ -153,6 +156,7 @@ def test_pre_commit_rows_deleted_through_symlinked_home(home, tmp_path, now):
 
 
 @pytest.mark.precommit
+@pytest.mark.posix
 def test_pre_commit_dry_run_changes_nothing(home, tmp_path, project, now):
     """No file below the cache, the fake home or the tool directories changes in a dry run.
 

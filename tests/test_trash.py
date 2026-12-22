@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import psutil
 import pytest
-from conftest import WINDOWS, long_path, spy_on_sync
+from conftest import WINDOWS, long_path, spy_on_sync, unlistable
 
 from housekeeping import platform, trash
 from housekeeping.config import Config, state_dir
@@ -752,12 +752,11 @@ def test_in_place_log_comes_after_the_delete(unit, monkeypatch, capsys):
     assert "deleted in place" not in capsys.readouterr().err
 
 
-@pytest.mark.posix
 def test_purge_returns_errors_without_logging_them(base, capsys):
     trash_dir = base / ".housekeeping-trash"
     (trash_dir / HEX16).mkdir(parents=True)
-    trash_dir.chmod(0o000)
-    assert len(purge(make_config(base))) == 1
+    with unlistable(trash_dir):
+        assert len(purge(make_config(base))) == 1
     assert capsys.readouterr().err == ""
 
 
@@ -798,15 +797,11 @@ def test_purge_without_trash_dirs_is_quiet(base):
     assert not base.exists()
 
 
-@pytest.mark.posix
 def test_purge_reports_an_unreadable_trash_dir(base):
     trash_dir = base / ".housekeeping-trash"
     (trash_dir / HEX16).mkdir(parents=True)
-    trash_dir.chmod(0o000)
-    try:
+    with unlistable(trash_dir):
         errors = purge(make_config(base))
-    finally:
-        trash_dir.chmod(0o755)
     assert len(errors) == 1
 
 
@@ -975,8 +970,11 @@ def test_rollback_ends_at_the_first_member_that_cannot_go_back(tmp_path, base, m
 # Interleavings =====
 
 
-def before(monkeypatch, owner, name: str, act, when=lambda *args: True) -> None:
-    """Run act() once, right before the first call of owner.name whose arguments `when` accepts."""
+def before(monkeypatch, owner, name: str, act, when=lambda *args: True):
+    """Run act() once, right before the first call of owner.name whose arguments `when` accepts.
+
+    Return a function that says whether act() ran.
+    """
     real = getattr(owner, name)
     todo = [act]
 
@@ -986,6 +984,7 @@ def before(monkeypatch, owner, name: str, act, when=lambda *args: True) -> None:
         return real(*args, **kwargs)
 
     monkeypatch.setattr(owner, name, hooked)
+    return lambda: not todo
 
 
 class Killed(BaseException):
@@ -1061,13 +1060,15 @@ def test_purge_skips_an_entry_that_a_rollback_took_first(
     strand(unit, config, monkeypatch)
     [entry] = left(via, unit, base)
     back = lambda: platform.move_back(entry, unit)
-    before(monkeypatch, platform, "move", back, when=lambda src, dst: src == entry)
+    fired = before(monkeypatch, platform, "move", back, when=lambda src, dst: src == entry)
     capsys.readouterr()
     assert purge(config) == []
+    assert fired()
     assert is_whole(unit) and left(via, unit, base) == []
     assert str(entry) in capsys.readouterr().err
 
 
+@pytest.mark.posix  # a file goes back by link and unlink: Windows has no spare name
 def test_a_file_is_back_although_a_purge_claimed_its_spare_name(
     tmp_path, base, monkeypatch, via, config
 ):
@@ -1078,15 +1079,19 @@ def test_a_file_is_back_although_a_purge_claimed_its_spare_name(
     refuse(monkeypatch, second, refused)
     errors = []
     claim = lambda: errors.extend(purge(config))
-    before(monkeypatch, os, "unlink", claim, when=lambda path: os.path.isabs(path))
+    fired = before(monkeypatch, os, "unlink", claim, when=lambda path: os.path.isabs(path))
     with pytest.raises(PermissionError) as raised:
         remove(Group((first, second)), config)
+    assert fired()
     assert raised.value is refused and errors == []
     assert first.read_text() == "x" and first.stat().st_nlink == 1
     assert left(via, first, base) == []
 
 
-@pytest.mark.parametrize("step", ["lstat", "open", "grant", "names", "unlink", "rmdir"])
+@pytest.mark.parametrize(
+    "step",
+    ["lstat", "open", pytest.param("grant", marks=pytest.mark.posix), "names", "unlink", "rmdir"],
+)
 @pytest.mark.parametrize("run", ["remove", "purge"])
 def test_a_purge_that_takes_over_at_any_step_of_a_delete_causes_no_error(
     unit, base, monkeypatch, via, config, run, step
@@ -1097,11 +1102,12 @@ def test_a_purge_that_takes_over_at_any_step_of_a_delete_causes_no_error(
     errors = []
     with platform.open_dir(unit.parent, grantable=False) as probe:
         kind = type(probe)
-    before(monkeypatch, kind, step, lambda: errors.extend(purge(config)))
+    fired = before(monkeypatch, kind, step, lambda: errors.extend(purge(config)))
     if run == "remove":
         assert remove(unit, config).removed == (0,)
     else:
         assert purge(config) == []
+    assert fired()
     assert errors == [] and not unit.exists() and left(via, unit, base) == []
 
 
@@ -1194,8 +1200,9 @@ def test_a_rollback_during_a_refused_claim_restores_the_units_own_mode(unit, bas
         refused.append(src)
         return len(refused) == 2
 
-    before(monkeypatch, os, "rename", roll_back, when=second_try)
+    fired = before(monkeypatch, os, "rename", roll_back, when=second_try)
     assert purge(make_config(base)) == []
+    assert fired()
     assert is_whole(unit) and entries(base) == []
     assert stat.S_IMODE(unit.stat().st_mode) == 0o555
 
@@ -1281,8 +1288,9 @@ def test_a_parent_symlink_that_changes_after_the_move_has_no_effect(
             remove(group, config)
         assert is_whole(first)
     else:
-        before(monkeypatch, platform, "move", retarget, when=lambda src, dst: src == second)
+        fired = before(monkeypatch, platform, "move", retarget, when=lambda src, dst: src == second)
         assert remove(group, config).removed == (0, 1)
+        assert fired()
         assert not first.exists()
     assert siblings(first.parent) == [] and list(other.iterdir()) == []
 
@@ -1337,16 +1345,17 @@ def test_a_missing_or_swapped_directory_is_purged_once_it_is_back(unit, monkeypa
     assert siblings(parent) == [] and len(records()) == 1
 
 
-@pytest.mark.posix
 def test_a_recorded_directory_that_cannot_be_listed_names_its_record(unit, monkeypatch):
     strand(unit, make_config(), monkeypatch)
     [record] = records()
-    unit.parent.chmod(0o300)
-    [message] = purge(make_config())
-    assert str(unit.parent) in message and str(record) in message
-    assert stat.S_IMODE(unit.parent.stat().st_mode) == 0o300
-    record.unlink()
-    assert purge(make_config()) == []
+    with unlistable(unit.parent, 0o300):
+        [message] = purge(make_config())
+        quoted = message.replace("\\\\", "\\")  # an OSError quotes its path
+        assert str(unit.parent) in quoted and str(record) in quoted
+        if not WINDOWS:
+            assert stat.S_IMODE(unit.parent.stat().st_mode) == 0o300
+        record.unlink()
+        assert purge(make_config()) == []
 
 
 @pytest.mark.posix

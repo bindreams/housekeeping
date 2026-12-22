@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 
 import pytest
-from conftest import CHORES, run_chore, simulate_now, stamp
+from conftest import CHORES, home_env, run_chore, simulate_now, stamp
 from hookfixtures import put, snapshot, without
 
 from housekeeping import config as housekeeping_config
@@ -521,9 +521,10 @@ def real_rustup():
     return found
 
 
-def real_env(tmp_path, root):
+def real_env(home, tmp_path, root):
     """The environment for the real rustup: private homes, no `~/.cargo/bin`, no network."""
     return {
+        **home_env(home),
         "RUSTUP_HOME": str(root),
         "CARGO_HOME": str(tmp_path / "cargo-home"),
         "PATH": "/usr/bin:/bin",
@@ -539,13 +540,14 @@ def set_default(root, name):
 
 
 @pytest.mark.rustup
+@pytest.mark.posix
 def test_rustup_default_real(home, tmp_path, root, now):
     """The chore reads the real output of `rustup default`, with a default and without one."""
     exe = real_rustup()
-    env = real_env(tmp_path, root)
+    env = real_env(home, tmp_path, root)
     root.mkdir()
     version = subprocess.run(
-        [exe, "--version"], env={**env, "HOME": str(home)}, check=True, capture_output=True,
+        [exe, "--version"], env=env, check=True, capture_output=True,
         text=True, timeout=60,  # failure bound: a hung rustup fails the test
     ).stdout.strip()  # fmt: skip
     print(version)
@@ -565,10 +567,11 @@ def test_rustup_default_real(home, tmp_path, root, now):
 
 
 @pytest.mark.rustup
+@pytest.mark.posix
 def test_rustup_dry_run_changes_nothing(home, tmp_path, root, now):
     """The real rustup runs in the dry run. The snapshot comes before any chore run."""
     exe = real_rustup()
-    env = real_env(tmp_path, root)
+    env = real_env(home, tmp_path, root)
     toolchain(root, DEFAULT)
     toolchain(root, OLD)
     toolchain(root, "esp")
