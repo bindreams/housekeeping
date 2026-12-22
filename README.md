@@ -188,7 +188,14 @@ log:
 ```
 
 - `trash-dirs` lists the trash directories. A chore uses the first entry on the file system of the unit.
+  A list that you write replaces the default list, so keep the default entry in it.
   When a disk holds a cache and has no trash directory, add an entry on that disk. Otherwise the runner keeps one small file for each directory where a chore deleted in place, and looks in each of these directories in every run.
+- The runner purges only the trash directories that `trash-dirs` gives now, and chores ignore every directory named `.housekeeping-trash`.
+  When you remove or change an entry, delete `.housekeeping-trash` in the old directory yourself. Otherwise a leftover in it can stay and take disk space.
+  This also applies to the default entry: a `trash-dirs` list without it removes it, and a change of `XDG_STATE_HOME` moves it.
+- Do not put a trash directory inside a cache that a chore cleans. The chore can delete it together with the cache item around it.
+  The next delete then makes the directory of that item again, with only `.housekeeping-trash` in it, and the tool can take it for a cache item.
+  If you run a chore file by hand at the same time as the runner, a unit can also be deleted only in part.
 - With `log.path: null`, the runner writes the log to stderr.
 - On macOS, the scheduler command appends that stderr to `${XDG_STATE_HOME:-~/.local/state}/housekeeping/launchd.log`.
 - On Linux, systemd writes it to the journal.
