@@ -30,6 +30,7 @@ SHARE_ALL = 0x7
 ATTRIBUTE_READONLY = 0x1
 ATTRIBUTE_DIRECTORY = 0x10
 _ATTRIBUTE_NORMAL = 0x80
+_ATTRIBUTE_REPARSE_POINT = 0x400
 _NAME_SURROGATE = 0x20000000  # the bit that IsReparseTagNameSurrogate tests
 
 _OPEN, _CREATE = 1, 2  # CreateDisposition
@@ -56,14 +57,14 @@ _DISPOSITION_IGNORE_READONLY = 0x10
 _FIRST_BUILD_TO_IGNORE_READONLY = 17763  # Windows 10 1809, as WinBase.h states
 _SUPPORTS_POSIX_UNLINK_RENAME = 0x400
 
-MAX_PATH_LENGTH = 32767  # what a UNICODE_STRING holds
+_MAX_PATH_LENGTH = 32767  # in units of UTF-16: what a UNICODE_STRING holds
 
 
 class _UnicodeString(ctypes.Structure):
     _fields_ = [
         ("Length", wintypes.USHORT),
         ("MaximumLength", wintypes.USHORT),
-        ("Buffer", wintypes.LPWSTR),
+        ("Buffer", ctypes.c_char_p),  # UTF-16
     ]
 
 
@@ -153,6 +154,23 @@ def _check(done: int, path: str | os.PathLike | None = None) -> None:
         raise error(ctypes.get_last_error(), path)
 
 
+def _query_failed(what: str, code: int) -> OSError:
+    """For a query that is not about an entry: neither FileNotFoundError nor InUse, whatever the code."""
+    return OSError(errno.EIO, f"{what}: {ctypes.FormatError(code).strip()}")
+
+
+def encode_path(path: str, shown: str | os.PathLike) -> bytes:
+    """The path as Windows reads it. Only the length of this counts, not that of the string:
+    a character above U+FFFF takes two units.
+
+    Raises ENAMETOOLONG where the length field of a call would wrap, and name another path.
+    """
+    data = path.encode("utf-16-le", "surrogatepass")  # a name may hold half of a pair
+    if len(data) > 2 * _MAX_PATH_LENGTH:
+        raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), os.fspath(shown))
+    return data
+
+
 # Handles -----
 
 
@@ -207,10 +225,8 @@ def _nt_create(
     assert name  # an empty name would open the root itself
     if root is None:
         name = f"\\??\\{name.removeprefix('\\\\?\\')}"
-    if len(name) > MAX_PATH_LENGTH:  # the length below would wrap, and name another path
-        raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), os.fspath(shown))
-    size = 2 * len(name)
-    text = _UnicodeString(size, size, name)
+    data = encode_path(name, shown)
+    text = _UnicodeString(len(data), len(data), data)
     attributes = _ObjectAttributes(
         ctypes.sizeof(_ObjectAttributes), root, ctypes.pointer(text), _CASE_INSENSITIVE, None, None
     )
@@ -233,13 +249,20 @@ def _nt_create(
 
 def attributes(handle: int) -> tuple[int, int]:
     """The file attributes and the reparse tag, 0 when it is no reparse point."""
-    info = _AttributeTagInfo()
+    found = _get(handle, _BASIC_INFO, _BasicInfo()).FileAttributes
+    if not found & _ATTRIBUTE_REPARSE_POINT:  # exFAT and FAT have no tags, and refuse to tell one
+        return found, 0
+    info = _get(handle, _ATTRIBUTE_TAG_INFO, _AttributeTagInfo())
+    return info.FileAttributes, info.ReparseTag
+
+
+def _get[T: ctypes.Structure](handle: int, kind: int, info: T) -> T:
     _check(
         _kernel32.GetFileInformationByHandleEx(
-            handle, _ATTRIBUTE_TAG_INFO, ctypes.byref(info), ctypes.sizeof(info)
+            handle, kind, ctypes.byref(info), ctypes.sizeof(info)
         )
     )
-    return info.FileAttributes, info.ReparseTag
+    return info
 
 
 def set_attributes(handle: int, value: int, shown: str | os.PathLike) -> None:
@@ -256,10 +279,9 @@ def final_path(handle: int) -> str:
 
     A failure is never FileNotFoundError: the object exists.
     """
-    buffer = ctypes.create_unicode_buffer(MAX_PATH_LENGTH + 1)
+    buffer = ctypes.create_unicode_buffer(_MAX_PATH_LENGTH + 1)
     if not _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0):
-        why = ctypes.FormatError(ctypes.get_last_error()).strip()
-        raise OSError(errno.EIO, f"no path leads to an open file: {why}")
+        raise _query_failed("no path leads to an open file", ctypes.get_last_error())
     return buffer.value
 
 
@@ -276,13 +298,13 @@ def volume(handle: int) -> tuple[str, int]:
 
 def rename(handle: int, target: str, shown: str | os.PathLike) -> None:
     """Move the open object to a path where nothing stands. The handle needs DELETE."""
-    length = 2 * len(target)
+    data = encode_path(target, shown)
     start = _RenameInfo.FileName.offset
-    buffer = ctypes.create_string_buffer(ctypes.sizeof(_RenameInfo) + length)
+    buffer = ctypes.create_string_buffer(ctypes.sizeof(_RenameInfo) + len(data))
     info = _RenameInfo.from_buffer(buffer)
     info.ReplaceIfExists = False
-    info.FileNameLength = length
-    ctypes.memmove(ctypes.addressof(buffer) + start, ctypes.create_unicode_buffer(target), length)
+    info.FileNameLength = len(data)
+    ctypes.memmove(ctypes.addressof(buffer) + start, data, len(data))
     _set(handle, _RENAME_INFO, buffer, shown)
 
 
@@ -322,20 +344,26 @@ def _set(handle: int, kind: int, info: Any, shown: str | os.PathLike) -> None:
 
 # Volumes -----
 
+_NO_VOLUME_LIST = "the mount points are not known"
+
 
 def volume_paths() -> list[Path]:
-    """The root of every drive letter and mounted folder, for each local volume."""
+    """The root of every drive letter and mounted folder, for each local volume.
+
+    A volume that vanishes between the calls fails the list, as any failure does: Windows gives the
+    same codes for both. The error is never FileNotFoundError or InUse, which are about an entry.
+    """
     name = ctypes.create_unicode_buffer(261)
     search = _kernel32.FindFirstVolumeW(name, len(name))
     if search == wintypes.HANDLE(-1).value:
-        raise error(ctypes.get_last_error())
+        raise _query_failed(_NO_VOLUME_LIST, ctypes.get_last_error())
     found: list[Path] = []
     try:
         while True:
             found += map(Path, _paths_of(name.value))
             if not _kernel32.FindNextVolumeW(search, name, len(name)):
                 if (code := ctypes.get_last_error()) != _NO_MORE_FILES:
-                    raise error(code)
+                    raise _query_failed(_NO_VOLUME_LIST, code)
                 return found
     finally:
         _kernel32.FindVolumeClose(search)
@@ -350,4 +378,4 @@ def _paths_of(volume_name: str) -> list[str]:
         ):
             return [path for path in buffer[:].split("\0") if path]
         if (code := ctypes.get_last_error()) != _MORE_DATA:
-            raise error(code, volume_name)
+            raise _query_failed(f"{_NO_VOLUME_LIST}, at {volume_name}", code)

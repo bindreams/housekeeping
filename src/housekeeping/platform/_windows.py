@@ -9,7 +9,7 @@ import signal
 import stat
 import winreg
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import NoReturn, Self
 
@@ -269,8 +269,7 @@ class HandleDir:
     def lstat(self, name: str) -> os.stat_result:
         path = os.path.normpath(os.path.join(self._real, name))
         shown = self.path / name
-        if len(path) > _win32.MAX_PATH_LENGTH:
-            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), str(shown))
+        _win32.encode_path(path, shown)  # refuses one that is too long. os.lstat gives a ValueError
         with _errors_of(shown):
             info = _link_aware(os.lstat(path))
         if info.st_ino == 0:  # Python may not open the entry, and took what the listing says
@@ -282,7 +281,27 @@ class HandleDir:
         self._remove(name, is_directory=False)
 
     def rmdir(self, name: str) -> None:
-        self._remove(name, is_directory=True)
+        try:
+            self._remove(name, is_directory=True)
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or self._holds_an_entry(name):
+                raise
+            raise InUse(None, error.strerror, error.filename, error.winerror) from error
+
+    def _holds_an_entry(self, name: str) -> bool:
+        """Whether the directory `name` holds more than entries that another process has open.
+
+        Without POSIX deletes, a deleted entry stays listed until the last handle on it closes.
+        """
+        child = self.open(name, self.lstat(name))
+        if child is None:
+            return True  # not the directory that was refused, so nothing is known of that one
+        with child:
+            for entry in child.names():
+                with suppress(FileNotFoundError, InUse):  # gone meanwhile, or being deleted
+                    child.lstat(entry)
+                    return True
+        return False
 
     def _remove(self, name: str, *, is_directory: bool) -> None:
         """Delete the entry through one handle, so that it cannot be swapped meanwhile."""
@@ -303,7 +322,9 @@ class HandleDir:
                 _win32.set_attributes(same, attributes & ~_win32.ATTRIBUTE_READONLY, shown)
                 try:
                     _win32.delete(entry, shown)
-                finally:  # every hard link of a file shares the attribute, also one outside
+                # Every hard link of a file shares the attribute, also one outside. No guarantee:
+                # a kill or a lost connection skips this, a limit that the README states.
+                finally:
                     _win32.set_attributes(same, attributes, shown)
 
     def _entry(self, name: str, access: int) -> AbstractContextManager[int]:

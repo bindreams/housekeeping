@@ -89,8 +89,18 @@ def set_read_only(path: Path) -> None:
 
 
 def older_file_system(monkeypatch):
-    """As exFAT and FAT: only the older delete request, which NTFS takes too."""
+    """As exFAT and FAT: only the older delete request, which NTFS takes too, and no reparse tags."""
     monkeypatch.setattr("housekeeping.platform._win32.volume", lambda handle: ("exFAT", 0))
+    real = _win32._kernel32.GetFileInformationByHandleEx
+    attribute_tag_info, invalid_parameter = 9, 87
+
+    def without_tags(handle, kind, *args):
+        if kind != attribute_tag_info:
+            return real(handle, kind, *args)
+        ctypes.set_last_error(invalid_parameter)
+        return 0
+
+    monkeypatch.setattr(_win32._kernel32, "GetFileInformationByHandleEx", without_tags)
 
 
 def older_windows(monkeypatch):
@@ -476,6 +486,61 @@ def test_a_parent_that_win32_would_change_does_not_lead_to_its_lookalike(
     assert os.listdir(literal(tmp_path, "v1.")) == [] and is_whole(lookalike)
 
 
+# A character above U+FFFF, which Windows counts as two.
+SMILE = "\U0001f600"
+
+
+@pytest.mark.parametrize(
+    ("directory", "name", "neighbour"),
+    [(SMILE, "v10", "v1"), (SMILE, "a", "keep"), (f"{SMILE * 2}x", "a", "keep")],
+    ids=["shorter name", "one emoji", "two emoji"],
+)
+def test_a_unit_below_an_emoji_is_deleted_and_nothing_else(
+    tmp_path, config, rest, directory, name, neighbour
+):
+    cache = tmp_path / "cache"
+    kept, unit = make_tree(cache / directory / neighbour), make_tree(cache / directory / name)
+    assert remove(unit, config).removed == (0,)
+    assert os.listdir(cache) == [directory] and os.listdir(cache / directory) == [neighbour]
+    assert is_whole(kept) and rest() == []
+
+
+@pytest.mark.parametrize("step", ["unlink", "rmdir", "open"])
+def test_an_entry_with_an_emoji_is_not_its_shorter_neighbour(tmp_path, step):
+    parent, name, neighbour = tmp_path / "top", f"{SMILE}ab", f"{SMILE}a"
+    parent.mkdir()
+    for path in (parent / name, parent / neighbour):
+        path.write_text("x") if step == "unlink" else path.mkdir()
+    with platform.open_dir(parent, grantable=True) as top:
+        if step == "open":
+            with top.open(name, top.lstat(name)) as child:
+                assert child.stat().st_ino == os.lstat(parent / name).st_ino
+        else:
+            getattr(top, step)(name)
+            assert top.names() == [neighbour]
+
+
+def test_a_unit_that_holds_emoji_names_is_deleted(unit, config, rest):
+    """Two of them hold half of a pair, which Windows allows."""
+    for name in (f"{SMILE}.txt", f"{SMILE}\ud83d", f"{SMILE}\ud83d1"):
+        (unit / "a" / name).write_text("x")
+    make_tree(unit / (SMILE * 2))
+    assert remove(unit, config).removed == (0,)
+    assert not unit.exists() and rest() == []
+
+
+def test_a_trash_directory_below_an_emoji_is_used(tmp_path, unit, monkeypatch, capsys):
+    base = tmp_path / SMILE / "trash"
+    config = Config((base,), log_path=None, log_count=5, log_age=None, log_size=None)
+    with monkeypatch.context() as patch:
+        patch.setattr(trash, "_delete", lambda *args, **kwargs: None)
+        assert remove(unit, config).removed == (0,)
+    assert "skipped trash dir" not in capsys.readouterr().err
+    [entry] = (base / ".housekeeping-trash").iterdir()
+    assert is_whole(entry) and not unit.exists()
+    assert purge(config) == [] and os.listdir(entry.parent) == []
+
+
 def test_a_unit_in_another_case_is_that_unit(unit, config, rest):
     assert remove(unit.parent / "UNIT", config).removed == (0,)
     assert not unit.exists() and rest() == []
@@ -603,6 +668,42 @@ def test_a_move_never_replaces_anything(tmp_path, unit, move, source, target):
     with pytest.raises(FileExistsError):
         getattr(platform, move)(moved, new)
     assert os.lstat(new).st_ino == kept and is_whole(unit) and is_whole(outside)
+
+
+@pytest.mark.parametrize("move", ["move", "move_back"])
+@pytest.mark.parametrize("neighbour", [f"{SMILE}v1", "other"], ids=["shorter name", "other"])
+def test_a_move_to_a_name_with_an_emoji_gives_that_name(tmp_path, unit, move, neighbour):
+    target, name = tmp_path / "target", f"{SMILE}v10"
+    kept = make_tree(target / neighbour)
+    getattr(platform, move)(unit, target / name)
+    assert set(os.listdir(target)) == {neighbour, name}
+    assert is_whole(kept) and is_whole(target / name) and not unit.exists()
+
+
+@pytest.mark.parametrize("over", [False, True])
+def test_a_path_is_too_long_by_the_length_that_windows_counts(tmp_path, unit, over):
+    """The field for the length would wrap, so a longer path would name another one."""
+
+    def missing(start: str = "") -> str:
+        """Names that make `start` as long as Windows can take, or one unit longer."""
+        units = lambda text: len(text.encode("utf-16-le")) // 2
+        count, rest = divmod(32767 + over - units(start) - 1, 201)
+        names = f"{SMILE * 100}\\" * count + "x" * (rest + 1)
+        assert units(start + names) == 32767 + over and len(start + names) < 32767
+        return names
+
+    prefix = f"{long_path(unit)}\\"
+    with platform.open_dir(unit, grantable=False) as top:
+        for refused in (
+            lambda: top.lstat(missing(prefix)),
+            lambda: top.unlink(missing()),
+            lambda: platform.move(unit / missing(prefix), tmp_path / "new"),
+            lambda: platform.move(unit / "top", unit / missing(prefix)),
+        ):
+            with pytest.raises(OSError) as raised:
+                refused()
+            assert raised.value.errno == (errno.ENAMETOOLONG if over else errno.ENOENT)
+    assert is_whole(unit)
 
 
 def test_a_move_takes_the_link_and_not_its_target(tmp_path, unit):
@@ -785,6 +886,44 @@ def test_an_entry_that_another_process_is_deleting_is_in_use(unit, name):
     assert not os.path.lexists(unit / name)
 
 
+@pytest.mark.parametrize("name", ["file", "empty"])
+def test_a_directory_whose_entries_are_all_being_deleted_is_in_use(unit, monkeypatch, name):
+    """Without POSIX deletes, a deleted name stays until the last handle on it closes."""
+    older_file_system(monkeypatch)
+    (unit / "a" / "b" / "empty").mkdir()
+    with platform.open_dir(unit / "a", grantable=True) as top:
+        with _windows_handle(unit / "a" / "b" / name, LIST_DIRECTORY):
+            with platform.open_dir(unit / "a" / "b", grantable=True) as below:
+                below.unlink(name) if name == "file" else below.rmdir(name)
+                [other] = {"file", "empty"} - {name}
+            with pytest.raises(OSError) as raised:
+                top.rmdir("b")
+            assert raised.value.errno == errno.ENOTEMPTY and not isinstance(raised.value, InUse)
+            with platform.open_dir(unit / "a" / "b", grantable=True) as below:
+                below.unlink(other) if other == "file" else below.rmdir(other)
+            with pytest.raises(InUse):
+                top.rmdir("b")
+        top.rmdir("b")
+        assert top.names() == []
+
+
+@pytest.mark.parametrize("held", ["a/b/file", "a/b", "a"])
+def test_a_purge_skips_a_claimed_entry_that_another_process_has_open(
+    unit, config, monkeypatch, rest, held
+):
+    older_file_system(monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(trash, "_delete", lambda *args, **kwargs: None)
+        remove(unit, config)
+        assert purge(config) == []  # claims it
+    [entry] = rest()
+    with _windows_handle(entry / held, READ):
+        assert purge(config) == []
+        assert purge(config) == []
+        assert rest() == [entry]
+    assert purge(config) == [] and rest() == []
+
+
 def test_an_open_directory_has_the_times_that_lstat_gives(unit):
     """os.fstat takes the last change for st_ctime, so a rename would count as a use."""
     os.utime(unit, (1_000_000, 1_000_000))
@@ -894,6 +1033,47 @@ def test_mount_points_names_every_volume_path():
     found = platform.mount_points()
     assert Path(os.environ["SYSTEMDRIVE"] + "\\") in found
     assert all(os.path.ismount(path) for path in found)
+
+
+VOLUME_CALLS = {
+    "FindFirstVolumeW": wintypes.HANDLE(-1).value,
+    "FindNextVolumeW": 0,
+    "GetVolumePathNamesForVolumeNameW": 0,
+}
+
+
+@pytest.mark.parametrize("call", VOLUME_CALLS)
+@pytest.mark.parametrize("code", [2, 3, 32, 123])
+def test_a_failed_volume_call_never_means_that_the_unit_is_gone(
+    unit, config, rest, monkeypatch, call, code
+):
+    def fail(*args):
+        ctypes.set_last_error(code)
+        return VOLUME_CALLS[call]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trash, "_delete", lambda *args, **kwargs: None)
+        remove(unit, config)
+    [entry] = rest()
+    make_tree(unit)
+    with monkeypatch.context() as patch:
+        patch.setattr(_win32._kernel32, call, fail)
+        assert len(purge(config)) == 1
+        with pytest.raises(OSError) as raised:
+            remove(unit, config)
+    assert not isinstance(raised.value, (FileNotFoundError, InUse))
+    assert is_whole(entry) and is_whole(unit)
+    assert purge(config) == [] and rest() == []
+
+
+def test_a_volume_that_vanished_refuses_the_delete(unit, config, monkeypatch):
+    """The first call gave its name, and the second one does not find it."""
+    real = _win32._paths_of
+    vanished = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\"
+    monkeypatch.setattr(_win32, "_paths_of", lambda name: real(vanished))
+    with pytest.raises(OSError) as raised:
+        remove(unit, config)
+    assert not isinstance(raised.value, (FileNotFoundError, InUse)) and is_whole(unit)
 
 
 def test_canonical_is_the_plain_path_in_the_case_on_disk(tmp_path):
