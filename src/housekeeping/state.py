@@ -126,15 +126,22 @@ def _name_max(directory: str) -> int:
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
     """Write the JSON file atomically. Create the parent directory."""
-    text = json.dumps(data, indent=1)
+    write_atomically(path, json.dumps(data, indent=1).encode())
+
+
+def write_atomically(path: Path, data: bytes) -> None:
+    """Write the file so that its name never leads to a part of the data, even after a power loss.
+
+    Create the parent directory. That the name itself is on the disk needs a sync of the parent.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     name = None
     try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp"
-        ) as temp:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as temp:
             name = temp.name
-            temp.write(text)
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
         os.replace(name, path)
     except BaseException:
         if name is not None:

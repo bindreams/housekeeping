@@ -229,7 +229,7 @@ def move_back(src: Path, dst: Path) -> None:
     if stat.S_ISDIR(lstat(src).st_mode):
         return move(src, dst)
     os.link(src, dst, follow_symlinks=False)
-    with suppress(OSError):  # it is back at dst; the spare name is left for the purge
+    with suppress(OSError):  # it is back at dst; a purge deletes the spare name, or has claimed it
         os.unlink(src)
 
 

@@ -16,14 +16,21 @@ A chore can delete a cache one day too early or one day too late.
   Each path of a unit moves in one step, so a tool never sees half of a path. While a chore moves a unit of several paths, a tool can see some of them gone.
 - A unit can have several paths. The chore deletes none of them before it has moved all of them.
   When one path cannot move, the chore moves the others back, keeps the unit and reports an error.
-  Two kinds of path do not go back: a path that a tool made again in the meantime, and a file or symlink that cannot be hard-linked.
+  Three kinds of path do not go back: a path that a tool made again in the meantime, a file or symlink that cannot be hard-linked, and a path that a runner started at the same time already purges.
   At the first such path the chore stops moving paths back. It deletes that path and the others that are not back yet, reports an error, and logs the unit as `(partial)`. It keeps what the tool made.
   A file or symlink cannot be hard-linked in these cases:
   - The file system has no hard links: exFAT, FAT and some network mounts.
   - It is a symlink on HFS+.
   - On Linux with `fs.protected_hardlinks=1`, which is common: the file belongs to another user and you cannot write to it, for example after `sudo diffoci`.
-- The runner purges leftovers at the start of each run: the entries of the trash directories, and each renamed unit that a chore did not finish.
-  The files in `${XDG_STATE_HOME:-~/.local/state}/housekeeping/trash-journal` list the renamed units. When the volume of a renamed unit is not mounted, the runner tries again in the next run.
+- The runner purges leftovers at the start of each run: the entries of the trash directories, and the renamed units in each directory where a chore ever deleted in place.
+  Each file in `${XDG_STATE_HOME:-~/.local/state}/housekeeping/sibling-dirs` holds the path of one such directory. The runner keeps these files. When a directory is missing, for example because its disk is not mounted, the runner looks again in the next run.
+  When the runner cannot read a directory, it reports an error in each run. The error names the file that holds the path. Delete that file to end the error.
+  The runner does not find a renamed unit again in these cases:
+  - The directory, or a directory above it, was moved or renamed.
+  - The disk is now mounted at another path.
+  - The state directory or the file in `sibling-dirs` was deleted, or `XDG_STATE_HOME` changed.
+
+  Such a unit only takes disk space. To free the space, find `.housekeeping-trash-<16 hex digits>` and delete it.
 - A root is a cache directory that a chore takes from its `root` key or from the default rule of the tool, before any subdirectory.
 - A chore follows a symlink at a root. It resolves the root once, and logs the debug line `<root> resolves to <target>`. All other rules apply below the resolved path.
 - A chore does not follow a symlink below a root. It skips it and logs one warning for each run. A symlink that is a unit is removed as a link.
@@ -174,6 +181,7 @@ log:
 ```
 
 - `trash-dirs` lists the trash directories. A chore uses the first entry on the file system of the unit.
+  When a disk holds a cache and has no trash directory, add an entry on that disk. Otherwise the runner keeps one small file for each directory where a chore deleted in place, and looks in each of these directories in every run.
 - With `log.path: null`, the runner writes the log to stderr.
 - On macOS, the scheduler command appends that stderr to `${XDG_STATE_HOME:-~/.local/state}/housekeeping/launchd.log`.
 - On Linux, systemd writes it to the journal.

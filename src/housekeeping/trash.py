@@ -3,6 +3,10 @@
 Each member is renamed into a trash dir on its file system, or to a sibling in its own parent
 when there is none. The rename is atomic, so a tool never sees half a member. Nothing is deleted
 before every member has moved, so a refused member leaves the whole unit in place.
+
+`purge` deletes the entries that a failed or killed delete left. Another run may still use such an
+entry, so `purge` first claims it with a rename. Whoever renames an entry first owns it: a
+rollback finds a claimed entry gone, and never brings back a unit that is partly deleted.
 """
 
 import errno
@@ -11,19 +15,20 @@ import re
 import secrets
 import stat
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
 
-from housekeeping import journal, log, platform
+from housekeeping import log, platform, sibling_dirs
 from housekeeping.config import Config
-from housekeeping.platform import Dir
+from housekeeping.platform import Dir, InUse
 from housekeeping.units import Group, members
 
 TRASH_NAME = ".housekeeping-trash"
-_ENTRY_NAME = re.compile(r"[0-9a-f]{16}")
+SIBLING_PREFIX = f"{TRASH_NAME}-"
+_HEX16 = re.compile(r"[0-9a-f]{16}")
 
 
 class MountInUnit(OSError):
@@ -67,7 +72,7 @@ class RemoveOutcome:
 @dataclass(frozen=True)
 class _Moved:
     index: int
-    path: Path
+    path: Path  # where it was, its parent resolved
     entry: Path
     in_trash: bool  # False: the entry is a sibling
 
@@ -84,35 +89,32 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
     for path in paths:
         check_mounts(path)
     errors: list[OSError] = []
-    with ExitStack() as siblings:
-        moved: list[_Moved] = []
-        try:
-            for index, path in enumerate(paths):
-                try:
-                    entry, in_trash = _move_away(path, paths, config, siblings, in_place=in_place)
-                except FileNotFoundError:
-                    if os.path.lexists(path):
-                        raise
-                    continue
-                moved.append(_Moved(index, path, entry, in_trash))
-        except OSError as error:
-            refusal = _roll_back(moved)
-            kept = isinstance(error, _NoTrashDir)
-            if refusal is None:
-                if kept:
-                    return RemoveOutcome((), kept=True)
-                raise
-            errors += [refusal] if kept else [refusal, error]
-        if not moved:
-            raise Vanished(errno.ENOENT, os.strerror(errno.ENOENT), str(paths[0]))
-        for member in moved:
+    moved: list[_Moved] = []
+    try:
+        for index, path in enumerate(paths):
             try:
-                _delete(member.entry, grantable=member.in_trash)
-            except Leftover as error:
-                errors.append(error)
-            else:
-                if not member.in_trash:
-                    log.info(f"deleted in place: no trash dir on {_mount_of(member.path)}")
+                moved.append(_move_away(index, paths, config, in_place=in_place))
+            except FileNotFoundError:
+                if os.path.lexists(path):
+                    raise
+    except OSError as error:
+        refusal = _roll_back(moved)
+        kept = isinstance(error, _NoTrashDir)
+        if refusal is None:
+            if kept:
+                return RemoveOutcome((), kept=True)
+            raise
+        errors += [refusal] if kept else [refusal, error]
+    if not moved:
+        raise Vanished(errno.ENOENT, os.strerror(errno.ENOENT), str(paths[0]))
+    for member in moved:
+        try:
+            _delete(member.entry, grantable=member.in_trash)
+        except Leftover as error:
+            errors.append(error)
+        else:
+            if not member.in_trash:
+                log.info(f"deleted in place: no trash dir on {_mount_of(member.path)}")
     removed = tuple(member.index for member in moved)
     if errors:
         first, *others = errors
@@ -122,11 +124,16 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
     return RemoveOutcome(removed, kept=False)
 
 
-def _move_away(
-    path: Path, unit: tuple[Path, ...], config: Config, siblings: ExitStack, *, in_place: bool
-) -> tuple[Path, bool]:
-    """Move one member of the unit. Return where it is now, and whether that is in a trash dir."""
-    dev = platform.lstat(path).st_dev
+def _move_away(index: int, unit: tuple[Path, ...], config: Config, *, in_place: bool) -> _Moved:
+    """Move one member of the unit into a trash dir, or to a sibling.
+
+    Its parent is resolved once. A symlink above it that changes later has no effect on the
+    move back or the delete, and the record leads to the directory that holds the sibling.
+    """
+    member = unit[index]
+    dev = platform.lstat(member).st_dev
+    parent = Path(os.path.realpath(member.parent, strict=True))
+    path = parent / member.name
     for base in config.trash_dirs:
         trash = _prepare(base, unit, dev)
         if trash is None:
@@ -138,12 +145,13 @@ def _move_away(
             if error.errno != errno.EXDEV:
                 raise
             continue
-        return entry, True
+        return _Moved(index, path, entry, in_trash=True)
     if not in_place:
         raise _NoTrashDir
-    entry = siblings.enter_context(journal.sibling(path))
+    sibling_dirs.remember(parent)
+    entry = parent / f"{SIBLING_PREFIX}{secrets.token_hex(8)}"
     platform.move(path, entry)
-    return entry, False
+    return _Moved(index, path, entry, in_trash=False)
 
 
 def _roll_back(moved: list[_Moved]) -> Leftover | None:
@@ -159,38 +167,64 @@ def _roll_back(moved: list[_Moved]) -> Leftover | None:
 
 
 def purge(config: Config) -> list[str]:
-    """Empty the own entries of every trash dir, and delete the siblings in the journal.
+    """Delete the own entries of every trash dir, and the siblings in every recorded directory.
 
     Return one message per failure; do not log it.
     """
     errors: list[str] = []
     for base in config.trash_dirs:
-        for entry in _own_entries(base / TRASH_NAME, errors):
-            try:
-                check_mounts(entry)
-                _delete(entry, grantable=True)
-            except OSError as error:
-                errors.append(str(error))
-    for entry in _own_entries(journal.directory(), errors):
+        _purge_directory(base / TRASH_NAME, errors)
+    try:
+        records = sibling_dirs.records()
+    except OSError as error:
+        errors.append(str(error))
+        records = []
+    for record in records:
         try:
-            with journal.claim(entry) as sibling:
-                if sibling is not None:
-                    check_mounts(sibling)
-                    _delete(sibling, grantable=False)
+            directory = sibling_dirs.recorded(record)
+        except FileNotFoundError:
+            continue  # the user deleted it meanwhile
         except OSError as error:
-            errors.append(str(error))
+            errors.append(f"{record}: {error}")
+        else:
+            _purge_directory(directory, errors, record)
     return errors
 
 
-def _own_entries(directory: Path, errors: list[str]) -> list[Path]:
+def _purge_directory(directory: Path, errors: list[str], record: Path | None = None) -> None:
+    """Delete the own entries of a trash dir, or with a record, the siblings in a directory."""
+    prefix = "" if record is None else SIBLING_PREFIX
+    grantable = record is None
     try:
         names = os.listdir(directory)
     except (FileNotFoundError, NotADirectoryError):
-        return []
+        if record is not None:
+            log.debug(f"{directory} is missing, so it is not purged. {record} records it")
+        return
     except OSError as error:
-        errors.append(str(error))
-        return []
-    return [directory / name for name in sorted(names) if _ENTRY_NAME.fullmatch(name)]
+        errors.append(str(error) if record is None else f"{error}, recorded in {record}")
+        return
+    for name in sorted(names):
+        if not (name.startswith(prefix) and _HEX16.fullmatch(name.removeprefix(prefix))):
+            continue
+        claimed = directory / f"{prefix}{secrets.token_hex(8)}"
+        try:
+            if _claim(directory / name, claimed, grantable=grantable):
+                _delete(claimed, grantable=grantable)
+        except OSError as error:
+            errors.append(str(error))
+
+
+def _claim(entry: Path, claimed: Path, *, grantable: bool) -> bool:
+    """Rename the entry, so that this run owns it. False: it belongs to another run."""
+    try:
+        check_mounts(entry)
+        with platform.open_dir(entry.parent, grantable=grantable) as parent:
+            _attempt(lambda: platform.move(entry, claimed), entry, parent.grant)
+    except (FileNotFoundError, InUse) as error:
+        log.debug(f"{entry} belongs to another run, so it is skipped: {error}")
+        return False
+    return True
 
 
 def check_mounts(unit: Path) -> None:
@@ -267,15 +301,15 @@ def _delete(top: Path, *, grantable: bool) -> None:
                 raise MountInTrash(errno.EBUSY, f"{path} is a mount point")
             own_grant = lambda: parent.grant(name)
             child = _attempt(lambda: parent.open(name, info), path, own_grant)
+            if child is None:
+                raise Leftover(f"{path} was replaced during the delete")
+            try:
+                children = _attempt(child.names, path, child.grant)
+            except BaseException:
+                child.close()
+                raise
         except FileNotFoundError:
             return
-        if child is None:
-            raise Leftover(f"{path} was replaced during the delete")
-        try:
-            children = _attempt(child.names, path, child.grant)
-        except BaseException:
-            child.close()
-            raise
         stack.append(_Open(child, name, parent, children))
 
     with root:
@@ -300,24 +334,26 @@ def _delete(top: Path, *, grantable: bool) -> None:
 def _attempt[T](op: Callable[[], T], path: Path, grant: Callable[[], None] | None) -> T:
     """Run op. With a grant, a PermissionError runs it and retries once. Errors become Leftover.
 
-    FileNotFoundError from op passes through: the entry vanished.
+    From op, FileNotFoundError passes through: the entry vanished. So does InUse.
     """
     try:
         return op()
-    except FileNotFoundError:
+    except (FileNotFoundError, InUse):
         raise
     except PermissionError as error:
         if grant is None:
             raise Leftover(error.errno, f"{path}: {error.strerror}") from error
     except OSError as error:
         raise Leftover(error.errno, f"{path}: {error.strerror}") from error
+    refused: OSError | None = None
     try:
         grant()
-    except OSError as error:  # a failed grant is a failure, even for ENOENT
-        raise Leftover(error.errno, f"{path}: {error.strerror}") from error
+    except OSError as error:  # even ENOENT can be a failure, so only op tells what vanished
+        refused = error
     try:
         return op()
-    except FileNotFoundError:
+    except (FileNotFoundError, InUse):
         raise
     except OSError as error:
-        raise Leftover(error.errno, f"{path}: {error.strerror}") from error
+        cause = refused or error
+        raise Leftover(cause.errno, f"{path}: {cause.strerror}") from cause
