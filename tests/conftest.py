@@ -1,6 +1,7 @@
 import errno
 import io
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -264,6 +265,45 @@ def names_that_say_little(path):
         "share": f"{SHARE}{rest}",
         "missing share": f"\\\\localhost\\claude-housekeeping-no-such-share{rest}",
     }
+
+
+@contextmanager
+def child(code, *args, **options):
+    """Run Python code in a child that prints a line when it is ready. It ends with the block."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, *map(str, args)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, **options,
+    )  # fmt: skip
+    try:
+        assert process.stdout.readline() == "ready\n"
+        yield process
+    finally:
+        process.stdin.close()
+        process.wait()
+        process.stdout.close()
+
+
+_LOAD = """
+import ctypes, os, sys
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.LoadLibraryW.restype = ctypes.c_void_p
+if not kernel32.LoadLibraryW(os.environ["HK_DLL"]):
+    raise ctypes.WinError(ctypes.get_last_error())
+print("ready", flush=True)
+sys.stdin.read()
+"""
+
+
+def loading(dll):
+    """A process that has the DLL loaded. Neither its arguments nor its directory name it."""
+    return child(_LOAD, env={**os.environ, "HK_DLL": str(dll)})
+
+
+def dll_in(directory):
+    """A DLL in the directory, which is made if it is missing."""
+    os.makedirs(directory, exist_ok=True)
+    source = Path(os.environ["SYSTEMROOT"], "System32", "version.dll")
+    return Path(shutil.copyfile(source, directory / "n.dll"))
 
 
 def deny_unlink(monkeypatch, directory, denied):

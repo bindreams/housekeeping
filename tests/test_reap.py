@@ -459,6 +459,69 @@ def test_reap_marks_in_use_on_refusal(tmp_path, cycle, monkeypatch, capsys, own_
     assert f"kept {unit}: in use" in capsys.readouterr().err
 
 
+@pytest.fixture
+def loaded(monkeypatch):
+    """What `holds_loaded_file` answers per path, False unless a test states it. Errors are raised."""
+    answers = {}
+
+    def holds_loaded_file(path):
+        answer = answers.get(path, False)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(platform, "holds_loaded_file", holds_loaded_file)
+    return answers
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("answer", [True, InUse(errno.EBUSY, "being deleted")])
+def test_a_unit_with_a_loaded_file_is_in_use(
+    tmp_path, cycle, loaded, monkeypatch, capsys, dry, answer
+):
+    first, second, other = (make_unit(tmp_path, name) for name in "abc")
+    group = Group((first, second))
+    cycle(NOW, [group, other])
+    loaded[second] = answer
+    if dry:
+        monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    ctx, result = cycle(NOW + 3 * DAY, [group, other])
+    assert result == [other] and first.exists() and second.exists() and ctx.errors == []
+    assert ctx.state.last_used(group) == NOW + 3 * DAY
+    assert f"kept {first}: in use" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_a_unit_whose_files_cannot_be_checked_stays_and_is_reported(
+    tmp_path, cycle, loaded, monkeypatch, dry
+):
+    unit, other = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    cycle(NOW, [unit, other])
+    loaded[unit] = PermissionError(errno.EACCES, "denied", str(unit / "data"))
+    if dry:
+        monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    ctx, result = cycle(NOW + 3 * DAY, [unit, other])
+    assert result == [other] and unit.exists() and other.exists() == dry
+    [error] = ctx.errors
+    assert str(unit) in error and "denied" in error
+
+
+def test_each_unit_is_checked_for_loaded_files_just_before_its_delete(tmp_path, cycle, monkeypatch):
+    """A check of all units first would leave a program minutes to start in the last one."""
+    units = [make_unit(tmp_path, name) for name in "ab"]
+    fresh = make_unit(tmp_path, "fresh")
+    cycle(NOW, units)
+    seen = []
+
+    def holds_loaded_file(path):
+        seen.append((path, [unit.exists() for unit in units]))
+        return False
+
+    monkeypatch.setattr(platform, "holds_loaded_file", holds_loaded_file)
+    cycle(NOW + 3 * DAY, [*units, fresh])
+    assert seen == [(units[0], [True, True]), (units[1], [False, True])]
+
+
 def test_a_file_that_an_own_delete_misses_is_an_error_not_a_vanished_unit(tmp_path, cycle):
     unit = make_unit(tmp_path)
     cycle(NOW, [unit])

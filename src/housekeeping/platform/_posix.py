@@ -57,6 +57,11 @@ def leads_away(link: Path, root: Path) -> bool:
     return False
 
 
+def holds_loaded_file(path: Path) -> bool:
+    """Never: `used_paths` has every file that a process runs or maps."""
+    return False
+
+
 def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
     return os.path.realpath(path, strict=strict)
 

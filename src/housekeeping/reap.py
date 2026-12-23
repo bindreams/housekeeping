@@ -269,6 +269,13 @@ class _Reap:
     def busy(self, paths: tuple[Path, ...], snapshot: frozenset[str]) -> bool:
         return any(in_use(path, snapshot) for path in paths)
 
+    def loaded(self, paths: tuple[Path, ...]) -> bool:
+        """Ask here, not in `trash.remove`: an own `delete` changes more before it calls that."""
+        try:
+            return any(platform.holds_loaded_file(path) for path in paths)
+        except InUse:
+            return True
+
     def mark_in_use(self, unit: Unit) -> None:
         """Being in use is a use now for idle mode. It keeps the age for age mode."""
         state = self.ctx.state
@@ -287,7 +294,12 @@ class _Reap:
                 self.tell(f"kept {key(unit)}: in-use check unknown")
             picks = []
         for unit, plan in picks:
-            if self.busy(members(unit), snapshot):
+            try:
+                used = self.busy(members(unit), snapshot) or self.loaded(members(unit))
+            except OSError as error:
+                self.fail(unit, error)
+                continue
+            if used:
                 self.mark_in_use(unit)
             else:
                 counted, actual = self.remove(unit, plan)

@@ -35,6 +35,7 @@ __all__ = [
     "atime_tracked",
     "canonical",
     "has_long_component",
+    "holds_loaded_file",
     "is_link",
     "leads_away",
     "lstat",
@@ -426,19 +427,29 @@ class HandleDir:
                 code = errno.ENOTDIR if is_directory else errno.EISDIR
                 raise OSError(code, os.strerror(code), str(shown))
             try:
-                return _win32.delete(entry, shown)
-            except PermissionError:
-                # Where the attribute is ignored, it is not why, and it must not change.
-                if not attributes & _win32.ATTRIBUTE_READONLY or _win32.ignores_read_only(entry):
+                self._delete(name, entry, attributes)
+            except PermissionError as error:
+                if error.winerror != _ACCESS_DENIED or not _is_known_to_be_used(entry, shown):
                     raise
-            with self._entry(name, _win32.WRITE_ATTRIBUTES) as same:  # `entry` pins it
-                _win32.set_attributes(same, attributes & ~_win32.ATTRIBUTE_READONLY, shown)
-                try:
-                    _win32.delete(entry, shown)
-                # Every hard link of a file shares the attribute, also one outside. No guarantee:
-                # a kill or a lost connection skips this, a limit that the README states.
-                finally:
-                    _win32.set_attributes(same, attributes, shown)
+                raise InUse(None, error.strerror, str(shown), error.winerror) from error
+
+    def _delete(self, name: str, entry: int, attributes: int) -> None:
+        """Delete the open `entry`. When it returns or raises, that is the only handle on it."""
+        shown = self.path / name
+        try:
+            return _win32.delete(entry, shown)
+        except PermissionError:
+            # Where the attribute is ignored, it is not why, and it must not change.
+            if not attributes & _win32.ATTRIBUTE_READONLY or _win32.ignores_read_only(entry):
+                raise
+        with self._entry(name, _win32.WRITE_ATTRIBUTES) as same:  # `entry` pins it
+            _win32.set_attributes(same, attributes & ~_win32.ATTRIBUTE_READONLY, shown)
+            try:
+                _win32.delete(entry, shown)
+            # Every hard link of a file shares the attribute, also one outside. No guarantee:
+            # a kill or a lost connection skips this, a limit that the README states.
+            finally:
+                _win32.set_attributes(same, attributes, shown)
 
     def _entry(self, name: str, access: int) -> AbstractContextManager[int]:
         share, shown = _win32.SHARE_READ_WRITE, self.path / name
@@ -462,6 +473,13 @@ class HandleDir:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _is_known_to_be_used(handle: int, shown: Path) -> bool:
+    try:
+        return _win32.is_used(handle, shown)
+    except OSError:
+        return False
 
 
 def open_dir(
@@ -592,17 +610,71 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
         _win32.close(handle)
 
 
+# Loaded files -----
+
+_IMAGE_START = b"MZ"  # Windows loads no program or DLL that starts otherwise
+
+
+def holds_loaded_file(path: Path) -> bool:
+    """Ask Windows about each file. The names that it gives for the files of a process can be old
+    ones, or those of another hard link.
+
+    A file that a process mapped as data and closed is not looked for.
+    """
+    if _place(canonical(str(path))):
+        return False
+    try:
+        mode = lstat(path).st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(mode):
+        return not stat.S_ISLNK(mode) and _is_loaded(path)
+    pending = [os.fspath(path)]
+    while pending:
+        try:
+            with scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif _is_loaded(entry.path):
+                        return True
+        except FileNotFoundError:  # the directory vanished
+            continue
+    return False
+
+
+def _is_loaded(file: str | os.PathLike) -> bool:
+    """Whether a process uses the file, if Windows can load it or its contents are refused."""
+    try:
+        with read_quietly(file) as fd:
+            is_image = os.read(fd, len(_IMAGE_START)) == _IMAGE_START
+            return is_image and _win32.is_used(msvcrt.get_osfhandle(fd), file)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass  # ask below, when the handle for reading, which would count, is closed
+    name, rights = _extended(file), _win32.READ_ATTRIBUTES
+    try:
+        with _win32.opened(name, rights, _win32.SHARE_ALL, file) as handle:
+            return _win32.is_used(handle, file)
+    except FileNotFoundError:
+        return False
+
+
 # The in-use snapshot -----
 
 
-_SNAPSHOT_SOURCES = "program, mapped files, working directory or arguments"
+_SNAPSHOT_SOURCES = "working directory or arguments"
 
 
 def used_paths() -> frozenset[str]:
-    """Paths that processes of this user run, map, work in or name as arguments.
+    """Paths that processes of this user work in or name as arguments.
 
-    Open files are left out, because `move` refuses a unit with one. One line is logged for
-    each process of this user that denies access, and one for all whose owner is not known.
+    Open files are left out, because `move` refuses a unit with one. Programs and DLLs are left
+    to `holds_loaded_file`. One line is logged for each process of this user that denies access,
+    and one for all whose owner is not known.
     """
     try:
         owner = psutil.Process().username()
@@ -639,9 +711,9 @@ def _belongs_to(proc: psutil.Process, owner: str, denied: list[str]) -> bool:
 class _Snapshot:
     """The used paths, in the form that `canonical` gives a unit.
 
-    Nothing on the network is opened, see `_beyond`. So such a path goes in as text. Its unit matches only if the process spelled the path as it
-    is on the disk, without a link or a short name. `move` refuses the unit in every use but one:
-    a process that only names the path as an argument.
+    Nothing on the network is opened, see `_beyond`. So such a path goes in as text. Its unit
+    matches only if the process spelled the path as it is on the disk, without a link or a short
+    name.
     """
 
     def __init__(self) -> None:
@@ -650,10 +722,8 @@ class _Snapshot:
         self._target = functools.cache(_link_target)
 
     def add(self, proc: psutil.Process, denied: list[str]) -> None:
-        self._each(self._program, [call(proc, "exe", denied)])
         self._each(self._directory, [call(proc, "cwd", denied)])
         self._each(self._argument, call(proc, "cmdline", denied) or ())
-        self._each(self._mapped, [m.path for m in call(proc, "memory_maps", denied) or ()])
 
     def _each(self, add: Callable[[str], None], paths: Iterable[str | None]) -> None:
         """Many processes use the same path, and an open takes 2 ms."""
@@ -661,17 +731,6 @@ class _Snapshot:
             if path and (add, path) not in self._done:
                 self._done.add((add, path))
                 add(path)
-
-    def _program(self, path: str) -> None:
-        if path := _file_path(path):
-            self.found.add(_beyond(path, self._target) or canonical(path))
-
-    def _mapped(self, path: str) -> None:
-        """Windows gives the names as they are on the disk, except that a short name stays."""
-        if path := _file_path(path):
-            self.found.add(
-                _beyond(path, self._target) or (canonical(path) if "~" in path else path)
-            )
 
     def _directory(self, path: str) -> None:
         """The working directory. Reached by a link, it uses the link too."""
@@ -686,9 +745,8 @@ class _Snapshot:
             if not (file := _file_path(spelled)):
                 continue
             parent, name = os.path.split(file)
-            if beyond := _beyond(
-                parent, self._target
-            ):  # the last name may be a link, which is the unit
+            # The last name may be a link, which is the unit.
+            if beyond := _beyond(parent, self._target):
                 self.found.add(os.path.join(beyond, name))
             elif os.path.lexists(_extended(file)):
                 self.found.add(canonical(file))
@@ -697,8 +755,8 @@ class _Snapshot:
 def _file_path(path: str) -> str | None:
     """The plain form of an absolute path that can lead to a file, else None.
 
-    None for a device, a pipe, and a path without a drive: psutil gives one for a volume that
-    has no letter. An open of a pipe would take the place of its client.
+    None for a device, a pipe, and a path without a drive. An open of a pipe would take the place
+    of its client.
     """
     path = os.path.normpath(path)
     if path.startswith(_DEVICE_PREFIX):  # `\\.\C:\x` is a file too

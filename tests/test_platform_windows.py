@@ -21,21 +21,25 @@ from conftest import (
     SHARE,
     _windows_handle,
     before,
+    child,
     dir_type,
+    dll_in,
     free_letter,
     hold_lock,
+    loading,
     long_path,
     names_that_say_little,
     set_times,
     unlistable,
 )
 
-from housekeeping import platform, trash, units
+from housekeeping import TRACKED, platform, trash, units
 from housekeeping.config import Config
 from housekeeping.evidence import look
 from housekeeping.files import read_foreign
 from housekeeping.inuse import in_use, used_paths
 from housekeeping.platform import InUse, InUseUnknown, _win32
+from housekeeping.reap import Context, reap
 from housekeeping.references import Archives, Doubt
 from housekeeping.state import State
 from housekeeping.trash import Leftover, Vanished, purge, remove
@@ -148,9 +152,14 @@ def watch_read_only(monkeypatch, outside: Path, *, directory: str | None = None)
 
 @contextmanager
 def running(program: Path | str, cwd: Path | str | None = None):
-    """Run the program, a copy of cmd.exe. Its file is mapped as soon as Popen returns."""
+    """Run the program, a copy of cmd.exe. Its file is mapped as soon as Popen returns.
+
+    Its command line does not name it, so the snapshot of used paths does not either.
+    """
     null = subprocess.DEVNULL
-    with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=null, stderr=null, cwd=cwd):
+    with subprocess.Popen(
+        ["tool"], executable=program, stdin=subprocess.PIPE, stdout=null, stderr=null, cwd=cwd
+    ):
         yield  # the exit closes stdin, and then waits: cmd.exe ends at the end of its input
 
 
@@ -203,22 +212,6 @@ def privileges_off(*names: str):
         for old in saved:
             advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(old), 0, None, None)
         _winapi.CloseHandle(token.value)
-
-
-@contextmanager
-def child(code: str, *args: object, **options):
-    """Run Python code in a child that prints a line when it is ready. It ends with the block."""
-    process = subprocess.Popen(
-        [sys.executable, "-c", code, *map(str, args)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, **options,
-    )  # fmt: skip
-    try:
-        assert process.stdout.readline() == "ready\n"
-        yield process
-    finally:
-        process.stdin.close()
-        process.wait()
-        process.stdout.close()
 
 
 WAIT = "import sys; print('ready', flush=True); sys.stdin.read()"
@@ -431,19 +424,71 @@ def test_a_read_only_entry_is_deleted_where_its_attribute_cannot_be_written(
         assert not unit.exists() and rest() == [] and read_only(outside)
 
 
-def test_a_read_only_program_that_is_running_keeps_its_attribute(unit, monkeypatch):
+# The two ways to delete a read-only entry: past the attribute, and by clearing it.
+EVERY_WAY = pytest.mark.parametrize("lacking", [None, older_file_system, older_windows])
+
+
+@EVERY_WAY
+@pytest.mark.parametrize("attribute", [False, True])
+def test_a_program_that_is_running_is_in_use_and_keeps_its_attribute(
+    unit, monkeypatch, lacking, attribute
+):
     """Windows refuses to delete it, with the same error as for the attribute."""
+    if lacking:
+        lacking(monkeypatch)
     program = unit / "program.exe"
     shutil.copyfile(os.environ["COMSPEC"], program)
-    set_read_only(program)
-    seen = watch_read_only(monkeypatch, program)
-    with (
-        platform.open_dir(unit, grantable=True) as top,
-        running(program),
-        pytest.raises(PermissionError),
-    ):
+    if attribute:
+        set_read_only(program)
+    with platform.open_dir(unit, grantable=True) as top:
+        with running(program):
+            with pytest.raises(InUse) as raised:
+                top.unlink("program.exe")
+            assert raised.value.filename == str(program)
+            assert read_only(program) == attribute
         top.unlink("program.exe")
-    assert set(seen) == {("outside", True)} and read_only(program)
+        assert not program.exists()
+
+
+def deny_delete(handle, shown):
+    raise _win32.error(5, shown)
+
+
+@EVERY_WAY
+def test_a_refused_delete_of_a_file_that_nobody_uses_is_a_permission_error(
+    unit, monkeypatch, lacking
+):
+    if lacking:
+        lacking(monkeypatch)
+    set_read_only(unit / "top")
+    monkeypatch.setattr(_win32, "delete", deny_delete)
+    with platform.open_dir(unit, grantable=True) as top, pytest.raises(PermissionError):
+        top.unlink("top")
+    assert read_only(unit / "top")
+
+
+def no_answer(*args):
+    """As NtQueryInformationFile for a file system that does not know the question."""
+    invalid_device_request = 0xC0000010
+    return invalid_device_request
+
+
+def test_a_refused_delete_is_a_permission_error_when_windows_cannot_say_who_uses_the_file(
+    unit, monkeypatch
+):
+    monkeypatch.setattr(_win32, "_NtQueryInformationFile", no_answer)
+    monkeypatch.setattr(_win32, "delete", deny_delete)
+    with platform.open_dir(unit, grantable=True) as top, pytest.raises(PermissionError):
+        top.unlink("top")
+
+
+def test_a_moved_unit_with_a_loaded_dll_waits_for_a_purge_after_its_process(unit, config, rest):
+    """A DLL, because cmd.exe opens its own program now and then, and the move refuses that."""
+    with loading(dll_in(unit / "sub")):
+        assert remove(unit, config).removed == (0,)
+        assert not unit.exists()
+        assert purge(config) == [] and len(rest()) == 1
+    assert purge(config) == [] and rest() == []
 
 
 @pytest.mark.parametrize("lacking", [older_file_system, older_windows])
@@ -1421,16 +1466,244 @@ def test_a_lock_leaves_no_handle(tmp_path):
     assert handles() == count
 
 
-# The snapshot of used paths =====
+# Loaded files =====
 
 
-def short_path(path: Path) -> str:
-    """The path in its 8.3 names."""
-    buffer = ctypes.create_unicode_buffer(32768)
+@pytest.mark.parametrize("length", [100, 239, 260, 600])
+def test_a_loaded_dll_is_found_at_any_length(tmp_path, length):
+    unit = directory = tmp_path / "unit"
+    while len(str(directory / "n.dll")) < length:
+        directory /= "d" * min(100, max(1, length - len(str(directory / "n.dll")) - 1))
+    dll = dll_in(long_path(directory))
+    with loading(dll):
+        assert platform.holds_loaded_file(unit)
+    assert not platform.holds_loaded_file(unit)
+
+
+@pytest.mark.parametrize("first", ["archive", "venv"])
+def test_a_dll_with_two_names_is_found_by_both(tmp_path, first):
+    """As uv's hard links. Windows calls it by the name that was loaded first."""
+    archive = dll_in(tmp_path / "archive")
+    (tmp_path / "venv").mkdir()
+    venv = tmp_path / "venv" / "n.dll"
+    os.link(archive, venv)
+    one, two = (archive, venv) if first == "archive" else (venv, archive)
+    with loading(one) as earlier, loading(two):
+        earlier.stdin.close()
+        earlier.wait()
+        assert platform.holds_loaded_file(archive.parent)
+        assert platform.holds_loaded_file(venv.parent)
+
+
+def test_a_dll_whose_directory_was_renamed_is_found(tmp_path):
+    with loading(dll_in(tmp_path / "before" / "sub")):
+        os.rename(tmp_path / "before", tmp_path / "after")
+        dll_in(tmp_path / "before" / "sub")
+        assert platform.holds_loaded_file(tmp_path / "after")
+        assert not platform.holds_loaded_file(tmp_path / "before")
+
+
+def test_a_read_only_dll_is_found_and_keeps_its_attribute(tmp_path):
+    dll = dll_in(tmp_path / "unit")
+    set_read_only(dll)
+    try:
+        with loading(dll):
+            assert platform.holds_loaded_file(dll.parent)
+        assert not platform.holds_loaded_file(dll.parent) and read_only(dll)
+    finally:
+        os.chmod(dll, stat.S_IWRITE)
+
+
+def test_a_dll_that_may_not_be_read_is_found(tmp_path):
+    dll = dll_in(tmp_path / "unit")
+    with loading(dll), denied(dll, "RD"):
+        with pytest.raises(PermissionError):
+            dll.read_bytes()
+        assert platform.holds_loaded_file(dll.parent)
+    with denied(dll, "RD"):
+        assert not platform.holds_loaded_file(dll.parent)
+
+
+def test_a_running_program_is_found(tmp_path):
+    program = program_in(tmp_path / "unit" / "sub")
+    with running(program):
+        assert platform.holds_loaded_file(tmp_path / "unit")
+        assert not platform.holds_loaded_file(dll_in(tmp_path / "other").parent)
+    assert not platform.holds_loaded_file(tmp_path / "unit")
+
+
+def test_a_unit_that_is_one_file_is_found(tmp_path):
+    dll = dll_in(tmp_path / "cache")
+    with loading(dll):
+        assert platform.holds_loaded_file(dll)
+    assert not platform.holds_loaded_file(dll)
+
+
+def test_a_dll_loaded_by_a_short_name_is_found(tmp_path):
+    dll = dll_in(tmp_path / "LongDirectory")
+    run = ["fsutil", "file", "setshortname", str(dll.parent), "SHORTU"]
+    subprocess.run(run, check=True, capture_output=True)
+    with loading(tmp_path / "SHORTU" / "n.dll"):
+        assert platform.holds_loaded_file(dll.parent)
+
+
+@pytest.fixture
+def second_letter():
+    """Another drive letter for the volume of C:."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    if not kernel32.GetShortPathNameW(str(path), buffer, len(buffer)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return buffer.value
+    letter, target = free_letter(), ctypes.create_unicode_buffer(32768)
+    raw_target, exact_remove = 0x1, 0x1 | 0x2 | 0x4
+    assert kernel32.QueryDosDeviceW("C:", target, len(target))
+    assert kernel32.DefineDosDeviceW(raw_target, letter, target.value)
+    yield letter
+    assert kernel32.DefineDosDeviceW(exact_remove, letter, target.value)
+
+
+def test_a_dll_loaded_by_a_second_drive_letter_is_found(tmp_path, second_letter):
+    assert tmp_path.drive == "C:"
+    dll = dll_in(tmp_path / "unit")
+    other = Path(f"{second_letter}{str(dll)[2:]}")
+    with loading(other):
+        assert platform.holds_loaded_file(dll.parent)
+    with loading(dll):
+        assert platform.holds_loaded_file(other.parent)
+
+
+@pytest.mark.parametrize("name", ["unit.", "unit ", f"{SMILE}unit"])
+def test_a_dll_below_a_name_that_win32_would_change_is_found(tmp_path, name):
+    """Loaded by a hard link: LoadLibrary drops the final dot of a directory at any spelling."""
+    os.link(dll_in(Path(literal(tmp_path, name))), tmp_path / "venv.dll")
+    lookalike = dll_in(tmp_path / "unit").parent
+    with loading(tmp_path / "venv.dll"):
+        assert platform.holds_loaded_file(tmp_path / name)
+        assert not platform.holds_loaded_file(lookalike)
+
+
+def test_a_file_that_a_process_keeps_to_itself_is_found(unit):
+    with unlistable(unit / "a" / "b" / "file"):
+        assert platform.holds_loaded_file(unit)
+    assert not platform.holds_loaded_file(unit)
+
+
+def test_a_dll_that_many_processes_use_is_found():
+    """The list of the processes is longer than the first buffer for it."""
+    assert platform.holds_loaded_file(Path(os.environ["SYSTEMROOT"], "System32", "ntdll.dll"))
+
+
+def test_links_are_not_followed_to_loaded_files(tmp_path, unit):
+    dll = dll_in(tmp_path / "outside")
+    (unit / "file-link").symlink_to(dll)
+    (unit / "dir-link").symlink_to(dll.parent, target_is_directory=True)
+    junction(unit / "junction", dll.parent)
+    with loading(dll):
+        for path in (unit, unit / "file-link", unit / "dir-link", unit / "junction"):
+            assert not platform.holds_loaded_file(path)
+
+
+def test_an_entry_that_cannot_be_opened_by_any_program_is_no_loaded_file(unit):
+    """A socket is one: an open that follows it fails, and not for a missing right."""
+    af_unix = 0x80000023
+    set_reparse_data(unit / "a" / "b" / "file", af_unix, b"")
+    with pytest.raises(OSError):
+        (unit / "a" / "b" / "file").read_bytes()
+    assert not platform.holds_loaded_file(unit)
+
+
+def test_a_path_that_vanished_holds_no_loaded_file(tmp_path, unit, monkeypatch):
+    assert not platform.holds_loaded_file(tmp_path / "missing")
+    file, directory = unit / "a" / "b" / "file", unit / "a" / "b"
+    gone = before(monkeypatch, _win32, "open_file", file.unlink, lambda name, *_: "file" in name)
+    assert not platform.holds_loaded_file(unit)
+    assert gone()
+    listed = lambda path: str(path).endswith("b")
+    gone = before(monkeypatch, os, "scandir", directory.rmdir, listed)
+    assert not platform.holds_loaded_file(unit)
+    assert gone()
+
+
+def test_a_directory_that_cannot_be_listed_is_an_error(unit):
+    with denied(unit / "a" / "b", "RD"), pytest.raises(PermissionError) as raised:
+        platform.holds_loaded_file(unit)
+    assert raised.value.filename == str(unit / "a" / "b")
+
+
+def test_a_file_of_which_windows_cannot_say_who_uses_it_is_an_error(unit, monkeypatch):
+    monkeypatch.setattr(_win32, "_NtQueryInformationFile", no_answer)
+    assert not platform.holds_loaded_file(unit)  # no file there that a process can load
+    dll = dll_in(unit)
+    with pytest.raises(OSError) as raised:
+        platform.holds_loaded_file(unit)
+    assert raised.value.filename == str(dll) and not isinstance(raised.value, FileNotFoundError)
+
+
+def test_a_unit_on_a_share_is_left_to_the_move(tmp_path, network_drive):
+    letter, _ = network_drive
+    dll = dll_in(tmp_path / "unit")
+    unit = Path(f"{letter}{str(dll.parent)[2:]}")
+    with loading(unit / dll.name):
+        assert not platform.holds_loaded_file(unit)
+        with pytest.raises(InUse):
+            platform.move(unit, unit.with_name("moved"))
+
+
+def test_the_check_for_loaded_files_leaves_the_atime_and_no_handle(unit):
+    dll = dll_in(unit)
+    files = [dll, unit / "top"]
+    for file in files:
+        os.utime(file, OLD)
+    platform.holds_loaded_file(unit)
+    count = handles()
+    platform.holds_loaded_file(unit)
+    assert handles() == count
+    assert [os.stat(file).st_atime for file in files] == [OLD[0]] * 2
+
+
+@pytest.fixture
+def night(monkeypatch):
+    """One whole run at a time, with the real in-use check."""
+
+    def run(at: float, unit: Path):
+        monkeypatch.setenv("HOUSEKEEPING_NOW", str(at))
+        ctx = Context.start("demo")
+        try:
+            result = reap(ctx, [unit], idle=TRACKED)
+            ctx.state.save()
+        finally:
+            ctx.close()
+        return ctx, result
+
+    return run
+
+
+@pytest.mark.parametrize("by", ["a DLL", "a program"])
+def test_a_unit_with_a_loaded_file_stays_until_its_process_ends(
+    tmp_path, night, monkeypatch, capsys, by
+):
+    day, now = 86400, time.time() + 60
+    if by == "a DLL":
+        file, venv = dll_in(tmp_path / "cache" / "unit"), tmp_path / "venv.dll"
+        os.link(file, venv)
+        using = loading(venv)
+    else:
+        file = program_in(tmp_path / "cache" / "unit")
+        using = running(file)
+    unit = file.parent
+    with using:
+        assert night(now, unit)[1] == []
+        with monkeypatch.context() as patch:
+            patch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+            ctx, result = night(now + 3 * day, unit)
+        assert result == [] and ctx.errors == []
+        assert f"kept {unit}: in use" in capsys.readouterr().err
+        ctx, result = night(now + 3 * day, unit)
+        assert result == [] and ctx.errors == [] and file.exists()
+        assert f"kept {unit}: in use" in capsys.readouterr().err
+        assert ctx.state.last_used(unit) == now + 3 * day
+    ctx, result = night(now + 7 * day, unit)
+    assert result == [unit] and ctx.errors == [] and not unit.exists()
+
+
+# The snapshot of used paths =====
 
 
 def program_in(directory: Path) -> Path:
@@ -1452,7 +1725,7 @@ class Proc:
 
     def __init__(self, pid=77, **answers):
         self.pid = pid
-        self._answers = {"name": "tool", "exe": "", "cwd": None, "cmdline": [], "memory_maps": []}
+        self._answers = {"name": "tool", "cwd": None, "cmdline": []}
         self._answers |= answers
 
     def __getattr__(self, name):
@@ -1470,29 +1743,13 @@ def processes(monkeypatch):
     return lambda *procs: monkeypatch.setattr(psutil, "process_iter", lambda: iter(procs))
 
 
-def test_used_paths_has_running_exe_and_cwd(tmp_path):
-    program = program_in(tmp_path / "Programs" / "Unit")
+def test_used_paths_has_the_working_directory(tmp_path):
     work = tmp_path / "Work" / "Unit"
     work.mkdir(parents=True)
-    with running(str(program).upper(), cwd=str(work).lower()):
+    with child(WAIT, cwd=str(work).lower()):
         paths = used_paths()
-    for path in (program, *program.parents, work, *work.parents):
+    for path in (work, *work.parents):
         assert str(path) in paths
-
-
-def test_a_program_started_by_its_short_name_is_in_the_snapshot(tmp_path):
-    program = program_in(tmp_path / "LongDirectory")
-    short = short_path(program)
-    assert "~" in short.removeprefix(short_path(tmp_path))  # else this volume makes no such names
-    with running(short):
-        assert str(program) in platform.used_paths()
-
-
-def test_a_mapped_file_with_a_short_name_is_in_the_snapshot(tmp_path, processes, owner):
-    program = program_in(tmp_path / "LongDirectory")
-    maps = [SimpleNamespace(path=short_path(program))]
-    processes(Proc(username=owner, memory_maps=maps))
-    assert platform.used_paths() == {str(program)}
 
 
 @pytest.mark.parametrize("kind", ["symlink", "junction"])
@@ -1548,11 +1805,8 @@ def test_an_argument_in_a_loop_of_links_ends(tmp_path, processes, owner):
 
 
 def test_a_path_without_a_drive_is_not_taken_for_one_on_this_drive(tmp_path, processes, owner):
-    """psutil gives such a path for a program on a volume without a drive letter."""
-    program = program_in(tmp_path / "unit")
-    rooted = str(program)[2:]
-    maps = [SimpleNamespace(path=rooted)]
-    processes(Proc(username=owner, exe=rooted, cmdline=[rooted], memory_maps=maps))
+    rooted = str(program_in(tmp_path / "unit"))[2:]
+    processes(Proc(username=owner, cmdline=[rooted]))
     assert platform.used_paths() == frozenset()
 
 
@@ -1634,8 +1888,7 @@ def test_an_argument_on_the_network_or_a_device_is_not_touched(
     }[way]
     with pipe() as (name, touched):
         path = f"{start}\\{name}"
-        maps = [SimpleNamespace(path=path)]
-        processes(Proc(username=owner, exe=path, cwd=path, cmdline=[path], memory_maps=maps))
+        processes(Proc(username=owner, cwd=path, cmdline=[path]))
         platform.used_paths()
         assert not touched()
     with pipe() as (name, touched):  # an open does show
@@ -1643,7 +1896,7 @@ def test_an_argument_on_the_network_or_a_device_is_not_touched(
         assert touched()
 
 
-@pytest.mark.parametrize("source", ["exe", "cwd", "cmdline", "memory_maps"])
+@pytest.mark.parametrize("source", ["cwd", "cmdline"])
 @pytest.mark.parametrize("by", ["letter", "share", "extended", "link"])
 def test_a_path_on_the_network_has_the_form_that_its_unit_gets(
     unit, tmp_path, processes, owner, network_drive, source, by
@@ -1659,8 +1912,7 @@ def test_a_path_on_the_network_has_the_form_that_its_unit_gets(
         "link": tmp_path / "link",
     }[by]
     path = f"{start}\\a"
-    answers = {"cmdline": [path], "memory_maps": [SimpleNamespace(path=path)]}
-    processes(Proc(username=owner, **{source: answers.get(source, path)}))
+    processes(Proc(username=owner, **{source: [path] if source == "cmdline" else path}))
     paths = used_paths()
     for root in (letter, share):
         assert in_use(Path(f"{root}{rest}"), paths)
@@ -1708,7 +1960,7 @@ def test_a_process_whose_owner_is_not_known_counts_and_is_logged(unit, processes
     assert "3 processes" in line and line.endswith(": other, tool") and str(unit) not in line
 
 
-@pytest.mark.parametrize("source", ["exe", "cwd", "cmdline", "memory_maps"])
+@pytest.mark.parametrize("source", ["cwd", "cmdline"])
 def test_a_process_that_denies_a_source_is_logged_once_without_its_arguments(
     unit, processes, owner, capsys, source
 ):
@@ -1723,7 +1975,7 @@ def test_a_process_that_is_gone_is_skipped(processes, owner, capsys):
     gone = psutil.NoSuchProcess(77)
     processes(
         Proc(username=gone),
-        Proc(username=owner, exe=gone, cwd=gone, cmdline=gone, memory_maps=gone),
+        Proc(username=owner, cwd=gone, cmdline=gone),
     )
     assert platform.used_paths() == frozenset() and blind_lines(capsys) == []
 

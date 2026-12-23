@@ -18,13 +18,17 @@ read_quietly(path): a context manager that yields an fd for reading a file this 
 not own. The atime stays as it was where the platform can keep it.
 move(src, dst): rename on one file system, atomically, to a path where nothing stands. Raises
 InUse when the platform refuses to move something in use, and OSError(EXDEV) across file systems.
-Dir.open, unlink and rmdir raise InUse when a process keeps the entry to itself.
+Dir.open, unlink and rmdir raise InUse when a process keeps the entry to itself, and unlink also
+when the platform does not delete a file that a process has loaded.
 move_back(src, dst): undo a move. It never replaces a file, a link or a directory with entries:
 when the path was used again, it raises OSError and both stay.
 sync_file(fd): make what was written to an open file survive a power loss. Dir.sync does the
 same for the names in a directory.
 used_paths(): the paths that processes of this user use, without the directories above them.
 Raises InUseUnknown. A process that hides what it uses is logged.
+holds_loaded_file(path): whether a process runs a program or uses a DLL that is a file at or below
+the path. A link is not followed. Raises OSError when that cannot be known. Always False on POSIX,
+where used_paths reports such files, and on a network share, where move refuses them.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
@@ -55,6 +59,7 @@ if sys.platform == "darwin":
         atime_tracked,
         canonical,
         has_long_component,
+        holds_loaded_file,
         is_link,
         leads_away,
         lstat,
@@ -80,6 +85,7 @@ elif sys.platform == "win32":
         atime_tracked,
         canonical,
         has_long_component,
+        holds_loaded_file,
         is_link,
         leads_away,
         lstat,
@@ -105,6 +111,7 @@ else:
         atime_tracked,
         canonical,
         has_long_component,
+        holds_loaded_file,
         is_link,
         leads_away,
         lstat,
@@ -133,6 +140,7 @@ __all__ = [
     "atime_tracked",
     "canonical",
     "has_long_component",
+    "holds_loaded_file",
     "is_link",
     "leads_away",
     "lstat",

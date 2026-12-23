@@ -126,14 +126,9 @@ addr = libc.mmap(None, 4096, 1, 2, fd, 0)  # PROT_READ, MAP_PRIVATE
 assert addr not in (None, ctypes.c_void_p(-1).value)
 os.close(fd)  # only the mapping keeps the file
 """
-if WINDOWS:
-    MMAP_ONLY = """
-import mmap, os, sys
-with open(os.environ['HK_PATH'], 'rb') as f:
-    view = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-"""
 
 
+@pytest.mark.posix  # Windows asks the files instead: holds_loaded_file
 def test_mapped_file_exe_and_ancestors(tmp_path, held):
     unit = tmp_path / "unit"
     unit.mkdir()

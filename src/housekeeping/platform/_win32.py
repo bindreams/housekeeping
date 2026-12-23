@@ -41,6 +41,7 @@ _OPEN_FOR_BACKUP_INTENT = 0x4000  # as CreateFileW's FILE_FLAG_BACKUP_SEMANTICS
 _OPEN_REPARSE_POINT = 0x200000
 _CASE_INSENSITIVE = 0x40
 
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 _STATUS_SHARING_VIOLATION = 0xC0000043
 _STATUS_DELETE_PENDING = 0xC0000056
 _FILE_NOT_FOUND = 2
@@ -56,6 +57,8 @@ _DISPOSITION_DELETE, _DISPOSITION_POSIX_SEMANTICS = 0x1, 0x2
 _DISPOSITION_IGNORE_READONLY = 0x10
 _FIRST_BUILD_TO_IGNORE_READONLY = 17763  # Windows 10 1809, as WinBase.h states
 _SUPPORTS_POSIX_UNLINK_RENAME = 0x400
+
+_PROCESS_IDS_USING_FILE = 47  # FILE_INFORMATION_CLASS
 
 _LOCK_FAIL_IMMEDIATELY, _LOCK_EXCLUSIVE = 0x1, 0x2
 _DWORD_MAX = 0xFFFFFFFF
@@ -108,6 +111,10 @@ class _Overlapped(ctypes.Structure):
     ]
 
 
+class _ProcessIds(ctypes.Structure):
+    _fields_ = [("Count", wintypes.ULONG), ("First", ctypes.c_size_t)]
+
+
 class _RenameInfo(ctypes.Structure):
     _fields_ = [
         ("ReplaceIfExists", wintypes.DWORD),
@@ -124,6 +131,11 @@ _NtCreateFile.argtypes = [
     ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.POINTER(_ObjectAttributes),
     ctypes.POINTER(_IoStatusBlock), wintypes.LPVOID, wintypes.ULONG, wintypes.ULONG,
     wintypes.ULONG, wintypes.ULONG, wintypes.LPVOID, wintypes.ULONG,
+]  # fmt: skip
+_NtQueryInformationFile = _ntdll.NtQueryInformationFile
+_NtQueryInformationFile.restype = wintypes.ULONG
+_NtQueryInformationFile.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(_IoStatusBlock), wintypes.LPVOID, wintypes.ULONG, ctypes.c_int,
 ]  # fmt: skip
 _RtlNtStatusToDosError = _ntdll.RtlNtStatusToDosError
 _RtlNtStatusToDosError.restype = wintypes.ULONG
@@ -185,9 +197,11 @@ def _check(done: int, path: str | os.PathLike | None = None) -> None:
         raise error(ctypes.get_last_error(), path)
 
 
-def _query_failed(what: str, shown: str | os.PathLike | None = None) -> OSError:
+def _query_failed(
+    what: str, shown: str | os.PathLike | None = None, code: int | None = None
+) -> OSError:
     """For a query about an open object: it exists, so never FileNotFoundError, whatever the code."""
-    why = ctypes.FormatError(ctypes.get_last_error()).strip()
+    why = ctypes.FormatError(ctypes.get_last_error() if code is None else code).strip()
     return OSError(errno.EIO, f"{what}: {why}", shown and os.fspath(shown))
 
 
@@ -333,6 +347,26 @@ def volume(handle: int) -> tuple[str, int]:
     ):
         raise _query_failed("the file system of an open entry is not known")
     return name.value, flags.value
+
+
+def is_used(handle: int, shown: str | os.PathLike) -> bool:
+    """Whether a process has the open file loaded, mapped or open, by any of its names.
+
+    This handle does not count. Every other one does, also one of this process.
+    """
+    size = 1024
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        status = _NtQueryInformationFile(
+            handle, ctypes.byref(_IoStatusBlock()), buffer, size, _PROCESS_IDS_USING_FILE
+        )
+        if status != _STATUS_INFO_LENGTH_MISMATCH:
+            break
+        size *= 2
+    if status:
+        code = _RtlNtStatusToDosError(status)
+        raise _query_failed("the processes that use a file are not known", shown, code)
+    return _ProcessIds.from_buffer(buffer).Count > 0
 
 
 def keep_access_time(handle: int, shown: str | os.PathLike) -> None:

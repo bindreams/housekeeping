@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import WINDOWS, hold_lock, run_chore, simulate_now, stamp
+from conftest import WINDOWS, dll_in, hold_lock, loading, run_chore, simulate_now, stamp
 from hookfixtures import (
     make_hook_repo,
     make_project,
@@ -403,6 +403,23 @@ def test_pre_commit_row_stored_in_another_case_is_deleted(home, tmp_path, now):
     assert result.returncode == 0, result.stderr
     assert not folder.exists()
     assert paths_in(root)[0] == ["/elsewhere/repoabc"]
+
+
+@pytest.mark.windows
+def test_a_repository_with_a_loaded_dll_keeps_its_rows_until_the_process_ends(home, tmp_path, now):
+    root = tmp_path / "pc"
+    dll, venv = dll_in(unit(root)), tmp_path / "venv.dll"
+    os.link(dll, venv)
+    row = str(dll.parent)
+    make_db(root, ("a", "1", row))
+    with loading(venv):
+        result = nights(home, now, root=root)
+        assert result.returncode == 0, result.stderr
+        assert f"kept {dll.parent}: in use" in result.stderr
+        assert dll.exists() and paths_in(root)[0] == [row]
+    result = chore(home, now + 6 * DAY, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not dll.parent.exists() and paths_in(root)[0] == []
 
 
 @pytest.mark.parametrize("where", ["config-root", "pre-commit-home", "xdg", "default"])
