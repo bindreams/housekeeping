@@ -1,3 +1,4 @@
+import logging
 import os
 import select
 import signal
@@ -6,10 +7,13 @@ import sys
 from contextlib import suppress
 
 import pytest
+from conftest import before
 
 from housekeeping import chores, cli
+from housekeeping.platform import ChoreProcess
 
 pytestmark = pytest.mark.posix  # sessions, killpg and signal.pause
+LOGGER = logging.getLogger(__name__)
 
 GRANDCHILD = """
 import os, signal, subprocess, sys
@@ -52,7 +56,7 @@ def test_run_kills_the_group_and_reaps_the_child_on_any_exception(monkeypatch, e
         with pytest.raises(type(error)):
             chores.run(
                 [sys.executable, "-c", GRANDCHILD],
-                env=dict(os.environ), cwd=None, out=writer, timeout=3.0,
+                env=dict(os.environ), cwd=None, out=writer, timeout=3.0, logger=LOGGER,
             )  # fmt: skip
         assert _InterruptedPopen.instance.returncode is not None
         os.close(writer)
@@ -136,7 +140,7 @@ def test_termination_while_the_chore_starts_kills_its_group(monkeypatch, point, 
         with cli._exit_on_termination(), pytest.raises(BaseException) as raised:
             chores.run(
                 [sys.executable, "-c", GRANDCHILD],
-                env=dict(os.environ), cwd=None, out=writer, timeout=60.0,
+                env=dict(os.environ), cwd=None, out=writer, timeout=60.0, logger=LOGGER,
             )  # fmt: skip
         if signum == signal.SIGINT:  # Ctrl-C ends the runner as it does outside the window
             assert type(raised.value) is KeyboardInterrupt
@@ -156,6 +160,48 @@ def test_termination_while_the_chore_starts_kills_its_group(monkeypatch, point, 
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+        os.close(reader)
+        if writer != -1:
+            os.close(writer)
+
+
+# A termination signal while the chore is killed =======================================
+
+
+@pytest.mark.usefixtures("default_signals")
+@pytest.mark.parametrize("ended_by", ["time limit", "signal", "error"])
+def test_termination_while_the_chore_is_killed_waits_for_the_kill(monkeypatch, ended_by):
+    """The first signal decides the exit. Without the hold, it would keep `killpg` from its work."""
+    reader, writer = os.pipe()
+    real = ChoreProcess.wait
+
+    def wait(self, timeout):
+        if ended_by == "signal":
+            signal.raise_signal(signal.SIGHUP)
+        if ended_by == "error":
+            raise ValueError("boom")
+        return real(self, timeout)
+
+    def signals():
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    signalled = before(monkeypatch, os, "killpg", signals)
+    try:
+        with cli._exit_on_termination(), pytest.raises(SystemExit) as raised:
+            chores.run(
+                [sys.executable, "-c", GRANDCHILD],
+                env=dict(os.environ), cwd=None, out=writer, timeout=0, logger=LOGGER,
+            )  # fmt: skip
+        assert signalled()
+        assert raised.value.code == 128 + (
+            signal.SIGHUP if ended_by == "signal" else signal.SIGTERM
+        )
+        os.close(writer)
+        writer = -1
+        assert _group_is_gone(reader), "a member of the chore's group survived"
+    finally:
         os.close(reader)
         if writer != -1:
             os.close(writer)

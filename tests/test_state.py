@@ -6,7 +6,7 @@ import pytest
 from conftest import WINDOWS
 
 from housekeeping import platform
-from housekeeping.state import State
+from housekeeping.state import State, write_atomically
 from housekeeping.units import Group
 
 
@@ -225,3 +225,12 @@ def test_save_keeps_a_key_over_path_max(tmp_path):
     path(tmp_path).write_text(json.dumps({"version": 1, "units": {unit: 5.0}, "extras": {}}))
     State.load(path(tmp_path)).save()
     assert json.loads(path(tmp_path).read_text())["units"] == {unit: 5.0}
+
+
+def test_a_file_whose_name_has_the_longest_length_can_be_written(tmp_path):
+    file = tmp_path / ("n" * 250 + ".json")
+    write_atomically(file, b"1")
+    write_atomically(file, b"2")
+    assert [
+        (entry.name, entry.read_bytes()) for entry in tmp_path.iterdir() if entry.is_file()
+    ] == [(file.name, b"2")]

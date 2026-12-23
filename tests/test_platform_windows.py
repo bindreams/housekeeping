@@ -35,7 +35,7 @@ from conftest import (
     unlistable,
 )
 
-from housekeeping import TRACKED, platform, trash, units
+from housekeeping import TRACKED, names, platform, trash, units
 from housekeeping.config import Config
 from housekeeping.evidence import look
 from housekeeping.files import read_foreign
@@ -541,7 +541,7 @@ def test_an_entry_whose_path_became_too_long_is_reported_and_stays(
     trash_name = base / ".housekeeping-trash" / HEX16
     entry = trash_name if via == "trash" else unit.with_name(f".housekeeping-trash-{HEX16}")
     if name == "claimed":
-        entry = entry.with_name(entry.name + units.CLAIMED_SUFFIX)
+        entry = entry.with_name(entry.name + names.CLAIMED_SUFFIX)
     length = 32767 - len(str(entry)) + len(str(unit))
     directory = long_path(unit) / "deep"
     while length - len(str(directory)) > 230:
@@ -1673,6 +1673,18 @@ def test_a_directory_that_cannot_be_listed_is_an_error(unit):
     with denied(unit / "a" / "b", "RD"), pytest.raises(PermissionError) as raised:
         platform.holds_loaded_file(unit)
     assert raised.value.filename == str(unit / "a" / "b")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [".housekeeping-trash", f".housekeeping-trash-{HEX16}", f".housekeeping-trash-{HEX16}-claimed"],
+)
+def test_what_housekeeping_left_in_a_unit_is_not_asked_about(unit, name):
+    own = dll_in(unit / "a" / name).parent
+    with loading(own / "n.dll"):
+        assert not platform.holds_loaded_file(unit)
+    with denied(own, "RD"):
+        assert not platform.holds_loaded_file(unit)
 
 
 def test_a_file_of_which_windows_cannot_say_who_uses_it_is_an_error(unit, monkeypatch):

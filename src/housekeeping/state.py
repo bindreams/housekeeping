@@ -111,7 +111,8 @@ def write_atomically(path: Path, data: bytes) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     # Not the tempfile module: on Windows it tries 2**31 names in a directory that an ACL protects.
-    name = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    # Without the name of the file, which can have the longest length already.
+    name = path.with_name(f"{secrets.token_hex(8)}.tmp")
     temp = open(name, "xb", opener=_for_this_user)  # noqa: SIM115
     try:
         with temp:

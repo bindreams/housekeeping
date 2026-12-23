@@ -58,6 +58,44 @@ def test_shell_style_expansion(home, monkeypatch):
     assert expand("~/z") == f"{home}/z"
 
 
+@pytest.mark.windows
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (r"\\server\share\x", r"\\server\share\x"),
+        (r"\\localhost\C$\x", r"\\localhost\C$\x"),
+        (r"C:\a\${VAR}\b", r"C:\a\D:\v\\w\b"),
+        (r"C:\a\${UNSET_VAR:-\\s\t}\b", r"C:\a\\\s\t\b"),
+        (r"${UNSET_VAR:-${UNSET_VAR:-\\s\C$\}}", "\\\\s\\C$\\"),
+        (r"C:\$Recycle.Bin\$${VAR}", r"C:\$Recycle.Bin\$D:\v\\w"),
+        ("C:\\cache\\", "C:\\cache\\"),
+        ("${VAR}$", r"D:\v\\w$"),
+    ],
+)
+def test_a_backslash_is_a_separator_on_windows(monkeypatch, value, expected):
+    monkeypatch.setenv("VAR", r"D:\v\\w")
+    assert expand(value) == expected
+
+
+@pytest.mark.windows
+def test_a_home_with_a_backslash_is_expanded(home):
+    assert expand(r"~\x") == f"{home}\\x"
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("quote", ["", "'"])
+def test_a_share_can_be_written_in_the_file(home, quote):
+    path = r"\\localhost\C$\trash"
+    write_config(home, f"trash-dirs:\n  - {quote}{path}{quote}\n")
+    assert config.load().trash_dirs == (Path(path),)
+
+
+@pytest.mark.posix
+def test_a_backslash_escapes_on_posix(monkeypatch):
+    monkeypatch.setenv("VAR", "v")
+    assert expand(r"/a\${VAR}/\\b/$VAR") == r"/a${VAR}/\b/v"
+
+
 def test_chore_section_expanded_deeply(home):
     write_config(
         home,

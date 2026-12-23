@@ -66,6 +66,11 @@ def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
     return os.path.realpath(path, strict=strict)
 
 
+def escape_literals(value: str) -> str:
+    """As it is: a backslash escapes, as in a shell."""
+    return value
+
+
 def has_long_component(path: str) -> bool:
     """True when a component is longer in bytes than the NAME_MAX of the nearest existing ancestor.
 
@@ -381,6 +386,11 @@ class ChoreProcess:
         with suppress(ProcessLookupError):
             os.killpg(self._process.pid, signal.SIGKILL)
         self._process.wait()
+
+    @property
+    def notes(self) -> list[tuple[str, str]]:
+        """Nothing to log."""
+        return []
 
 
 def raise_file_limit() -> list[tuple[str, str]]:

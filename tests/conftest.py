@@ -5,6 +5,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import zipfile
@@ -378,15 +379,57 @@ child.stdout.readline()
 {HOLD}"""
 
 
+# Run before HOLD: the access list of the process now denies every right to everybody.
+DENY = """
+import ctypes
+descriptor = ctypes.c_void_p()
+advapi32, kernel32 = ctypes.WinDLL("advapi32"), ctypes.WinDLL("kernel32")
+kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+advapi32.SetKernelObjectSecurity.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]
+assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    "D:(D;;0x1fffff;;;WD)", 1, ctypes.byref(descriptor), None
+)
+dacl = 4
+assert advapi32.SetKernelObjectSecurity(kernel32.GetCurrentProcess(), dacl, descriptor)
+"""
+HOLD_WITH_A_CHILD_THAT_DENIES = HOLD_WITH_A_CHILD.replace(repr(HOLD), repr(DENY + HOLD))
+
+
+@contextmanager
+def without_debug_privilege():
+    """This process may open only what the access lists allow, as one that is not elevated."""
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.AdjustTokenPrivileges.argtypes = [
+        wintypes.HANDLE, wintypes.BOOL, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.LPVOID,
+    ]  # fmt: skip
+    query, adjust, enabled = 0x8, 0x20, 0x2
+    luid, token = wintypes.LARGE_INTEGER(), wintypes.HANDLE()
+    this_process = wintypes.HANDLE(_winapi.GetCurrentProcess())
+    assert advapi32.OpenProcessToken(this_process, query | adjust, ctypes.byref(token))
+    assert advapi32.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(luid))
+
+    def adjust_to(attributes):
+        state = struct.pack("<LqL", 1, luid.value, attributes)
+        assert advapi32.AdjustTokenPrivileges(token, False, state, 0, None, None)
+
+    try:
+        adjust_to(0)
+        yield
+    finally:
+        adjust_to(enabled)
+        _winapi.CloseHandle(token.value)
+
+
 class WaitingProcess:
     """A process that runs HOLD."""
 
     def __init__(self, line):
         self._line = line
         with line.makefile("rb") as text:
-            pid = int(text.readline())
+            self.pid = int(text.readline())
         synchronize, terminate = 0x100000, 0x1
-        self._handle = _winapi.OpenProcess(synchronize | terminate, False, pid)
+        self._handle = _winapi.OpenProcess(synchronize | terminate, False, self.pid)
 
     def has_ended(self, *, within=0):
         """`within` is in seconds: the failure bound where nothing says that it has ended."""

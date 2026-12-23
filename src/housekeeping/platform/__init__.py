@@ -27,7 +27,7 @@ same for the names in a directory.
 used_paths(): the paths that processes of this user use, without the directories above them.
 Raises InUseUnknown. A process that hides what it uses is logged.
 holds_loaded_file(path): whether a process runs a program or uses a DLL that is a file at or below
-the path. A link is not followed. Raises OSError when that cannot be known, and InUse when the path
+the path. A link is not followed, and an entry that `names.is_own` names does not count. Raises OSError when that cannot be known, and InUse when the path
 changes while it looks. Always False on POSIX, where used_paths reports such files. Always False on a
 network share, where nothing is asked: `move` refuses a file that was loaded through that share, and
 a program that loaded it by another path is not seen.
@@ -35,7 +35,8 @@ canonical(path): the real path, in the form used_paths reports. A symlink keeps 
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
 ChoreProcess: a started chore whose whole tree kill_tree kills. On Windows the tree also ends with
-the chore, and with the runner, however that ends.
+the chore, and with the runner, however that ends. `notes`: what the runner has to log about its end,
+as raise_file_limit gives it.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
 EINVAL for what is no link, and another OSError for a link whose target cannot be known.
@@ -47,6 +48,8 @@ share itself: all but that share.
 mount_points(): the mount points that a delete could enter. Raises OSError when they are not known.
 None on Windows, where a volume mounted to a folder is a link.
 has_long_component(path): whether lstat's ENAMETOOLONG for the path means that no entry can have it.
+escape_literals(value): a value of the config file, with a backslash before each character that the
+expansion of variables treats as special and this platform does not.
 writable(directory): whether this user may create and delete entries in it.
 raise_file_limit(): raise the open-file limit; returns the notes to log.
 """
@@ -61,6 +64,7 @@ if sys.platform == "darwin":
         ChoreProcess,
         atime_tracked,
         canonical,
+        escape_literals,
         has_long_component,
         holds_loaded_file,
         is_link,
@@ -87,6 +91,7 @@ elif sys.platform == "win32":
         ChoreProcess,
         atime_tracked,
         canonical,
+        escape_literals,
         has_long_component,
         holds_loaded_file,
         is_link,
@@ -113,6 +118,7 @@ else:
         ChoreProcess,
         atime_tracked,
         canonical,
+        escape_literals,
         has_long_component,
         holds_loaded_file,
         is_link,
@@ -142,6 +148,7 @@ __all__ = [
     "InUseUnknown",
     "atime_tracked",
     "canonical",
+    "escape_literals",
     "has_long_component",
     "holds_loaded_file",
     "is_link",

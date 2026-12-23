@@ -8,8 +8,8 @@ from functools import partial
 from pathlib import Path
 
 from housekeeping import log, platform
+from housekeeping.names import is_own
 from housekeeping.platform import Dir, InUse
-from housekeeping.units import is_own
 
 
 @dataclass(frozen=True)

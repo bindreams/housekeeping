@@ -2,22 +2,33 @@
 
 import _thread
 import _winapi
+import ctypes
 import functools
+import logging
 import msvcrt
 import operator
 import os
 import signal
+import socket
 import subprocess
 import sys
+from contextlib import ExitStack
 
 import psutil
 import pytest
-from conftest import HOLD, HOLD_WITH_A_CHILD
+from conftest import (
+    HOLD,
+    HOLD_WITH_A_CHILD,
+    HOLD_WITH_A_CHILD_THAT_DENIES,
+    before,
+    without_debug_privilege,
+)
 
 from housekeeping import chores, cli
 from housekeeping.platform import ChoreProcess, _win32
 
 pytestmark = pytest.mark.windows
+LOGGER = logging.getLogger(__name__)
 
 
 def run(source, *, out=None, timeout=60.0):
@@ -25,7 +36,7 @@ def run(source, *, out=None, timeout=60.0):
     with open(os.devnull, "wb") as null:
         return chores.run(
             [sys.executable, "-c", source],
-            env=dict(os.environ), cwd=None, out=out or null.fileno(), timeout=timeout,
+            env=dict(os.environ), cwd=None, out=out or null.fileno(), timeout=timeout, logger=LOGGER,
         )  # fmt: skip
 
 
@@ -91,6 +102,71 @@ def test_a_signal_wakes_the_runner_while_it_waits(monkeypatch, waiting):
 @pytest.mark.parametrize("timeout", [1e7, 1e300])  # 0xFFFFFFFF ms are 4.3e6 s
 def test_a_time_limit_can_be_longer_than_one_wait_of_windows(timeout):
     assert run("raise SystemExit(7)", timeout=timeout) == "exit 7"
+
+
+# While the tree is killed =====
+
+
+@pytest.mark.usefixtures("default_signals")
+@pytest.mark.parametrize("ended_by", ["the time limit", "a signal", "the end of the chore"])
+@pytest.mark.parametrize(("owner", "name"), [(_win32, "terminate_job"), (psutil, "pids")])
+def test_termination_while_the_tree_is_killed_waits_for_the_kill(
+    monkeypatch, waiting, ended_by, owner, name
+):
+    """`pids` is asked after the kill, to wait for the end. The first signal decides the exit."""
+    tree = []
+
+    def act():
+        tree.extend([waiting(), waiting()])
+        if ended_by == "a signal":
+            signal.raise_signal(signal.SIGTERM)
+        if ended_by == "the end of the chore":
+            tree[1].release()
+
+    def signals():
+        signal.raise_signal(signal.SIGBREAK)
+        signal.raise_signal(signal.SIGINT)
+
+    before_wait(monkeypatch, act)
+    signalled = before(monkeypatch, owner, name, signals)
+    timeout = 0 if ended_by == "the time limit" else 60.0
+    with cli._exit_on_termination(), pytest.raises(SystemExit) as raised:
+        run(HOLD_WITH_A_CHILD, timeout=timeout)
+    ended = [process.has_ended() for process in tree]
+    assert signalled()
+    assert ended == [True, True]
+    first = signal.SIGTERM if ended_by == "a signal" else signal.SIGBREAK
+    assert raised.value.code == 128 + first
+
+
+def test_a_process_that_denies_its_own_user_is_named_and_not_awaited(monkeypatch, waiting, caplog):
+    """A debugger that does not go on keeps the process from its end."""
+    tree, kernel32 = [], ctypes.WinDLL("kernel32", use_last_error=True)
+    with ExitStack() as stack:
+
+        def act():
+            tree.extend([waiting(), waiting()])
+            assert kernel32.DebugActiveProcess(tree[0].pid)
+            stack.callback(kernel32.DebugActiveProcessStop, tree[0].pid)
+            stack.enter_context(without_debug_privilege())
+            with pytest.raises(PermissionError):
+                _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, tree[0].pid)
+
+        before_wait(monkeypatch, act)
+        status = run(HOLD_WITH_A_CHILD_THAT_DENIES, timeout=0)
+        ended = [process.has_ended() for process in tree]
+    assert status == "timed out"
+    assert ended == [False, True]
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().endswith(f": python.exe ({tree[0].pid})")
+    assert tree[0].has_ended(within=60)
+
+
+def test_no_process_of_the_system_is_named(caplog):
+    with without_debug_privilege():
+        assert run("") == "ok"
+    assert caplog.records == []
 
 
 # While the chore starts =====
@@ -179,6 +255,7 @@ def _refuse_by_psutil(self):
         (_win32, "create_job", _refuse),
         (_win32, "assign_to_job", _refuse),
         (psutil.Process, "resume", _refuse_by_psutil),
+        (socket, "socketpair", _refuse),
     ],
 )
 def test_a_start_that_fails_leaves_no_process_and_no_handle(
@@ -200,7 +277,9 @@ def test_a_program_that_does_not_exist_cannot_start():
     with open(os.devnull, "wb") as null:
         out, env = null.fileno(), dict(os.environ)
         before = psutil.Process().num_handles()
-        status = chores.run(["no-such-program"], env=env, cwd=None, out=out, timeout=60.0)
+        status = chores.run(
+            ["no-such-program"], env=env, cwd=None, out=out, timeout=60.0, logger=LOGGER
+        )
         assert psutil.Process().num_handles() == before
     assert status.startswith("cannot start (")
 

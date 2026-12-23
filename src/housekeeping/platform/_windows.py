@@ -15,13 +15,14 @@ import time
 import winreg
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
 from multiprocessing import connection
 from pathlib import Path
 from typing import Self
 
 import psutil
 
+from housekeeping.names import is_own
 from housekeeping.platform import _win32
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
@@ -40,6 +41,7 @@ __all__ = [
     "ChoreProcess",
     "atime_tracked",
     "canonical",
+    "escape_literals",
     "has_long_component",
     "holds_loaded_file",
     "is_link",
@@ -103,6 +105,11 @@ def _plain(path: str) -> str:
     if path[: len(_UNC_PREFIX)].upper() == _UNC_PREFIX:
         return "\\\\" + path[len(_UNC_PREFIX) :]
     return path.removeprefix(_PREFIX) if _ON_A_DRIVE.match(path) else path
+
+
+def escape_literals(value: str) -> str:
+    """A backslash separates components, so it cannot escape a `$`. Only `${` starts a variable."""
+    return re.sub(r"\\|\$(?!\{)", r"\\\g<0>", value)
 
 
 @contextmanager
@@ -657,13 +664,13 @@ def holds_loaded_file(path: Path) -> bool:
 
 
 def _files_below(directory: str) -> Iterator[str]:
-    """Every entry at any depth that is no directory and no link."""
+    """Every entry at any depth that is no directory and no link. What `is_own` names is left out."""
     pending = [directory]
     while pending:
         try:
             with scandir(pending.pop()) as entries:
                 for entry in entries:
-                    if entry.is_symlink():
+                    if entry.is_symlink() or is_own(entry.name):
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(entry.path)
@@ -831,6 +838,7 @@ def _file_path(path: str) -> str | None:
 # Chore processes -----
 
 _CREATE_SUSPENDED = 0x4
+_SocketPair = tuple[socket.socket, socket.socket]  # the reader and the writer
 _LONGEST_WAIT = 86400.0  # seconds: one wait of Windows ends at the latest after 49 days
 
 
@@ -851,11 +859,20 @@ def _die_with_this_process() -> int:
 
 
 class ChoreProcess:
-    """A chore in a job of its own, which no process of its tree can leave."""
+    """A chore in a job of its own, which no process of its tree can leave.
 
-    def __init__(self, process: subprocess.Popen, job: int) -> None:
+    When this process is killed, or ended by the close of its console, Windows only begins to end
+    the tree. A lock that this process held can be free before the tree is gone.
+    """
+
+    def __init__(
+        self, process: subprocess.Popen, job: int, wakeup: _SocketPair, resources: ExitStack
+    ) -> None:
         self._process = process
         self._job: int | None = job
+        self._wakeup = wakeup
+        self._resources = resources
+        self._refused: dict[int, str] = {}
 
     @classmethod
     def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
@@ -865,11 +882,18 @@ class ChoreProcess:
         that, and kills the chore.
         """
         _die_with_this_process()
-        job = _win32.create_job()
-        try:
+        flags = _CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP
+        # Without the flag, the chore of a process without a console opens a window. With it, the chore
+        # has a console of its own, so it could not write to an `out` that is the console of this one.
+        if not _win32.has_console():
+            flags |= subprocess.CREATE_NO_WINDOW
+        with ExitStack() as stack:
+            reader, writer = map(stack.enter_context, socket.socketpair())
+            job = _win32.create_job()
+            stack.callback(_win32.close, job)
             process = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
-                creationflags=_CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=flags,
             )  # fmt: skip
             try:
                 _win32.assign_to_job(job, int(process._handle))
@@ -878,10 +902,7 @@ class ChoreProcess:
                 process.kill()
                 process.wait()
                 raise
-        except BaseException:
-            _win32.close(job)
-            raise
-        return cls(process, job)
+            return cls(process, job, (reader, writer), stack.pop_all())
 
     def wait(self, timeout: float) -> int:
         """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
@@ -891,7 +912,7 @@ class ChoreProcess:
         """
         deadline = time.monotonic() + timeout
         chore = int(self._process._handle)
-        with _signals() as signals:
+        with _woken_by_signals(self._wakeup) as signals:
             while True:
                 left = min(max(deadline - time.monotonic(), 0), _LONGEST_WAIT)
                 ready = connection.wait([chore, signals], left)
@@ -905,24 +926,60 @@ class ChoreProcess:
         return self._process.returncode
 
     def kill_tree(self) -> None:
-        """Kill the tree, and wait until each process of it is gone, with its files and locks free.
+        """Kill the tree. Returns when every process of it that this user may open has ended, with
+        its files and locks free.
 
-        A process that is ending is no longer active in the job. So all processes of the system are
-        looked at. A process that was killed while it started another one can leave that one in the
-        job, so it goes on until the job is empty.
+        `notes` names the others. A process that cannot end, for example one that a driver holds,
+        keeps this from returning, and a signal does not change that.
         """
-        if self._job is None:
-            return
+        if self._job is not None:
+            self._end_all(self._job)
+            self._job = None
+        self._resources.close()
+
+    def _end_all(self, job: int) -> None:
+        """A process that is ending is not on the list of the job. So all processes of the system
+        are looked at too. A process that was killed while it started another one can leave that one
+        in the job, so it goes on until the list has none that can be opened.
+        """
+        looked = False
         while True:
-            _win32.terminate_job(self._job)
+            with ExitStack() as handles:  # held, so that no other process gets the same ID
+                listed = [
+                    process
+                    for pid in _win32.process_ids_in(job)
+                    if pid != self._process.pid  # its handle is there, whatever it denies
+                    if (process := self._opened(pid, job, handles))
+                ]
+                if looked and not listed:
+                    return
+                _win32.terminate_job(job)
+                self._process.wait()
+                for process in listed:
+                    _win32.wait_for_end(process)
             for pid in psutil.pids():
-                _win32.wait_if_in_job(pid, self._job)
-            if not _win32.has_active_processes(self._job):
-                break
-        self._process.wait()
-        # In this order, so that a signal in between never leads to a second close.
-        job, self._job = self._job, None
-        _win32.close(job)
+                with suppress(PermissionError), _win32.process_in_job(pid, job) as process:
+                    if process:
+                        _win32.wait_for_end(process)
+            looked = True
+
+    def _opened(self, pid: int, job: int, handles: ExitStack) -> int | None:
+        """A handle on a process from the list of the job. One that refuses is kept for `notes`."""
+        try:
+            return handles.enter_context(_win32.process_in_job(pid, job))
+        except PermissionError:
+            with suppress(psutil.NoSuchProcess):
+                self._refused[pid] = command(psutil.Process(pid))
+            return None
+
+    @property
+    def notes(self) -> list[tuple[str, str]]:
+        """The processes that `kill_tree` could not wait for, as (logger method, message)."""
+        if not self._refused:
+            return []
+        names = ", ".join(f"{name} ({pid})" for pid, name in self._refused.items())
+        why = "The runner cannot see the end of these processes of the chore. They deny access"
+        return [("warning", f"{why}: {names}")]
 
 
 def _resume(pid: int) -> None:
@@ -933,16 +990,15 @@ def _resume(pid: int) -> None:
 
 
 @contextmanager
-def _signals() -> Iterator[socket.socket]:
-    """A socket that has data once a signal with a handler arrived."""
-    reader, writer = socket.socketpair()
-    with reader, writer:
-        writer.setblocking(False)
-        previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
-        try:
-            yield reader
-        finally:
-            signal.set_wakeup_fd(previous)
+def _woken_by_signals(wakeup: _SocketPair) -> Iterator[socket.socket]:
+    """The reader. It has data once a signal with a handler arrived."""
+    reader, writer = wakeup
+    writer.setblocking(False)
+    previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+    try:
+        yield reader
+    finally:
+        signal.set_wakeup_fd(previous)
 
 
 def raise_file_limit() -> list[tuple[str, str]]:

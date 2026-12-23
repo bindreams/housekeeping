@@ -47,8 +47,10 @@ _STATUS_DELETE_PENDING = 0xC0000056
 _FILE_NOT_FOUND = 2
 _SHARING_VIOLATION = 32
 _LOCK_VIOLATION = 33
+_NO_SUCH_PROCESS = 87  # what OpenProcess gives: ERROR_INVALID_PARAMETER
 INVALID_NAME = 123
 PATH_TOO_LONG = 206
+_MORE_DATA = 234
 LINK_LOOP = 1921  # ERROR_CANT_RESOLVE_FILENAME
 
 _BASIC_INFO, _RENAME_INFO, _DISPOSITION_INFO = 0, 3, 4  # FILE_INFO_BY_HANDLE_CLASS
@@ -64,10 +66,10 @@ _LOCK_FAIL_IMMEDIATELY, _LOCK_EXCLUSIVE = 0x1, 0x2
 _DWORD_MAX = 0xFFFFFFFF
 _ON_THIS_MACHINE = (2, 3, 5, 6)  # GetDriveTypeW: removable, fixed, CD-ROM, RAM disk
 
-_JOB_ACCOUNTING, _JOB_EXTENDED_LIMITS = 1, 9  # JOBOBJECTINFOCLASS
+_JOB_PROCESS_IDS, _JOB_EXTENDED_LIMITS = 3, 9  # JOBOBJECTINFOCLASS
 _JOB_KILL_ON_CLOSE = 0x2000
 _QUERY_LIMITED_INFORMATION = 0x1000  # of a process
-_INFINITE = 0xFFFFFFFF
+_INFINITE = _WAIT_FAILED = 0xFFFFFFFF
 
 _MAX_PATH_LENGTH = 32767  # in units of UTF-16: what a UNICODE_STRING holds
 
@@ -129,13 +131,11 @@ class _RenameInfo(ctypes.Structure):
     ]
 
 
-class _JobAccounting(ctypes.Structure):
+class _JobProcessIds(ctypes.Structure):
     _fields_ = [
-        ("Times", ctypes.c_longlong * 4),
-        ("PageFaults", wintypes.DWORD),
-        ("TotalProcesses", wintypes.DWORD),
-        ("ActiveProcesses", wintypes.DWORD),
-        ("TerminatedProcesses", wintypes.DWORD),
+        ("Assigned", wintypes.DWORD),
+        ("Count", wintypes.DWORD),
+        ("First", ctypes.c_size_t),
     ]
 
 
@@ -211,6 +211,7 @@ _kernel32.IsProcessInJob.argtypes = [
 _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 _kernel32.OpenProcess.restype = wintypes.HANDLE
 _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
 _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 _mpr = ctypes.WinDLL("mpr")
 _mpr.WNetGetConnectionW.argtypes = [
@@ -547,31 +548,45 @@ def terminate_job(job: int) -> None:
     _check(_kernel32.TerminateJobObject(job, 1))
 
 
-def has_active_processes(job: int) -> bool:
-    """Whether a process of the job runs. One that is ending no longer counts, although it can still
-    hold files and locks.
+def process_ids_in(job: int) -> tuple[int, ...]:
+    """The processes of the job that run. One that is ending is no longer among them, although it
+    can still hold files and locks.
     """
-    found = _JobAccounting()
-    _check(
-        _kernel32.QueryInformationJobObject(
-            job, _JOB_ACCOUNTING, ctypes.byref(found), ctypes.sizeof(found), None
-        )
-    )
-    return found.ActiveProcesses > 0
+    size = 1024
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        if _kernel32.QueryInformationJobObject(job, _JOB_PROCESS_IDS, buffer, size, None):
+            break
+        _check(ctypes.get_last_error() == _MORE_DATA)
+        size *= 2
+    count = _JobProcessIds.from_buffer(buffer).Count
+    return tuple((ctypes.c_size_t * count).from_buffer(buffer, _JobProcessIds.First.offset))
 
 
-def wait_if_in_job(pid: int, job: int) -> None:
-    """Wait for the end of the process, with every handle of it closed, if it belongs to the job.
+@contextmanager
+def process_in_job(pid: int, job: int) -> Iterator[int | None]:
+    """A handle on the process, or None when it is gone or not in the job.
 
-    A process that is gone, or that this user may not open, is skipped.
+    PermissionError for a process that this user may not open, whether or not it is in the job.
     """
     process = _kernel32.OpenProcess(_SYNCHRONIZE | _QUERY_LIMITED_INFORMATION, False, pid)
     if not process:
+        _check(ctypes.get_last_error() == _NO_SUCH_PROCESS)
+        yield None
         return
     try:
         belongs = wintypes.BOOL()
         _check(_kernel32.IsProcessInJob(process, job, ctypes.byref(belongs)))
-        if belongs:
-            _kernel32.WaitForSingleObject(process, _INFINITE)
+        yield process if belongs else None
     finally:
         close(process)
+
+
+def wait_for_end(process: int) -> None:
+    """Wait until the process is gone, with every handle of it closed."""
+    _check(_kernel32.WaitForSingleObject(process, _INFINITE) != _WAIT_FAILED)
+
+
+def has_console() -> bool:
+    """Whether this process has a console, with a window or without one."""
+    return bool(_kernel32.GetConsoleCP())

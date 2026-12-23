@@ -24,15 +24,9 @@ from pathlib import Path
 
 from housekeeping import log, platform, sibling_dirs
 from housekeeping.config import Config
+from housekeeping.names import CLAIMED_SUFFIX, SIBLING_PREFIX, TRASH_NAME, is_sibling
 from housekeeping.platform import Dir, InUse
-from housekeeping.units import (
-    CLAIMED_SUFFIX,
-    SIBLING_PREFIX,
-    TRASH_NAME,
-    Group,
-    is_sibling,
-    members,
-)
+from housekeeping.units import Group, members
 
 _ENTRY_NAME = re.compile(f"[0-9a-f]{{16}}({CLAIMED_SUFFIX})?")
 

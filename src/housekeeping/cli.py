@@ -232,7 +232,8 @@ def _work(
     if "UV_CACHE_DIR" in os.environ:
         env["HOUSEKEEPING_USER_UV_CACHE_DIR"] = os.environ["UV_CACHE_DIR"]
     # A chore writes into the same log. Python on Windows would take the encoding of the system.
-    env["PYTHONIOENCODING"] = encoding
+    # A file name can hold what no encoding has, and a strict stream would end the chore there.
+    env["PYTHONIOENCODING"] = f"{encoding}:backslashreplace"
     if dry:
         env["HOUSEKEEPING_DRY_RUN"] = "1"
     state = state_dir()
@@ -248,7 +249,7 @@ def _work(
             logger.info("dry run: the private uv cache would be pruned")
         else:
             argv = ["uv", "cache", "prune", "--cache-dir", str(private)]
-            status = chores.run(argv, env=env, cwd=cwd, out=out, timeout=timeout)
+            status = chores.run(argv, env=env, cwd=cwd, out=out, timeout=timeout, logger=logger)
             if status == "ok":
                 state_file.pins = current
                 problem = _save(state_file)
@@ -266,7 +267,7 @@ def _work(
     for path in found:
         logger.info(f"chore {path.name}: start")
         argv = ["uv", "run", "--script", str(path)]
-        status = chores.run(argv, env=env, cwd=cwd, out=out, timeout=timeout)
+        status = chores.run(argv, env=env, cwd=cwd, out=out, timeout=timeout, logger=logger)
         logger.info(f"chore {path.name}: {status}")
         failed = failed or status != "ok"
     return failed

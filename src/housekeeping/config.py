@@ -12,6 +12,8 @@ import platformdirs
 from ruamel.yaml import YAML
 from ruamel.yaml.error import MarkedYAMLError, YAMLError
 
+from housekeeping.platform import escape_literals
+
 _APP = "housekeeping"
 _DEFAULT_COUNT = 5
 _DEFAULT_SIZE = 10 * 1024 * 1024
@@ -42,7 +44,7 @@ def cache_dir() -> Path:
 
 def expand(value: str) -> str:
     """Expand ${VAR} and ${VAR:-default}, then a leading ~."""
-    return os.path.expanduser(expandvars.expandvars(value))
+    return os.path.expanduser(expandvars.expandvars(escape_literals(value)))
 
 
 def _expand_at(value: str, where: str) -> str:

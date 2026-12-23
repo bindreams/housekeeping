@@ -6,7 +6,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import ClassVar
 
@@ -15,11 +15,13 @@ from conftest import (
     ENDING_SIGNALS,
     HOLD,
     HOLD_WITH_A_CHILD,
+    HOLD_WITH_A_CHILD_THAT_DENIES,
     WINDOWS,
     hold_lock,
     program,
     unlistable,
     unwritable,
+    without_debug_privilege,
 )
 
 from housekeeping import cli
@@ -490,6 +492,54 @@ def test_timeout_kills_grandchild(env, monkeypatch, waiting):
 
 
 @pytest.mark.windows
+def test_the_log_names_a_process_that_the_runner_could_not_await(env, monkeypatch, waiting):
+    real, tree = ChoreProcess.wait, []
+
+    def wait(self, timeout):
+        tree.extend([waiting(), waiting()])
+        stack.enter_context(without_debug_privilege())
+        return real(self, 0)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    chore("a.py", HOLD_WITH_A_CHILD_THAT_DENIES)
+    with ExitStack() as stack:
+        assert cli.main(["run"]) == 1
+    [line] = [line for line in log_text().splitlines() if "WARNING" in line]
+    assert line.endswith(f": python.exe ({tree[0].pid})")
+
+
+_NO_CONSOLE = "ctypes.WinDLL('kernel32').FreeConsole()\n"
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("has_console", [True, False])
+def test_a_chore_writes_to_the_log_and_gets_no_window_of_its_own(env, has_console):
+    """The window that it sees with a console is the hidden one of the runner."""
+    chore(
+        "a.py",
+        """
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32")
+        print("window:", kernel32.GetConsoleWindow() != 0)
+        print("console:", kernel32.GetConsoleCP() != 0)
+        """,
+    )
+    start = _WINDOWS_START if has_console else _WINDOWS_START + _NO_CONSOLE
+    with windows_runner(start + _WINDOWS_RUN) as runner:
+        assert runner.wait(timeout=60) == 0
+    assert f"window: {has_console}\nconsole: True\n" in log_text()
+
+
+@pytest.mark.windows
+def test_a_chore_can_write_to_the_console_of_the_runner(env):
+    config("log:\n  path: null\n")
+    chore("a.py", "print('from the chore')")
+    stderr = "os.dup2(os.open('CONOUT$', os.O_RDWR), 2)\n"
+    with windows_runner(_WINDOWS_START + stderr + _WINDOWS_RUN) as runner:
+        assert runner.wait(timeout=60) == 0
+
+
+@pytest.mark.windows
 @pytest.mark.parametrize(
     ("event", "code"), [("ctrl-c", 0xC000013A), ("ctrl-break", 149), ("close", 0xC000013A)]
 )
@@ -710,6 +760,13 @@ def test_chore_output_has_the_encoding_of_the_log(env, monkeypatch):
     chore("a.py", "print('\\u0436')")
     assert cli.main(["run"]) == 0
     assert "\u0436" in (state_dir() / "housekeeping.log").read_text(encoding="utf-8")
+
+
+def test_a_chore_can_print_a_name_that_is_no_valid_text(env):
+    """What os.fsdecode gives for b"caf\\xe9" on POSIX, and half of a pair on Windows."""
+    chore("a.py", "print('caf\\udce9')\nprint('after')\n")
+    assert cli.main(["run"]) == 0
+    assert "caf\\udce9\nafter\n" in log_text()
 
 
 def test_log_path_null_goes_to_stderr(env, capfd):
