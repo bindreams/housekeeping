@@ -1,4 +1,4 @@
-"""Windows. The operations of Tasks 7 and 8 are stubs."""
+"""Windows. The operations of Task 8 are stubs."""
 
 import errno
 import msvcrt
@@ -8,13 +8,22 @@ import secrets
 import signal
 import stat
 import winreg
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import NoReturn, Self
 
+import psutil
+
 from housekeeping.platform import _win32
-from housekeeping.platform._common import InUse
+from housekeeping.platform._common import (
+    DENIED_BY_PSUTIL,
+    SKIP,
+    InUse,
+    InUseUnknown,
+    call,
+    log_blind,
+)
 
 __all__ = [
     "TERMINATION_SIGNALS",
@@ -30,6 +39,7 @@ __all__ = [
     "open_dir",
     "raise_file_limit",
     "read_quietly",
+    "readlink",
     "realpath",
     "rearm_atime",
     "scandir",
@@ -55,6 +65,7 @@ _LAST_ACCESS_SETTING = {
 # Paths -----
 
 _PREFIX = "\\\\?\\"
+_DEVICE_PREFIX = "\\\\.\\"
 _UNC_PREFIX = f"{_PREFIX}UNC\\"
 _ON_A_DRIVE = re.compile(r"\\\\\?\\[A-Za-z]:\\")
 
@@ -66,7 +77,7 @@ def _extended(path: str | os.PathLike) -> str:
     file, and stops at 260 characters. Such a form gets no `.`, `..` or `/` resolved by Windows.
     """
     path = os.fspath(path)
-    if path.startswith((_PREFIX, "\\\\.\\")):
+    if path.startswith((_PREFIX, _DEVICE_PREFIX)):
         return os.path.normpath(path)
     drive, root, _ = os.path.splitroot(path)
     if not (drive and root):
@@ -84,22 +95,29 @@ def _plain(path: str) -> str:
 
 @contextmanager
 def _errors_of(path: str | os.PathLike) -> Iterator[None]:
-    """Name the path as the caller gave it, and treat a bad name or length as `_win32.error` does.
+    """Name the path as the caller gave it, and give the errors that `_win32.error` gives.
 
     For calls of Python's os. Those of _win32 do both.
     """
     try:
         yield
     except OSError as error:
-        if error.winerror in (_win32.INVALID_NAME, _win32.PATH_TOO_LONG):
+        if error.winerror in (_win32.INVALID_NAME, _win32.PATH_TOO_LONG, _win32.LINK_LOOP):
             raise _win32.error(error.winerror, path) from error
         error.filename = os.fspath(path)
         raise
 
 
+def _for_python(path: str | os.PathLike) -> str:
+    """The path for a call of Python's os, which gives a ValueError for one that is too long."""
+    extended = _extended(path)
+    _win32.encode_path(extended, path)
+    return extended
+
+
 def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
     with _errors_of(path):
-        return _plain(os.path.realpath(_extended(path), strict=strict))
+        return _plain(os.path.realpath(_for_python(path), strict=strict))
 
 
 def canonical(path: str) -> str:
@@ -130,7 +148,7 @@ def mount_points() -> list[Path]:
 
 def lstat(path: str | os.PathLike, *, dir_fd: int | None = None) -> os.stat_result:
     with _errors_of(path):
-        return _link_aware(os.lstat(_extended(path), dir_fd=dir_fd))
+        return _link_aware(os.lstat(_for_python(path), dir_fd=dir_fd))
 
 
 def _link_aware(info: os.stat_result) -> os.stat_result:
@@ -178,7 +196,7 @@ class _Entry:
 @contextmanager
 def scandir(path: str | os.PathLike) -> Iterator[Iterator[_Entry]]:
     with _errors_of(path):
-        scan = os.scandir(_extended(path))
+        scan = os.scandir(_for_python(path))
     with scan:
         yield _entries(scan, os.fspath(path))
 
@@ -197,6 +215,26 @@ def is_link(path: str | os.PathLike) -> bool:
         return stat.S_ISLNK(lstat(path).st_mode)
     except (OSError, ValueError):  # as os.path.islink
         return False
+
+
+def readlink(path: str | os.PathLike) -> str:
+    """The target without a `\\\\?\\` prefix, with `..` resolved by text, as Windows does it."""
+    try:
+        with _errors_of(path):
+            target = os.path.normpath(_plain(os.readlink(_for_python(path))))
+    except ValueError as error:  # a reparse point that Python cannot read
+        if not is_link(path):
+            raise _unreadable_link(errno.EINVAL, "not a link", path) from error
+        raise _unreadable_link(errno.ENOTSUP, "Windows cannot follow this link", path) from error
+    drive, root, _ = os.path.splitroot(target)
+    if drive.endswith(":") and not root:
+        why = "the target of this link depends on a current directory"
+        raise _unreadable_link(errno.ENOTSUP, why, path)
+    return target
+
+
+def _unreadable_link(code: int, why: str, path: str | os.PathLike) -> OSError:
+    return OSError(code, why, os.fspath(path))
 
 
 # Directories -----
@@ -431,23 +469,209 @@ def atime_tracked(path: Path) -> bool:
     return not value & 1
 
 
-# Stubs of Tasks 7 and 8 -----
+@contextmanager
+def read_quietly(path: Path) -> Iterator[int]:
+    """An fd for reading, through a handle whose reads leave the atime.
+
+    That needs the right to write the file's attributes. Without it, a read moves the atime.
+    """
+    name, rights = _extended(path), _win32.READ_DATA | _win32.READ_ATTRIBUTES
+    try:
+        handle = _win32.open_file(name, rights | _win32.WRITE_ATTRIBUTES, path, create=False)
+        quiet = True
+    except PermissionError:
+        handle, quiet = _win32.open_file(name, rights, path, create=False), False
+    try:
+        if quiet:
+            _win32.keep_access_time(handle, path)
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _win32.close(handle)
+        raise
+    try:
+        yield fd
+    finally:
+        os.close(fd)  # and the handle
+
+
+# Locks -----
+
+
+@contextmanager
+def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
+    """Yield False if another handle holds a lock on the file, else True. Never waits.
+
+    A missing file or parent is treated as on POSIX. The lock keeps every other handle from
+    reading and writing the file, so nothing that runs under it may do either.
+    """
+    try:
+        handle = _win32.open_file(_extended(path), _win32.READ_DATA, path, create=create)
+    except (FileNotFoundError, NotADirectoryError):
+        handle = None
+    if handle is None:
+        yield True
+        return
+    try:
+        held = _win32.lock(handle, path)
+        try:
+            yield held
+        finally:
+            if held:
+                _win32.unlock(handle, path)
+    finally:
+        _win32.close(handle)
+
+
+# The in-use snapshot -----
+
+
+def used_paths() -> frozenset[str]:
+    """Paths that processes of this user run, map, work in or name as arguments.
+
+    Open files are left out, because `move` refuses a unit with one. A process that denies
+    access, or whose owner is not known, is logged with one line.
+    """
+    try:
+        owner = psutil.Process().username()
+    except (psutil.Error, OSError) as error:
+        raise InUseUnknown(f"The name of this user is not known: {error}") from error
+    snapshot = _Snapshot()
+    for proc in psutil.process_iter():
+        denied: list[str] = []
+        if _belongs_to(proc, owner, denied):
+            snapshot.add(proc, denied)
+            if denied:
+                log_blind(proc, "The process denies access.")
+    return frozenset(snapshot.found)
+
+
+def _belongs_to(proc: psutil.Process, owner: str, denied: list[str]) -> bool:
+    """Whether the process runs as `owner`. Both names come from psutil, so they compare as text.
+
+    An owner that is not known counts as yes and goes to `denied`. A gone process counts as no.
+    """
+    try:
+        return proc.username() == owner
+    except (*DENIED_BY_PSUTIL, OSError):  # OSError: the account was deleted
+        denied.append("username")
+        return True
+    except SKIP:
+        return False
+
+
+class _Snapshot:
+    """The used paths, in the form that `canonical` gives a unit.
+
+    Nothing on the network is opened: a server that does not answer holds each open for 21 s.
+    So such a path goes in as text. Its unit matches only if the process spelled the path as it
+    is on the disk, without a link or a short name. `move` refuses the unit in every use but one:
+    a process that only names the path as an argument.
+    """
+
+    def __init__(self) -> None:
+        self.found: set[str] = set()
+        self._done: set[tuple[Callable[[str], None], str]] = set()
+        self._targets: dict[str, str | None] = {}  # of each path that was asked for a link
+
+    def add(self, proc: psutil.Process, denied: list[str]) -> None:
+        self._each(self._program, [call(proc, "exe", denied)])
+        self._each(self._directory, [call(proc, "cwd", denied)])
+        self._each(self._argument, call(proc, "cmdline", denied) or ())
+        self._each(self._mapped, [m.path for m in call(proc, "memory_maps", denied) or ()])
+
+    def _each(self, add: Callable[[str], None], paths: Iterable[str | None]) -> None:
+        """Many processes use the same path, and an open takes 2 ms."""
+        for path in paths:
+            if path and (add, path) not in self._done:
+                self._done.add((add, path))
+                add(path)
+
+    def _program(self, path: str) -> None:
+        if path := _file_path(path):
+            self.found.add(self._beyond(path) or canonical(path))
+
+    def _mapped(self, path: str) -> None:
+        """Windows gives the names as they are on the disk, except that a short name stays."""
+        if path := _file_path(path):
+            self.found.add(self._beyond(path) or (canonical(path) if "~" in path else path))
+
+    def _directory(self, path: str) -> None:
+        """The working directory. Reached by a link, it uses the link too."""
+        self._argument(path)
+        if path := _file_path(path):
+            self.found.add(self._beyond(path) or realpath(path))
+
+    def _argument(self, path: str) -> None:
+        """A path that exists. One on the network counts, because nobody looked."""
+        # Win32 drops a dot or a space at the end of a name, and an extended path keeps it.
+        for spelled in {path, os.path.abspath(path)} if _file_path(path) else ():
+            if not (file := _file_path(spelled)):
+                continue
+            parent, name = os.path.split(file)
+            if beyond := self._beyond(parent):  # the last name may be a link, which is the unit
+                self.found.add(os.path.join(beyond, name))
+            elif os.path.lexists(_extended(file)):
+                self.found.add(canonical(file))
+
+    def _beyond(self, path: str) -> str | None:
+        """The path on the network that this one leads to, or None if it stays on this machine.
+
+        It reads link by link, because an open would follow them all.
+        """
+        passed: set[str] = set()
+        while True:
+            drive, root, rest = os.path.splitroot(path)
+            if drive.startswith("\\\\") and not _is_volume(drive):
+                return path
+            if not _win32.is_on_this_machine(drive):
+                return (_win32.share_of(drive) or drive) + root + rest
+            at, names = drive + root, rest.split("\\")
+            for index, name in enumerate(names):
+                at = os.path.join(at, name)
+                if target := self._target(at):
+                    break
+            else:
+                return None
+            if at in passed:
+                return None  # a loop leads nowhere
+            passed.add(at)
+            path = os.path.join(os.path.dirname(at), target, *names[index + 1 :])
+            path = os.path.normpath(path)
+
+    def _target(self, path: str) -> str | None:
+        if path not in self._targets:
+            try:
+                self._targets[path] = readlink(path) if is_link(path) else None
+            except OSError:
+                self._targets[path] = None  # an open cannot follow it either
+        return self._targets[path]
+
+
+def _file_path(path: str) -> str | None:
+    """The plain form of an absolute path that can lead to a file, else None.
+
+    None for a device, a pipe, and a path without a drive: psutil gives one for a volume that
+    has no letter. An open of a pipe would take the place of its client.
+    """
+    path = os.path.normpath(path)
+    if path.startswith(_DEVICE_PREFIX):  # `\\.\C:\x` is a file too
+        path = _PREFIX + path.removeprefix(_DEVICE_PREFIX)
+    path = _plain(path)
+    drive, root, _ = os.path.splitroot(path)
+    if not (drive and root) or (drive.startswith(_PREFIX) and not _is_volume(drive)):
+        return None
+    return path
+
+
+def _is_volume(drive: str) -> bool:
+    return drive.lower().startswith(f"{_PREFIX}volume{{")
+
+
+# Stubs of Task 8 -----
 
 
 def _missing(name: str) -> NoReturn:
     raise NotImplementedError(f"housekeeping.platform._windows.{name}")
-
-
-def read_quietly(path: Path) -> AbstractContextManager[int]:
-    _missing("read_quietly")
-
-
-def used_paths() -> frozenset[str]:
-    _missing("used_paths")
-
-
-def try_lock(path: Path, *, create: bool = True) -> AbstractContextManager[bool]:
-    _missing("try_lock")
 
 
 class ChoreProcess:

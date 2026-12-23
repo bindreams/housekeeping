@@ -48,6 +48,10 @@ def is_link(path: str | os.PathLike) -> bool:
     return os.path.islink(path)
 
 
+def readlink(path: str | os.PathLike) -> str:
+    return os.readlink(path)
+
+
 def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
     return os.path.realpath(path, strict=strict)
 

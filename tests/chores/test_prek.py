@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, hold_lock, run_chore, simulate_now, stamp
+from conftest import CHORES, answer_lookups, hold_lock, run_chore, simulate_now, stamp
 from hookfixtures import (
     hook_started,
     make_hook_repo,
@@ -845,10 +845,9 @@ def test_prek_archive_named_in_another_spelling_is_a_doubt(
     monkeypatch.setattr(
         references, "canonical", os.path.realpath
     )  # the volume spells `A1` as given
-    real = os.path.lexists
-    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name != "A1" and real(p))
+    answer_lookups(monkeypatch, "A1", exists=False)
     assert references_of(prekchore, root) is not None  # a dangling link: no doubt
-    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name == "A1" or real(p))
+    answer_lookups(monkeypatch, "A1", exists=True)
     assert references_of(prekchore, root) is None
     assert capsys.readouterr().err.count(REFERENCES) == 1
 

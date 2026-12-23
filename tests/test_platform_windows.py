@@ -17,12 +17,23 @@ from types import SimpleNamespace
 
 import psutil
 import pytest
-from conftest import _windows_handle, before, dir_type, long_path, set_times, unlistable
+from conftest import (
+    _windows_handle,
+    before,
+    dir_type,
+    hold_lock,
+    long_path,
+    set_times,
+    unlistable,
+)
 
 from housekeeping import platform, trash, units
 from housekeeping.config import Config
 from housekeeping.evidence import look
-from housekeeping.platform import InUse, _win32
+from housekeeping.files import read_foreign
+from housekeeping.inuse import in_use, used_paths
+from housekeeping.platform import InUse, InUseUnknown, _win32
+from housekeeping.references import Archives, Doubt
 from housekeeping.state import State
 from housekeeping.trash import Leftover, Vanished, purge, remove
 from housekeeping.units import Group
@@ -62,9 +73,13 @@ def make_junction_of(directory: Path, target: Path | str) -> None:
     names = [f"\\??\\{target}".encode("utf-16-le"), str(target).encode("utf-16-le")]
     paths = names[0] + b"\0\0" + names[1] + b"\0\0"
     data = struct.pack("<4H", 0, len(names[0]), len(names[0]) + 2, len(names[1])) + paths
-    buffer = struct.pack("<LHH", 0xA0000003, len(data), 0) + data
+    set_reparse_data(directory, 0xA0000003, data)
+
+
+def set_reparse_data(path: Path, tag: int, data: bytes) -> None:
+    buffer = struct.pack("<LHH", tag, len(data), 0) + data
     set_reparse_point = 0x900A4
-    with _windows_handle(directory, GENERIC_WRITE, flags=OPEN_REPARSE_POINT) as (kernel32, handle):
+    with _windows_handle(path, GENERIC_WRITE, flags=OPEN_REPARSE_POINT) as (kernel32, handle):
         kernel32.DeviceIoControl.argtypes = [
             wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
             wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
@@ -129,10 +144,10 @@ def watch_read_only(monkeypatch, outside: Path, *, directory: str | None = None)
 
 
 @contextmanager
-def running(program: Path):
+def running(program: Path | str, cwd: Path | str | None = None):
     """Run the program, a copy of cmd.exe. Its file is mapped as soon as Popen returns."""
     null = subprocess.DEVNULL
-    with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=null, stderr=null):
+    with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=null, stderr=null, cwd=cwd):
         yield  # the exit closes stdin, and then waits: cmd.exe ends at the end of its input
 
 
@@ -188,7 +203,7 @@ def privileges_off(*names: str):
 
 
 @contextmanager
-def child(code: str, *args, **options):
+def child(code: str, *args: object, **options):
     """Run Python code in a child that prints a line when it is ready. It ends with the block."""
     process = subprocess.Popen(
         [sys.executable, "-c", code, *map(str, args)],
@@ -1207,3 +1222,609 @@ def test_atime_is_tracked_exactly_where_a_read_moves_it(tmp_path):
     assert platform.atime_tracked(tmp_path) == (os.lstat(file).st_atime > 1_000_000)
     with pytest.raises(FileNotFoundError):
         platform.atime_tracked(tmp_path / "missing")
+
+
+def test_atime_untracked_on_unknown_file_system(tmp_path, monkeypatch):
+    monkeypatch.setattr(_win32, "volume", lambda handle: ("exFAT", 0))
+    assert platform.atime_tracked(tmp_path) is False
+
+
+@pytest.mark.parametrize("call", ["lstat", "scandir", "realpath"])
+def test_a_path_over_the_limit_is_too_long_and_no_bad_value(tmp_path, call):
+    """Python gives a ValueError, which a caller that expects an OSError lets through."""
+
+    def scandir(path):
+        with platform.scandir(path):
+            pass
+
+    calls = {"lstat": platform.lstat, "scandir": scandir, "realpath": platform.realpath}
+    with pytest.raises(OSError) as raised:
+        calls[call](f"{tmp_path}\\{SMILE * 100}" + "\\x" * 16384)
+    assert raised.value.errno == errno.ENAMETOOLONG
+
+
+def test_the_time_of_a_unit_with_a_path_over_the_limit_is_kept(tmp_path):
+    state = State(tmp_path / "chore.json")
+    unit = Path(f"{tmp_path}" + "\\x" * 16384)
+    state.record(unit, 5.0)
+    state.save()
+    again = State.load(tmp_path / "chore.json")  # a night that does not see the unit
+    again.save()
+    assert State.load(tmp_path / "chore.json").last_used(unit) == 5.0
+
+
+# Quiet reads =====
+
+OLD = (1_000_000_000, 1_500_000_000)
+
+
+@pytest.fixture
+def file(tmp_path):
+    path = tmp_path / "file"
+    path.write_bytes(b"a\r\nb\x1ac")
+    os.utime(path, OLD)
+    return path
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_read_quietly_keeps_atime(file, read_only):
+    if read_only:
+        set_read_only(file)
+    try:
+        assert platform.atime_tracked(file)  # else the test proves nothing
+        with platform.read_quietly(file) as fd:
+            assert os.read(fd, 100) == b"a\r\nb\x1ac"
+        assert (os.stat(file).st_atime, os.stat(file).st_mtime) == OLD
+    finally:
+        os.chmod(file, stat.S_IWRITE)
+
+
+def test_a_reader_that_raises_keeps_the_atime_and_leaves_no_handle(file):
+    count = handles()
+    with pytest.raises(RuntimeError), platform.read_quietly(file) as fd:
+        os.read(fd, 100)
+        raise RuntimeError
+    assert os.stat(file).st_atime == OLD[0] and handles() == count
+
+
+def test_a_file_whose_times_may_not_be_written_is_still_read(file):
+    with denied(file, "WA"):
+        count = handles()
+        assert read_foreign(file, 100) == "a\r\nb\x1ac"
+        assert handles() == count
+
+
+@pytest.mark.parametrize("by", ["the ACL", "another process"])
+def test_a_refused_quiet_read_is_a_warning(file, capsys, by):
+    with denied(file, "RD") if by == "the ACL" else unlistable(file):
+        count = handles()
+        assert read_foreign(file, 100) is None
+        assert handles() == count
+    err = capsys.readouterr().err
+    assert err.startswith("WARNING:") and f"{file} cannot be read" in err
+
+
+# Locks =====
+
+LOCK_WHOLE_FILE = """
+import ctypes, msvcrt, sys
+from ctypes import wintypes
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.LockFileEx.argtypes = [wintypes.HANDLE, *[wintypes.DWORD] * 4, ctypes.c_void_p]
+file = open(sys.argv[1], "a+")
+at_offset_0 = ctypes.create_string_buffer(32)
+flags = int(sys.argv[2]) | 1  # fail at once
+got = kernel32.LockFileEx(msvcrt.get_osfhandle(file.fileno()), flags, 0, 2**32 - 1, 2**32 - 1, at_offset_0)
+"""
+LOCK_REGION = """
+import msvcrt, sys
+file = open(sys.argv[1], "a+")
+try:
+    msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 0xFFFF)
+    got = 1
+except OSError:
+    got = 0
+"""
+# What Rust's File::lock and lock_shared do (uv, prek), and pre-commit's file_lock.py.
+TOOL_LOCKS = {
+    "rust": (LOCK_WHOLE_FILE, 2),
+    "rust shared": (LOCK_WHOLE_FILE, 0),
+    "pre-commit": (LOCK_REGION,),
+}
+
+
+@pytest.fixture(params=TOOL_LOCKS)
+def tool_lock(request):
+    return TOOL_LOCKS[request.param]
+
+
+def test_try_lock_false_while_rust_style_lock_held(tmp_path, tool_lock):
+    code, *args = tool_lock
+    path = tmp_path / ".lock"
+    with child(f"{code}\nassert got\n{WAIT}", path, *args), platform.try_lock(path) as got:
+        assert got is False
+    with platform.try_lock(path) as got:
+        assert got is True
+
+
+def test_a_tool_gets_no_lock_while_we_hold_it_and_gets_it_after(tmp_path, tool_lock):
+    code, *args = tool_lock
+    path = tmp_path / ".lock"
+    ask = [sys.executable, "-c", f"{code}\nprint(got)", str(path), *map(str, args)]
+    tool = lambda: subprocess.run(ask, check=True, capture_output=True, text=True).stdout
+    with platform.try_lock(path) as got:
+        assert got is True and tool() == "0\n"
+        with platform.try_lock(path) as second:
+            assert second is False
+        assert tool() == "0\n"  # the refused one took nothing away
+    assert tool() == "1\n"
+
+
+def test_a_held_lock_does_not_stop_a_delete_of_the_file(tmp_path):
+    path = tmp_path / ".lock"
+    with platform.try_lock(path) as got:
+        assert got is True
+        os.unlink(path)
+    assert not path.exists()
+
+
+def test_a_lock_error_that_is_no_violation_is_raised(tmp_path, monkeypatch):
+    path = tmp_path / ".lock"
+    path.touch()
+    count = handles()
+
+    def fail(*args):
+        ctypes.set_last_error(1)
+        return 0
+
+    monkeypatch.setattr(_win32._kernel32, "LockFileEx", fail)
+    with pytest.raises(OSError) as raised, platform.try_lock(path):
+        pass
+    assert raised.value.winerror == 1 and raised.value.filename == str(path)
+    assert handles() == count
+
+
+def test_a_lock_leaves_no_handle(tmp_path):
+    path = tmp_path / ".lock"
+    with platform.try_lock(path):
+        pass
+    count = handles()
+    with platform.try_lock(path):
+        pass
+    with hold_lock(path), platform.try_lock(path) as got:
+        assert got is False
+    assert handles() == count
+
+
+# The snapshot of used paths =====
+
+
+def short_path(path: Path) -> str:
+    """The path in its 8.3 names."""
+    buffer = ctypes.create_unicode_buffer(32768)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel32.GetShortPathNameW(str(path), buffer, len(buffer)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return buffer.value
+
+
+def program_in(directory: Path) -> Path:
+    directory.mkdir(parents=True)
+    return Path(
+        shutil.copy(
+            Path(os.environ["SYSTEMROOT"], "System32", "cmd.exe"), directory / "LongTool.exe"
+        )
+    )
+
+
+@pytest.fixture
+def owner():
+    return psutil.Process().username()
+
+
+class Proc:
+    """A process that gives the stated answers. An exception is raised, and a missing one is {}."""
+
+    def __init__(self, pid=77, **answers):
+        self.pid = pid
+        self._answers = {"name": "tool", "exe": "", "cwd": None, "cmdline": [], "memory_maps": []}
+        self._answers |= answers
+
+    def __getattr__(self, name):
+        def call():
+            answer = self._answers[name]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        return call
+
+
+@pytest.fixture
+def processes(monkeypatch):
+    return lambda *procs: monkeypatch.setattr(psutil, "process_iter", lambda: iter(procs))
+
+
+def test_used_paths_has_running_exe_and_cwd(tmp_path):
+    program = program_in(tmp_path / "Programs" / "Unit")
+    work = tmp_path / "Work" / "Unit"
+    work.mkdir(parents=True)
+    with running(str(program).upper(), cwd=str(work).lower()):
+        paths = used_paths()
+    for path in (program, *program.parents, work, *work.parents):
+        assert str(path) in paths
+
+
+def test_a_program_started_by_its_short_name_is_in_the_snapshot(tmp_path):
+    program = program_in(tmp_path / "LongDirectory")
+    short = short_path(program)
+    assert "~" in short.removeprefix(short_path(tmp_path))  # else this volume makes no such names
+    with running(short):
+        assert str(program) in platform.used_paths()
+
+
+def test_a_mapped_file_with_a_short_name_is_in_the_snapshot(tmp_path, processes, owner):
+    program = program_in(tmp_path / "LongDirectory")
+    maps = [SimpleNamespace(path=short_path(program))]
+    processes(Proc(username=owner, memory_maps=maps))
+    assert platform.used_paths() == {str(program)}
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_a_working_directory_behind_a_link_uses_the_link_and_the_directory(tmp_path, kind):
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real, target_is_directory=True) if kind == "symlink" else junction(link, real)
+    with child(WAIT, cwd=link):
+        paths = used_paths()
+    assert in_use(real, paths) and in_use(link, paths)
+
+
+SPELLINGS = {
+    "as it is": lambda path: path,
+    "another case": str.upper,
+    "slashes": lambda path: path.replace("\\", "/"),
+    "extended": lambda path: f"\\\\?\\{path}",
+    "device": lambda path: f"\\\\.\\{path}",
+    "slash at the end": lambda path: f"{path}\\",
+    "a dot that Win32 drops": lambda path: f"{path}.",
+}
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_an_argument_in_any_spelling_marks_the_unit(unit, spelling):
+    with child(WAIT, SPELLINGS[spelling](str(unit / "a"))):
+        paths = used_paths()
+    assert in_use(unit, paths) and in_use(unit / "a", paths) and not in_use(unit / "top", paths)
+
+
+def test_dotdot_after_a_link_in_an_argument_resolves_by_text(tmp_path):
+    """As Windows does it. POSIX goes through the link first."""
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "x").mkdir()
+    for parent in ("real", "x"):
+        (tmp_path / parent / "f").write_text(parent)
+    (tmp_path / "x" / "link").symlink_to(tmp_path / "real" / "sub", target_is_directory=True)
+    argument = f"{tmp_path}\\x\\link\\..\\f"
+    assert Path(argument).read_text() == "x"
+    with child(WAIT, argument):
+        paths = used_paths()
+    assert in_use(tmp_path / "x", paths) and not in_use(tmp_path / "real", paths)
+
+
+def test_an_argument_in_a_loop_of_links_ends(tmp_path, processes, owner):
+    (tmp_path / "one").symlink_to(tmp_path / "two")
+    (tmp_path / "two").symlink_to(tmp_path / "one")
+    (tmp_path / "self").symlink_to(tmp_path / "self" / "below", target_is_directory=True)
+    cwd = str(tmp_path / "self")
+    arguments = [str(tmp_path / name / "x") for name in ("one", "self")]
+    processes(Proc(username=owner, cwd=cwd, cmdline=arguments))
+    assert in_use(tmp_path / "self", platform.used_paths())
+
+
+def test_a_path_without_a_drive_is_not_taken_for_one_on_this_drive(tmp_path, processes, owner):
+    """psutil gives such a path for a program on a volume without a drive letter."""
+    program = program_in(tmp_path / "unit")
+    rooted = str(program)[2:]
+    maps = [SimpleNamespace(path=rooted)]
+    processes(Proc(username=owner, exe=rooted, cmdline=[rooted], memory_maps=maps))
+    assert platform.used_paths() == frozenset()
+
+
+# Paths that must not be touched -----
+
+
+@contextmanager
+def pipe():
+    """A pipe that nobody has opened. Yield its name and a function that says if a client came."""
+    name = f"claude-housekeeping-test-{os.getpid()}"
+    duplex, overlapped = 0x3, 0x40000000
+    handle = _winapi.CreateNamedPipe(
+        f"\\\\.\\pipe\\{name}", duplex | overlapped, 0, 1, 512, 512, 0, 0
+    )
+
+    def touched() -> bool:
+        try:
+            wait = _winapi.ConnectNamedPipe(handle, overlapped=True)
+        except BrokenPipeError:  # a client came and went
+            return True
+        came = _winapi.WaitForSingleObject(wait.event, 0) == _winapi.WAIT_OBJECT_0
+        if not came:
+            wait.cancel()
+            wait.GetOverlappedResult(True)
+        return came
+
+    try:
+        yield name, touched
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+@pytest.fixture
+def letter_of_pipes():
+    """A drive letter that leads to the pipes of this machine, over the network."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    no_root = 1
+    letter = next(
+        f"{name}:" for name in "ZYXWVUTS" if kernel32.GetDriveTypeW(f"{name}:\\") == no_root
+    )
+    target, exact_remove = "\\\\localhost\\pipe", 0x2 | 0x4
+    assert kernel32.DefineDosDeviceW(0, letter, target)
+    yield letter
+    assert kernel32.DefineDosDeviceW(exact_remove, letter, target)
+
+
+@pytest.mark.parametrize("way", ["device", "extended", "share", "extended share", "letter", "link"])
+def test_an_argument_on_the_network_or_a_device_is_not_touched(
+    tmp_path, processes, owner, letter_of_pipes, way
+):
+    """The pipe stands for a server that does not answer: it sees every open of its path."""
+    (tmp_path / "link").symlink_to("\\\\localhost\\pipe", target_is_directory=True)
+    start = {
+        "device": "\\\\.\\pipe",
+        "extended": "\\\\?\\pipe",
+        "share": "\\\\localhost\\pipe",
+        "extended share": "\\\\?\\UNC\\localhost\\pipe",
+        "letter": letter_of_pipes,
+        "link": str(tmp_path / "link"),
+    }[way]
+    with pipe() as (name, touched):
+        path = f"{start}\\{name}"
+        maps = [SimpleNamespace(path=path)]
+        processes(Proc(username=owner, exe=path, cwd=path, cmdline=[path], memory_maps=maps))
+        platform.used_paths()
+        assert not touched()
+    with pipe() as (name, touched):  # an open does show
+        os.path.lexists(f"{start}\\{name}")
+        assert touched()
+
+
+@pytest.fixture
+def network_drive():
+    """A drive letter for the C: drive of this machine, over the network."""
+    share = "\\\\localhost\\C$"
+    net = lambda *args: subprocess.run(
+        ["net", "use", *args], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    letter = next(f"{c}:" for c in "ZYXWVUTS" if kernel32.GetDriveTypeW(f"{c}:\\") == 1)
+    net(letter, share, "/persistent:no")
+    yield letter, share
+    net(letter, "/delete", "/y")
+
+
+@pytest.mark.parametrize("source", ["exe", "cwd", "cmdline", "memory_maps"])
+@pytest.mark.parametrize("by", ["letter", "share", "link"])
+def test_a_path_on_the_network_has_the_form_that_its_unit_gets(
+    unit, tmp_path, processes, owner, network_drive, source, by
+):
+    letter, share = network_drive
+    assert unit.drive == "C:"
+    rest = str(unit)[2:]
+    (tmp_path / "link").symlink_to(f"{share}{rest}", target_is_directory=True)
+    start = {"letter": f"{letter}{rest}", "share": f"{share}{rest}", "link": tmp_path / "link"}[by]
+    path = f"{start}\\a"
+    answers = {"cmdline": [path], "memory_maps": [SimpleNamespace(path=path)]}
+    processes(Proc(username=owner, **{source: answers.get(source, path)}))
+    paths = used_paths()
+    for root in (letter, share):
+        assert in_use(Path(f"{root}{rest}"), paths)
+
+
+@pytest.mark.parametrize("used", ["program", "directory"])
+def test_the_move_refuses_a_unit_on_the_network_that_is_in_use(tmp_path, network_drive, used):
+    """What the snapshot can miss there, because it compares the paths as text."""
+    letter, _ = network_drive
+    program = program_in(tmp_path / "unit" / "sub")
+    unit = Path(f"{letter}{str(tmp_path)[2:]}\\unit")
+    if used == "program":
+        using = running(unit / "sub" / program.name)
+    else:
+        using = running(program_in(tmp_path / "other"), cwd=unit / "sub")
+    with using, pytest.raises(InUse):
+        platform.move(unit, unit.with_name("moved"))
+    platform.move(unit, unit.with_name("moved"))
+
+
+# Whose processes count -----
+
+
+def blind_lines(capsys) -> list[str]:
+    return [line for line in capsys.readouterr().err.splitlines() if "cannot see" in line]
+
+
+def test_a_process_of_another_user_is_ignored(unit, processes, capsys):
+    argument = [str(unit)]
+    processes(Proc(username="NT AUTHORITY\\SYSTEM", cmdline=argument, cwd=psutil.AccessDenied(77)))
+    assert platform.used_paths() == frozenset() and blind_lines(capsys) == []
+
+
+@pytest.mark.parametrize(
+    "error", [psutil.AccessDenied(77), OSError(None, "no mapping", None, 1332)]
+)
+def test_a_process_whose_owner_is_not_known_counts_and_is_logged(unit, processes, capsys, error):
+    processes(Proc(username=error, cmdline=["tool", str(unit)]))
+    assert platform.used_paths() == {str(unit)}
+    [line] = blind_lines(capsys)
+    assert "process 77 (tool)" in line and str(unit) not in line
+
+
+@pytest.mark.parametrize("source", ["exe", "cwd", "cmdline", "memory_maps"])
+def test_a_process_that_denies_a_source_is_logged_once_without_its_arguments(
+    unit, processes, owner, capsys, source
+):
+    answers = {"cmdline": ["tool", "--token=secret", str(unit)]}
+    processes(Proc(username=owner, **answers | {source: psutil.AccessDenied(77)}))
+    assert in_use(unit, platform.used_paths()) == (source != "cmdline")
+    [line] = blind_lines(capsys)
+    assert "process 77 (tool)" in line and "secret" not in line
+
+
+def test_a_process_that_is_gone_is_skipped(processes, owner, capsys):
+    gone = psutil.NoSuchProcess(77)
+    processes(
+        Proc(username=gone),
+        Proc(username=owner, exe=gone, cwd=gone, cmdline=gone, memory_maps=gone),
+    )
+    assert platform.used_paths() == frozenset() and blind_lines(capsys) == []
+
+
+def test_the_check_is_unknown_when_this_user_is_not_known(monkeypatch):
+    def fail(self):
+        raise psutil.AccessDenied(1)
+
+    monkeypatch.setattr(psutil.Process, "username", fail)
+    with pytest.raises(InUseUnknown):
+        platform.used_paths()
+
+
+# References =====
+
+
+@pytest.fixture
+def cache(tmp_path):
+    root = tmp_path / "Uv"
+    (root / "archive-v0" / "Name1" / "inner").mkdir(parents=True)
+    (root / "links").mkdir()
+    return root
+
+
+def archive_by(cache: Path, target: str) -> Path | None:
+    link = cache / "links" / "link"
+    link.symlink_to(target, target_is_directory=True)
+    try:
+        return Archives(cache).archive_of(link)
+    finally:
+        link.unlink()
+
+
+def test_archive_of_finds_the_archive_through_an_absolute_link_and_a_junction(cache, tmp_path):
+    archive = cache / "archive-v0" / "Name1"
+    assert archive_by(cache, str(archive)) == archive
+    assert Archives(cache).archive_of(junction(cache / "links" / "j", archive)) == archive
+    junction(tmp_path / "alias", cache)  # another way to the cache, and to its links
+    assert archive_by(cache, str(tmp_path / "alias" / "archive-v0" / "Name1")) == archive
+    through = Archives(tmp_path / "alias")
+    for path in (tmp_path / "alias", cache):
+        assert through.archive_of(path / "links" / "j") == tmp_path / "alias" / archive.relative_to(
+            cache
+        )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "{cache}\\archive-v0\\Name1\\",
+        "\\\\?\\{cache}\\archive-v0\\Name1",
+        "{upper}\\ARCHIVE-V0\\NAME1",
+        "{rooted}\\archive-v0\\Name1",
+        "..\\archive-v0\\Name1",
+        "..\\archive-v0\\Name1\\",
+        "..\\ARCHIVE-v0\\name1\\inner",
+        "..\\archive-v0\\Name1\\inner\\..",
+        "..\\links\\..\\archive-v0\\Name1\\.",
+        "../archive-v0/Name1",
+    ],
+)
+def test_archive_of_reads_every_form_of_a_windows_target(cache, target):
+    target = target.format(cache=cache, upper=str(cache).upper(), rooted=str(cache)[2:])
+    found = archive_by(cache, target)
+    assert found is not None and str(found) == str(cache / "archive-v0" / "Name1")
+
+
+@pytest.mark.parametrize("target", ["{drive}\\", "..", "..\\archive-v0", "\\", "."])
+def test_archive_of_a_windows_target_that_is_no_archive_is_none(cache, target):
+    assert archive_by(cache, target.format(drive=cache.drive)) is None
+
+
+@pytest.mark.parametrize("name", ["Name1.", "Name1 ", "n" * 200])
+def test_a_reference_to_a_name_that_win32_would_change_is_found(cache, name):
+    """A dot or a space at the end leads to the lookalike `Name1`, and a long path to nothing."""
+    archive = cache / "archive-v0" / name
+    os.mkdir(literal(archive))
+    link = cache / "links" / f"{name}"  # the name of the link itself is as bad
+    os.symlink(literal(archive), literal(link), target_is_directory=True)
+    (cache / "links" / "Name1").mkdir(exist_ok=True)
+    archives = Archives(cache)
+    assert str(archives.archive_of(link)) == str(archive)
+    assert {str(path) for path in archives.walk([cache / "links"])} == {str(archive)}
+    with pytest.raises(Doubt):
+        archives.check_names([archive], [])
+    os.rmdir(literal(archive))
+    archives.check_names([archive], [])  # gone, and the lookalike does not count
+
+
+@pytest.mark.parametrize("name", ["Uv.", "u" * 200])
+def test_resolve_root_reads_a_name_as_it_is(tmp_path, name):
+    (tmp_path / "Uv").mkdir()
+    root = tmp_path / name / ("below" * 20)
+    os.makedirs(literal(root))
+    os.symlink(literal(root), tmp_path / "link", target_is_directory=True)
+    assert str(units.resolve_root(root)) == str(root)
+    assert str(units.resolve_root(tmp_path / "link")) == str(root)
+
+
+def relative_symlink(link: Path, target: str) -> Path:
+    """A symlink whose target Windows stores as it is. CreateSymbolicLink would complete it."""
+    link.mkdir()
+    name, relative = target.encode("utf-16-le"), 1
+    data = struct.pack("<4HL", 0, len(name), len(name), len(name), relative) + name * 2
+    set_reparse_data(link, 0xA000000C, data)
+    return link
+
+
+@pytest.mark.parametrize("target", ["C:archive-v0\\Name1", "D:Name1"])
+def test_a_target_that_depends_on_a_current_directory_keeps_every_archive(cache, target):
+    link = relative_symlink(cache / "links" / "link", target)
+    with pytest.raises(OSError, match="current directory"):
+        Archives(cache).archive_of(link)
+
+
+def test_a_link_that_only_wsl_can_read_keeps_every_archive(cache):
+    path = cache / "links" / "link"
+    path.touch()
+    set_reparse_data(path, 0xA000001D, struct.pack("<L", 2) + b"../archive-v0/Name1")
+    assert platform.is_link(path)
+    with pytest.raises(OSError) as raised:
+        Archives(cache).archive_of(path)
+    assert raised.value.filename == str(path)
+
+
+def test_a_loop_of_links_names_no_archive(cache):
+    (cache / "links" / "loop").symlink_to(cache / "links" / "loop", target_is_directory=True)
+    assert archive_by(cache, str(cache / "links" / "loop" / "x")) is None
+
+
+def test_a_reference_that_cannot_be_resolved_is_an_error(cache, tmp_path):
+    """What lies behind the denied directory may lead to an archive."""
+    hidden = tmp_path / "hidden"
+    (hidden / "sub").mkdir(parents=True)
+    junction(hidden / "sub" / "link", cache / "archive-v0")
+    target = str(hidden / "sub" / "link" / "Name1")
+    assert archive_by(cache, target) == cache / "archive-v0" / "Name1"
+    with (
+        denied(hidden / "sub" / "link", "RA,RD,X"),
+        denied(hidden / "sub", "RD"),
+        pytest.raises(PermissionError),
+    ):
+        archive_by(cache, target)

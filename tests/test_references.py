@@ -1,10 +1,9 @@
 import errno
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import unlistable
+from conftest import answer_lookups, unlistable
 
 from housekeeping.errors import Errors
 from housekeeping.references import Archives, Doubt, unless_in_doubt
@@ -91,6 +90,22 @@ def test_archive_of_a_readlink_error_is_raised(uv, monkeypatch):
     monkeypatch.setattr(os, "readlink", fail)
     with pytest.raises(OSError, match="boom"):
         Archives(uv).archive_of(path)
+
+
+@pytest.mark.posix
+def test_archive_of_a_target_behind_a_directory_that_may_not_be_searched_is_an_error(uv, tmp_path):
+    """A link behind it may lead to an archive."""
+    hidden = tmp_path / "hidden"
+    link(hidden / "alias", uv / "archive-v0")
+    path = link(uv / "wheels-v7" / "x" / "p", hidden / "alias" / "a1")
+    assert Archives(uv).archive_of(path) == uv / "archive-v0" / "a1"
+    with unlistable(hidden), pytest.raises(PermissionError):
+        Archives(uv).archive_of(path)
+
+
+def test_archive_of_a_loop_of_links_is_none(uv):
+    loop = link(uv / "wheels-v7" / "x" / "loop", uv / "wheels-v7" / "x" / "loop" / "y")
+    assert Archives(uv).archive_of(loop) is None
 
 
 def test_archive_of_resolves_the_real_path_of_the_target_and_of_the_root(tmp_path):
@@ -235,8 +250,7 @@ def test_check_names_accepts_a_listed_archive_and_a_dangling_link(uv):
 
 @pytest.mark.posix  # on Windows two paths that differ in case are equal
 def test_check_names_makes_an_archive_that_exists_under_another_name_a_doubt(uv, monkeypatch):
-    real = os.path.lexists
-    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name == "A1" or real(p))
+    answer_lookups(monkeypatch, "A1", exists=True)
     found = {uv / "archive-v0" / "A1": []}
     with pytest.raises(Doubt, match="A1 exists, but no archive directory has exactly that name"):
         Archives(uv).check_names(found, [uv / "archive-v0" / "a1"])

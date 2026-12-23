@@ -2,7 +2,6 @@
 
 import errno
 import fnmatch
-import os
 import re
 import stat
 from collections.abc import Collection
@@ -81,7 +80,7 @@ def resolve_root(root: Path) -> Path:
     A root that is a symlink gets one debug line. A missing path, or a symlink that dangles,
     resolves as far as it can, so the chore sees a missing root.
     """
-    resolved = Path(os.path.realpath(root))
+    resolved = Path(platform.realpath(root))
     if platform.is_link(root):
         log.debug(f"{root} resolves to {resolved}")
     return resolved

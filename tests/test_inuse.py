@@ -19,6 +19,7 @@ if not WINDOWS:
 
 ME = 0 if WINDOWS else os.getuid()  # Windows has no uids
 NOT_ME = ME + 1
+OWNER = psutil.Process().username()
 
 
 @pytest.fixture
@@ -203,6 +204,7 @@ class FakeProc:
         self.pid = values.pop("pid", -1)
         self.values = {
             "uids": ids(),
+            "username": OWNER,
             "cmdline": [],
             "status": psutil.STATUS_RUNNING,
             "create_time": 0.0,
@@ -211,7 +213,7 @@ class FakeProc:
 
     def __getattr__(self, name):
         def call(*args, **kwargs):
-            value = self.values.get(name, [] if name != "exe" else "")
+            value = self.values.get(name, "" if name in ("exe", "cwd") else [])
             if isinstance(value, Exception):
                 raise value
             return value
@@ -231,8 +233,8 @@ def test_vanishing_and_zombie_processes_skipped(tmp_path, monkeypatch):
     zombie = psutil.ZombieProcess(2)
     fake_processes(
         monkeypatch,
-        FakeProc(uids=gone),
-        FakeProc(uids=zombie),
+        FakeProc(uids=gone, username=gone),
+        FakeProc(uids=zombie, username=zombie),
         FakeProc(cmdline=gone, cwd=gone, exe=gone, open_files=zombie, memory_maps=zombie),
         FakeProc(cmdline=["tool", str(unit / "f")]),
     )

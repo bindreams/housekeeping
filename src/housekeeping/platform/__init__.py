@@ -30,6 +30,8 @@ try_lock(path, *, create=True): a context manager that yields whether it took th
 the tools take on the file, without waiting.
 ChoreProcess: a started chore whose whole tree kill_tree kills.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
+readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
+EINVAL for what is no link, and another OSError for a link whose target cannot be known.
 realpath(path, *, strict=False): os.path.realpath, for any path that lstat accepts.
 mount_points(): the mount points that a delete could enter. Raises OSError when they are not known.
 None on Windows, where a volume mounted to a folder is a link.
@@ -57,6 +59,7 @@ if sys.platform == "darwin":
         open_dir,
         raise_file_limit,
         read_quietly,
+        readlink,
         realpath,
         rearm_atime,
         scandir,
@@ -80,6 +83,7 @@ elif sys.platform == "win32":
         open_dir,
         raise_file_limit,
         read_quietly,
+        readlink,
         realpath,
         rearm_atime,
         scandir,
@@ -103,6 +107,7 @@ else:
         open_dir,
         raise_file_limit,
         read_quietly,
+        readlink,
         realpath,
         rearm_atime,
         scandir,
@@ -129,6 +134,7 @@ __all__ = [
     "open_dir",
     "raise_file_limit",
     "read_quietly",
+    "readlink",
     "realpath",
     "rearm_atime",
     "scandir",

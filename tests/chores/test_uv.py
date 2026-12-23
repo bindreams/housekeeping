@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, hold_lock, run_chore, simulate_now, stamp
+from conftest import CHORES, answer_lookups, hold_lock, run_chore, simulate_now, stamp
 from uvfixtures import make_git_package, make_sdist, make_wheel
 
 from housekeeping import config, platform, references
@@ -915,10 +915,9 @@ def test_symlink_to_an_archive_name_that_is_not_on_disk_exactly_is_a_doubt(
     ctx = SimpleNamespace(now=now, errors=errors, fail=errors.add)
     c = uvchore.Cache(ctx, cache)
     c.scan_root()
-    real = os.path.lexists
-    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name != "A1" and real(p))
+    answer_lookups(monkeypatch, "A1", exists=False)
     assert c.references() is not None  # a dangling pointer is no doubt
-    monkeypatch.setattr(os.path, "lexists", lambda p: Path(p).name == "A1" or real(p))
+    answer_lookups(monkeypatch, "A1", exists=True)
     assert c.references() is None
 
 

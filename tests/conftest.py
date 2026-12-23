@@ -224,6 +224,21 @@ def before(monkeypatch, owner, name, act, when=lambda *args: True):
     return lambda: not todo
 
 
+def answer_lookups(monkeypatch, name, *, exists):
+    """State whether a lookup of any path with the last name `name` finds an entry."""
+    real = platform.lstat
+
+    def lstat(path, **kwargs):
+        parent, last = os.path.split(path)
+        if last != name:
+            return real(path, **kwargs)
+        if not exists:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        return real(parent)
+
+    monkeypatch.setattr(platform, "lstat", lstat)
+
+
 def dir_type(directory):
     """The platform's class of open directories, for a test that hooks one of its methods."""
     with platform.open_dir(directory, grantable=False) as probe:

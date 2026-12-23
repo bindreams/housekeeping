@@ -35,17 +35,18 @@ class Archives:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self._real_root = Path(canonical(os.path.realpath(root)))
+        self._real_root = Path(canonical(platform.realpath(root)))
 
     def archive_of(self, link: Path) -> Path | None:
         """The archive that the symlink points into, as `root/<bucket>/<id>`. None if it names none.
 
         The link itself is never followed. The directory part of the target resolves by real
         paths, as the kernel does it, and the last name is kept: a link to a symlink names that
-        symlink. A path that is no symlink gives None, and any other readlink error is raised.
+        symlink. A path that is no symlink gives None. An OSError means that the target is not
+        known, so the link may name any archive.
         """
         try:
-            target = os.readlink(link)
+            target = platform.readlink(link)
         except OSError as error:
             if error.errno == errno.EINVAL:  # not a symlink
                 return None
@@ -53,9 +54,9 @@ class Archives:
         full = os.path.join(link.parent, target.rstrip("/") or "/")
         directory, name = os.path.split(full)
         if name in (".", ".."):
-            resolved = Path(canonical(os.path.realpath(full)))
+            resolved = Path(canonical(_resolve(full)))
         else:
-            resolved = Path(canonical(os.path.join(os.path.realpath(directory), name)))
+            resolved = Path(canonical(os.path.join(_resolve(directory), name)))
         try:
             parts = resolved.relative_to(self._real_root).parts
         except ValueError:
@@ -109,8 +110,28 @@ class Archives:
         """
         known = set(listed)
         for archive in found:
-            if archive not in known and os.path.lexists(archive):
-                raise Doubt(f"{archive} exists, but no archive directory has exactly that name")
+            if archive in known:
+                continue
+            try:
+                platform.lstat(archive)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            raise Doubt(f"{archive} exists, but no archive directory has exactly that name")
+
+
+def _resolve(path: str) -> str:
+    """The real path. What is missing, or lies behind a loop of links, stays as it is spelled.
+
+    Raises OSError when a part cannot be looked up: a link behind it may lead anywhere.
+    """
+    try:
+        return platform.realpath(path, strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return platform.realpath(path)
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        return platform.realpath(path)
 
 
 def unless_in_doubt[T](ctx: "Context", name: str, scan: Callable[[], T]) -> T | None:

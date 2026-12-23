@@ -16,7 +16,7 @@ from typing import Any
 from housekeeping.platform._common import InUse
 
 # Access rights
-LIST_DIRECTORY = 0x1
+READ_DATA = LIST_DIRECTORY = 0x1  # one bit, for a file and for a directory
 TRAVERSE = 0x20
 READ_ATTRIBUTES = 0x80
 WRITE_ATTRIBUTES = 0x100
@@ -32,7 +32,7 @@ _ATTRIBUTE_NORMAL = 0x80
 _ATTRIBUTE_REPARSE_POINT = 0x400
 _NAME_SURROGATE = 0x20000000  # the bit that IsReparseTagNameSurrogate tests
 
-_OPEN, _CREATE = 1, 2  # CreateDisposition
+_OPEN, _CREATE, _OPEN_IF = 1, 2, 3  # CreateDisposition
 _DIRECTORY_FILE = 0x1
 _SYNCHRONOUS_IO_NONALERT = 0x20
 _NON_DIRECTORY_FILE = 0x40
@@ -45,8 +45,10 @@ _STATUS_SHARING_VIOLATION = 0xC0000043
 _STATUS_DELETE_PENDING = 0xC0000056
 _FILE_NOT_FOUND = 2
 _SHARING_VIOLATION = 32
+_LOCK_VIOLATION = 33
 INVALID_NAME = 123
 PATH_TOO_LONG = 206
+LINK_LOOP = 1921  # ERROR_CANT_RESOLVE_FILENAME
 
 _BASIC_INFO, _RENAME_INFO, _DISPOSITION_INFO = 0, 3, 4  # FILE_INFO_BY_HANDLE_CLASS
 _ATTRIBUTE_TAG_INFO, _DISPOSITION_INFO_EX = 9, 21
@@ -54,6 +56,10 @@ _DISPOSITION_DELETE, _DISPOSITION_POSIX_SEMANTICS = 0x1, 0x2
 _DISPOSITION_IGNORE_READONLY = 0x10
 _FIRST_BUILD_TO_IGNORE_READONLY = 17763  # Windows 10 1809, as WinBase.h states
 _SUPPORTS_POSIX_UNLINK_RENAME = 0x400
+
+_LOCK_FAIL_IMMEDIATELY, _LOCK_EXCLUSIVE = 0x1, 0x2
+_DWORD_MAX = 0xFFFFFFFF
+_ON_THIS_MACHINE = (2, 3, 5, 6)  # GetDriveTypeW: removable, fixed, CD-ROM, RAM disk
 
 _MAX_PATH_LENGTH = 32767  # in units of UTF-16: what a UNICODE_STRING holds
 
@@ -92,6 +98,16 @@ class _AttributeTagInfo(ctypes.Structure):
     _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
 
 
+class _Overlapped(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
 class _RenameInfo(ctypes.Structure):
     _fields_ = [
         ("ReplaceIfExists", wintypes.DWORD),
@@ -128,6 +144,19 @@ _kernel32.GetVolumeInformationByHandleW.argtypes = [
     wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
     wintypes.LPVOID, wintypes.LPWSTR, wintypes.DWORD,
 ]  # fmt: skip
+_kernel32.SetFileTime.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 3]
+_kernel32.LockFileEx.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    ctypes.POINTER(_Overlapped),
+]  # fmt: skip
+_kernel32.UnlockFileEx.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
+]  # fmt: skip
+_kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+_mpr = ctypes.WinDLL("mpr")
+_mpr.WNetGetConnectionW.argtypes = [
+    wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+]  # fmt: skip
 
 
 def error(code: int, path: str | os.PathLike | None = None) -> OSError:
@@ -135,9 +164,12 @@ def error(code: int, path: str | os.PathLike | None = None) -> OSError:
 
     A name that Windows cannot hold does not exist, so its error is FileNotFoundError. A path that
     is too long says nothing about the entry. Python would make that one FileNotFoundError too.
+    A loop of links gets ELOOP, as on POSIX.
     """
     if code == PATH_TOO_LONG:
         return _path_too_long(path)
+    if code == LINK_LOOP:
+        return OSError(errno.ELOOP, os.strerror(errno.ELOOP), path and os.fspath(path))
     if code == INVALID_NAME:
         code = _FILE_NOT_FOUND
     return OSError(None, ctypes.FormatError(code).strip(), path and os.fspath(path), code)
@@ -190,8 +222,19 @@ def open_handle(
     nowhere: the call fails. `shown` is the path for the error. Raises InUse when another
     process does not share the entry, or is deleting it.
     """
-    options = 0 if follow else _OPEN_REPARSE_POINT
+    options = _OPEN_FOR_BACKUP_INTENT | (0 if follow else _OPEN_REPARSE_POINT)
     return _nt_create(name, access, share, shown, root, _OPEN, options)
+
+
+def open_file(name: str, access: int, shown: str | os.PathLike, *, create: bool) -> int:
+    """Open a file, following links, and share everything. The caller closes the handle.
+
+    A missing one is made with `create`. A directory is refused with PermissionError. Without the
+    backup intent of `open_handle`, which lets an administrator read a file that another process
+    keeps to itself.
+    """
+    disposition = _OPEN_IF if create else _OPEN
+    return _nt_create(name, access, SHARE_ALL, shown, None, disposition, _NON_DIRECTORY_FILE)
 
 
 @contextmanager
@@ -209,7 +252,8 @@ def close(handle: int) -> None:
 
 def probe(directory: int, name: str, shown: str | os.PathLike, *, is_directory: bool) -> None:
     """Create an entry that goes with its only handle, so also when this process is killed."""
-    options = _DELETE_ON_CLOSE | (_DIRECTORY_FILE if is_directory else _NON_DIRECTORY_FILE)
+    options = _OPEN_FOR_BACKUP_INTENT | _DELETE_ON_CLOSE
+    options |= _DIRECTORY_FILE if is_directory else _NON_DIRECTORY_FILE
     close(_nt_create(name, DELETE, SHARE_ALL, shown, directory, _CREATE, options))
 
 
@@ -234,7 +278,7 @@ def _nt_create(
     status = _NtCreateFile(
         ctypes.byref(handle), access | _SYNCHRONIZE, ctypes.byref(attributes),
         ctypes.byref(_IoStatusBlock()), None, 0, share, disposition,
-        options | _OPEN_FOR_BACKUP_INTENT | _SYNCHRONOUS_IO_NONALERT, None, 0,
+        options | _SYNCHRONOUS_IO_NONALERT, None, 0,
     )  # fmt: skip
     if status in (_STATUS_SHARING_VIOLATION, _STATUS_DELETE_PENDING):
         why = ctypes.FormatError(_SHARING_VIOLATION).strip()
@@ -291,6 +335,33 @@ def volume(handle: int) -> tuple[str, int]:
     return name.value, flags.value
 
 
+def keep_access_time(handle: int, shown: str | os.PathLike) -> None:
+    """Reads through this handle leave the access time. The handle needs WRITE_ATTRIBUTES."""
+    never = wintypes.FILETIME(_DWORD_MAX, _DWORD_MAX)
+    _check(_kernel32.SetFileTime(handle, None, ctypes.byref(never), None), shown)
+
+
+def lock(handle: int, shown: str | os.PathLike) -> bool:
+    """Take an exclusive lock on every byte, as Rust's File::lock. False if another handle has one.
+
+    Never waits. Until `unlock`, no other handle can read or write the file. Its open and its
+    delete go on. The handle needs READ_DATA.
+    """
+    flags = _LOCK_EXCLUSIVE | _LOCK_FAIL_IMMEDIATELY
+    start = _Overlapped()
+    if _kernel32.LockFileEx(handle, flags, 0, _DWORD_MAX, _DWORD_MAX, ctypes.byref(start)):
+        return True
+    if ctypes.get_last_error() == _LOCK_VIOLATION:
+        return False
+    raise error(ctypes.get_last_error(), shown)
+
+
+def unlock(handle: int, shown: str | os.PathLike) -> None:
+    """Free the lock now. After a close alone, Windows frees it when it gets to it."""
+    start = _Overlapped()
+    _check(_kernel32.UnlockFileEx(handle, 0, _DWORD_MAX, _DWORD_MAX, ctypes.byref(start)), shown)
+
+
 def rename(handle: int, target: str, shown: str | os.PathLike) -> None:
     """Move the open object to a path where nothing stands. The handle needs DELETE."""
     data = encode_path(target, shown)
@@ -335,3 +406,20 @@ def _set(handle: int, kind: int, info: Any, shown: str | os.PathLike) -> None:
         _kernel32.SetFileInformationByHandle(handle, kind, ctypes.byref(info), ctypes.sizeof(info)),
         shown,
     )
+
+
+# Drives -----
+
+
+def is_on_this_machine(drive: str) -> bool:
+    """Whether the drive, `X:` or a volume, is a disk here. It asks nothing of a server."""
+    return _kernel32.GetDriveTypeW(f"{drive}\\") in _ON_THIS_MACHINE
+
+
+def share_of(drive: str) -> str | None:
+    """The `\\\\server\\share` that a drive letter stands for, from the list of connections."""
+    buffer = ctypes.create_unicode_buffer(_MAX_PATH_LENGTH + 1)
+    length = wintypes.DWORD(len(buffer))
+    if _mpr.WNetGetConnectionW(drive, buffer, ctypes.byref(length)):
+        return None
+    return buffer.value
