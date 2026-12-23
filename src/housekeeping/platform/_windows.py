@@ -9,7 +9,7 @@ import signal
 import stat
 import winreg
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import NoReturn, Self
 
@@ -21,6 +21,7 @@ __all__ = [
     "ChoreProcess",
     "atime_tracked",
     "canonical",
+    "has_long_component",
     "is_link",
     "lstat",
     "mount_points",
@@ -83,14 +84,14 @@ def _plain(path: str) -> str:
 
 @contextmanager
 def _errors_of(path: str | os.PathLike) -> Iterator[None]:
-    """Name the path as the caller gave it, and treat a bad name as `_win32.error` does.
+    """Name the path as the caller gave it, and treat a bad name or length as `_win32.error` does.
 
     For calls of Python's os. Those of _win32 do both.
     """
     try:
         yield
     except OSError as error:
-        if error.winerror == _win32.INVALID_NAME:
+        if error.winerror in (_win32.INVALID_NAME, _win32.PATH_TOO_LONG):
             raise _win32.error(error.winerror, path) from error
         error.filename = os.fspath(path)
         raise
@@ -108,18 +109,20 @@ def canonical(path: str) -> str:
         with _win32.opened(
             extended, _win32.READ_ATTRIBUTES, _win32.SHARE_ALL, path
         ) as handle:  # only a link at the last name stays: Windows follows those above it
-            return _plain(_win32.final_path(handle))
+            return _plain(_win32.final_path(handle, path))
     except OSError:
         parent, name = os.path.split(extended)
         return _plain(os.path.join(os.path.realpath(parent), name))
 
 
-def mount_points() -> list[Path]:
-    """psutil's list does not return in reasonable time: it searches each whole volume.
+def has_long_component(path: str) -> bool:
+    """Never: Windows calls such a name invalid, so lstat says FileNotFoundError."""
+    return False
 
-    A network drive and a `subst` drive are not in the list. They are always the root of a drive.
-    """
-    return _win32.volume_paths()
+
+def mount_points() -> list[Path]:
+    """None. A volume mounted to a folder is a link, and the root of a drive is in no directory."""
+    return []
 
 
 # Links -----
@@ -211,7 +214,7 @@ class HandleDir:
     def __init__(self, handle: int, path: Path, real: str | None = None) -> None:
         """Take over the handle. `real` is the path without links, if it is known."""
         try:
-            self._real = real or _win32.final_path(handle)
+            self._real = real or _win32.final_path(handle, path)
             self._fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
         except BaseException:
             _win32.close(handle)
@@ -297,11 +300,18 @@ class HandleDir:
         if child is None:
             return True  # not the directory that was refused, so nothing is known of that one
         with child:
+            missing = set()
             for entry in child.names():
-                with suppress(FileNotFoundError, InUse):  # gone meanwhile, or being deleted
+                try:
                     child.lstat(entry)
+                except InUse:  # being deleted
+                    continue
+                except FileNotFoundError:
+                    missing.add(entry)
+                else:
                     return True
-        return False
+            # Windows also says "not found" of a name that it lists and cannot look up.
+            return bool(missing) and not missing.isdisjoint(child.names())
 
     def _remove(self, name: str, *, is_directory: bool) -> None:
         """Delete the entry through one handle, so that it cannot be swapped meanwhile."""

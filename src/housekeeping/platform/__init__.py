@@ -31,8 +31,9 @@ the tools take on the file, without waiting.
 ChoreProcess: a started chore whose whole tree kill_tree kills.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 realpath(path, *, strict=False): os.path.realpath, for any path that lstat accepts.
-mount_points(): the path of every mount point of a local volume. Raises OSError when they are not
-known.
+mount_points(): the mount points that a delete could enter. Raises OSError when they are not known.
+None on Windows, where a volume mounted to a folder is a link.
+has_long_component(path): whether lstat's ENAMETOOLONG for the path means that no entry can have it.
 writable(directory): whether this user may create and delete entries in it.
 raise_file_limit(): raise the open-file limit; returns the notes to log.
 """
@@ -47,6 +48,7 @@ if sys.platform == "darwin":
         ChoreProcess,
         atime_tracked,
         canonical,
+        has_long_component,
         is_link,
         lstat,
         mount_points,
@@ -69,6 +71,7 @@ elif sys.platform == "win32":
         ChoreProcess,
         atime_tracked,
         canonical,
+        has_long_component,
         is_link,
         lstat,
         mount_points,
@@ -91,6 +94,7 @@ else:
         ChoreProcess,
         atime_tracked,
         canonical,
+        has_long_component,
         is_link,
         lstat,
         mount_points,
@@ -116,6 +120,7 @@ __all__ = [
     "InUseUnknown",
     "atime_tracked",
     "canonical",
+    "has_long_component",
     "is_link",
     "lstat",
     "mount_points",

@@ -14,7 +14,6 @@ from housekeeping.mode import dry_run
 from housekeeping.units import Unit, key
 
 VERSION = 1
-_DEFAULT_NAME_MAX = 255
 
 
 class State:
@@ -95,33 +94,9 @@ def _exists(name: str) -> bool:
     except (FileNotFoundError, NotADirectoryError, ValueError):
         return False
     except OSError as error:
-        if error.errno == errno.ENAMETOOLONG and _has_long_component(name):
+        if error.errno == errno.ENAMETOOLONG and platform.has_long_component(name):
             return False
     return True
-
-
-def _has_long_component(name: str) -> bool:
-    """True when a component is longer in bytes than the NAME_MAX of the nearest existing ancestor.
-
-    The caller has lstat's ENAMETOOLONG for the path. File systems that count characters, not
-    bytes, accept a long multibyte name, and lstat reports nothing for it.
-    """
-    limit = _name_max(os.path.dirname(name))
-    return any(len(os.fsencode(part)) > limit for part in name.split("/"))
-
-
-def _name_max(directory: str) -> int:
-    """NAME_MAX of the nearest existing ancestor of `directory`, or 255 when it cannot be read."""
-    while True:
-        try:
-            limit = os.pathconf(directory, "PC_NAME_MAX")
-        except OSError:
-            parent = os.path.dirname(directory)
-            if parent == directory:
-                return _DEFAULT_NAME_MAX
-            directory = parent
-        else:
-            return limit if limit > 0 else _DEFAULT_NAME_MAX
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:

@@ -29,6 +29,7 @@ _OPEN_ROOT = (
 READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
 _BUSY = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
 _FILE_LIMIT = 10240
+_DEFAULT_NAME_MAX = 255
 TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
@@ -49,6 +50,30 @@ def is_link(path: str | os.PathLike) -> bool:
 
 def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
     return os.path.realpath(path, strict=strict)
+
+
+def has_long_component(path: str) -> bool:
+    """True when a component is longer in bytes than the NAME_MAX of the nearest existing ancestor.
+
+    The caller has lstat's ENAMETOOLONG for the path. File systems that count characters, not
+    bytes, accept a long multibyte name, and lstat reports nothing for it.
+    """
+    limit = _name_max(os.path.dirname(path))
+    return any(len(os.fsencode(part)) > limit for part in path.split("/"))
+
+
+def _name_max(directory: str) -> int:
+    """NAME_MAX of the nearest existing ancestor of `directory`, or 255 when it cannot be read."""
+    while True:
+        try:
+            limit = os.pathconf(directory, "PC_NAME_MAX")
+        except OSError:
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                return _DEFAULT_NAME_MAX
+            directory = parent
+        else:
+            return limit if limit > 0 else _DEFAULT_NAME_MAX
 
 
 # Directories -----

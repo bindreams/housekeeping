@@ -11,7 +11,6 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
-from pathlib import Path
 from typing import Any
 
 from housekeeping.platform._common import InUse
@@ -47,8 +46,7 @@ _STATUS_DELETE_PENDING = 0xC0000056
 _FILE_NOT_FOUND = 2
 _SHARING_VIOLATION = 32
 INVALID_NAME = 123
-_NO_MORE_FILES = 18
-_MORE_DATA = 234
+PATH_TOO_LONG = 206
 
 _BASIC_INFO, _RENAME_INFO, _DISPOSITION_INFO = 0, 3, 4  # FILE_INFO_BY_HANDLE_CLASS
 _ATTRIBUTE_TAG_INFO, _DISPOSITION_INFO_EX = 9, 21
@@ -130,23 +128,24 @@ _kernel32.GetVolumeInformationByHandleW.argtypes = [
     wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
     wintypes.LPVOID, wintypes.LPWSTR, wintypes.DWORD,
 ]  # fmt: skip
-_kernel32.FindFirstVolumeW.restype = wintypes.HANDLE
-_kernel32.FindFirstVolumeW.argtypes = [wintypes.LPWSTR, wintypes.DWORD]
-_kernel32.FindNextVolumeW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD]
-_kernel32.FindVolumeClose.argtypes = [wintypes.HANDLE]
-_kernel32.GetVolumePathNamesForVolumeNameW.argtypes = [
-    wintypes.LPCWSTR, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
-]  # fmt: skip
 
 
 def error(code: int, path: str | os.PathLike | None = None) -> OSError:
     """The OSError of a Windows error code. Python picks its subclass and errno.
 
-    A name that Windows cannot hold does not exist, so its error is FileNotFoundError.
+    A name that Windows cannot hold does not exist, so its error is FileNotFoundError. A path that
+    is too long says nothing about the entry. Python would make that one FileNotFoundError too.
     """
+    if code == PATH_TOO_LONG:
+        return _path_too_long(path)
     if code == INVALID_NAME:
         code = _FILE_NOT_FOUND
     return OSError(None, ctypes.FormatError(code).strip(), path and os.fspath(path), code)
+
+
+def _path_too_long(path: str | os.PathLike | None) -> OSError:
+    why = os.strerror(errno.ENAMETOOLONG)
+    return OSError(errno.ENAMETOOLONG, why, path and os.fspath(path))
 
 
 def _check(done: int, path: str | os.PathLike | None = None) -> None:
@@ -154,9 +153,10 @@ def _check(done: int, path: str | os.PathLike | None = None) -> None:
         raise error(ctypes.get_last_error(), path)
 
 
-def _query_failed(what: str, code: int) -> OSError:
-    """For a query that is not about an entry: neither FileNotFoundError nor InUse, whatever the code."""
-    return OSError(errno.EIO, f"{what}: {ctypes.FormatError(code).strip()}")
+def _query_failed(what: str, shown: str | os.PathLike | None = None) -> OSError:
+    """For a query about an open object: it exists, so never FileNotFoundError, whatever the code."""
+    why = ctypes.FormatError(ctypes.get_last_error()).strip()
+    return OSError(errno.EIO, f"{what}: {why}", shown and os.fspath(shown))
 
 
 def encode_path(path: str, shown: str | os.PathLike) -> bytes:
@@ -167,7 +167,7 @@ def encode_path(path: str, shown: str | os.PathLike) -> bytes:
     """
     data = path.encode("utf-16-le", "surrogatepass")  # a name may hold half of a pair
     if len(data) > 2 * _MAX_PATH_LENGTH:
-        raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), os.fspath(shown))
+        raise _path_too_long(shown)
     return data
 
 
@@ -257,11 +257,10 @@ def attributes(handle: int) -> tuple[int, int]:
 
 
 def _get[T: ctypes.Structure](handle: int, kind: int, info: T) -> T:
-    _check(
-        _kernel32.GetFileInformationByHandleEx(
-            handle, kind, ctypes.byref(info), ctypes.sizeof(info)
-        )
-    )
+    if not _kernel32.GetFileInformationByHandleEx(
+        handle, kind, ctypes.byref(info), ctypes.sizeof(info)
+    ):
+        raise _query_failed("the attributes of an open entry are not known")
     return info
 
 
@@ -274,25 +273,21 @@ def is_link_tag(tag: int) -> bool:
     return bool(tag & _NAME_SURROGATE)
 
 
-def final_path(handle: int) -> str:
-    """The path of the open object, without links, as on disk. It starts with `\\\\?\\`.
-
-    A failure is never FileNotFoundError: the object exists.
-    """
+def final_path(handle: int, shown: str | os.PathLike) -> str:
+    """The path of the open object, without links, as on disk. It starts with `\\\\?\\`."""
     buffer = ctypes.create_unicode_buffer(_MAX_PATH_LENGTH + 1)
     if not _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0):
-        raise _query_failed("no path leads to an open file", ctypes.get_last_error())
+        raise _query_failed("no path leads to it, and its volume may have no drive letter", shown)
     return buffer.value
 
 
 def volume(handle: int) -> tuple[str, int]:
     """The name of the file system that holds the open object, and its flags."""
     flags, name = wintypes.DWORD(), ctypes.create_unicode_buffer(261)
-    _check(
-        _kernel32.GetVolumeInformationByHandleW(
-            handle, None, 0, None, None, ctypes.byref(flags), name, len(name)
-        )
-    )
+    if not _kernel32.GetVolumeInformationByHandleW(
+        handle, None, 0, None, None, ctypes.byref(flags), name, len(name)
+    ):
+        raise _query_failed("the file system of an open entry is not known")
     return name.value, flags.value
 
 
@@ -340,42 +335,3 @@ def _set(handle: int, kind: int, info: Any, shown: str | os.PathLike) -> None:
         _kernel32.SetFileInformationByHandle(handle, kind, ctypes.byref(info), ctypes.sizeof(info)),
         shown,
     )
-
-
-# Volumes -----
-
-_NO_VOLUME_LIST = "the mount points are not known"
-
-
-def volume_paths() -> list[Path]:
-    """The root of every drive letter and mounted folder, for each local volume.
-
-    A volume that vanishes between the calls fails the list, as any failure does: Windows gives the
-    same codes for both. The error is never FileNotFoundError or InUse, which are about an entry.
-    """
-    name = ctypes.create_unicode_buffer(261)
-    search = _kernel32.FindFirstVolumeW(name, len(name))
-    if search == wintypes.HANDLE(-1).value:
-        raise _query_failed(_NO_VOLUME_LIST, ctypes.get_last_error())
-    found: list[Path] = []
-    try:
-        while True:
-            found += map(Path, _paths_of(name.value))
-            if not _kernel32.FindNextVolumeW(search, name, len(name)):
-                if (code := ctypes.get_last_error()) != _NO_MORE_FILES:
-                    raise _query_failed(_NO_VOLUME_LIST, code)
-                return found
-    finally:
-        _kernel32.FindVolumeClose(search)
-
-
-def _paths_of(volume_name: str) -> list[str]:
-    size = wintypes.DWORD(261)
-    while True:  # until the list fits; it can grow between two calls
-        buffer = ctypes.create_unicode_buffer(size.value)
-        if _kernel32.GetVolumePathNamesForVolumeNameW(
-            volume_name, buffer, len(buffer), ctypes.byref(size)
-        ):
-            return [path for path in buffer[:].split("\0") if path]
-        if (code := ctypes.get_last_error()) != _MORE_DATA:
-            raise _query_failed(f"{_NO_VOLUME_LIST}, at {volume_name}", code)

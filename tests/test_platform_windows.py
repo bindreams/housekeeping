@@ -23,6 +23,7 @@ from housekeeping import platform, trash, units
 from housekeeping.config import Config
 from housekeeping.evidence import look
 from housekeeping.platform import InUse, _win32
+from housekeeping.state import State
 from housekeeping.trash import Leftover, Vanished, purge, remove
 from housekeeping.units import Group
 
@@ -32,6 +33,7 @@ READ, LIST_DIRECTORY = 0x80000000, 0x1
 GENERIC_WRITE = 0x40000000
 OPEN_REPARSE_POINT = 0x00200000
 READ_ONLY = stat.FILE_ATTRIBUTE_READONLY
+HEX16 = "0123456789abcdef"
 
 
 def make_tree(root: Path) -> Path:
@@ -55,7 +57,7 @@ def junction(link: Path, target: Path) -> Path:
     return link
 
 
-def make_junction_of(directory: Path, target: Path) -> None:
+def make_junction_of(directory: Path, target: Path | str) -> None:
     """Turn an existing empty directory into a junction. It keeps its file ID."""
     names = [f"\\??\\{target}".encode("utf-16-le"), str(target).encode("utf-16-le")]
     paths = names[0] + b"\0\0" + names[1] + b"\0\0"
@@ -334,6 +336,17 @@ def test_a_junction_unit_is_removed_as_link(tmp_path, config, rest):
     assert is_whole(outside) and not os.path.lexists(link) and rest() == []
 
 
+def test_a_volume_mounted_in_the_unit_is_removed_as_link(unit, config, rest):
+    """Only an administrator can mount one. This is the same reparse point, for a volume that is not
+    connected: a walk that follows it fails, and can delete nothing."""
+    mounted = unit / "a" / "volume"
+    mounted.mkdir()
+    make_junction_of(mounted, "Volume{00000000-0000-0000-0000-000000000000}\\")
+    assert platform.is_link(mounted)
+    assert remove(unit, config).removed == (0,)
+    assert not unit.exists() and rest() == []
+
+
 def test_read_only_git_object_is_deleted(unit, config, rest):
     set_read_only(unit / "a" / "b" / "file")
     set_read_only(unit / "a")
@@ -441,6 +454,72 @@ def test_a_leftover_beyond_max_path_is_purged(tmp_path, config, monkeypatch, via
     assert len([*parent.iterdir()]) == 1
     assert purge(config) == []
     assert [*parent.iterdir()] == []
+
+
+@pytest.mark.parametrize("name", ["moved", "claimed"])
+def test_an_entry_whose_path_became_too_long_is_reported_and_stays(
+    tmp_path, unit, config, monkeypatch, via, base, rest, name
+):
+    """The move makes each path below the unit longer. Windows looks up none of 32,767 units."""
+    trash_name = base / ".housekeeping-trash" / HEX16
+    entry = trash_name if via == "trash" else unit.with_name(f".housekeeping-trash-{HEX16}")
+    if name == "claimed":
+        entry = entry.with_name(entry.name + units.CLAIMED_SUFFIX)
+    length = 32767 - len(str(entry)) + len(str(unit))
+    directory = long_path(unit) / "deep"
+    while length - len(str(directory)) > 230:
+        directory /= "d" * 200
+    directory.mkdir(parents=True)
+    file = directory / ("f" * (length - len(str(directory)) - 1))
+    file.write_text("x")
+    if name == "moved":
+        with pytest.raises(Leftover):
+            remove(unit, config)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(trash, "_delete", lambda *args, **kwargs: None)
+            remove(unit, config)
+    assert [len(purge(config)) for _ in range(2)] == [1, 1]
+    [entry] = rest()
+    back = long_path(tmp_path / "deep")  # short enough to look at the file, and to delete it
+    os.rename(long_path(entry) / "deep", back)
+    assert (back / file.relative_to(long_path(unit) / "deep")).read_text() == "x"
+    shutil.rmtree(back)
+    assert purge(config) == [] and rest() == []
+
+
+def test_a_listed_entry_that_cannot_be_looked_up_is_reported(
+    unit, config, monkeypatch, rest, tmp_path
+):
+    """As a name with a colon that another system left on FAT. NTFS takes no such name."""
+    kind = dir_type(tmp_path)
+    real = kind.lstat
+
+    def lstat(self, name):
+        if name == "file":
+            raise _win32.error(_win32.INVALID_NAME, self.path / name)
+        return real(self, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kind, "lstat", lstat)
+        with pytest.raises(Leftover):
+            remove(unit, config)
+        assert [len(purge(config)) for _ in range(2)] == [1, 1]
+    [entry] = rest()
+    assert (entry / "a" / "b" / "file").read_text() == "x"
+    assert purge(config) == [] and rest() == []
+
+
+def test_the_time_of_a_unit_whose_path_is_too_long_to_look_up_is_kept(tmp_path):
+    """That error says nothing about the path, as on POSIX."""
+    start = f"{long_path(tmp_path)}\\"
+    count, left = divmod(32767 - len(start) - 1, 201)
+    unit = start + f"{'d' * 200}\\" * count + "x" * (left + 1)
+    state = State(tmp_path / "state.json")
+    state.record(unit, 5.0)
+    state.save()
+    State.load(state.path).save()
+    assert State.load(state.path).last_used(unit) == 5.0
 
 
 @pytest.mark.parametrize("lacking", [older_file_system, older_windows])
@@ -702,29 +781,37 @@ def test_a_move_to_a_name_with_an_emoji_gives_that_name(tmp_path, unit, move, ne
     assert is_whole(kept) and is_whole(target / name) and not unit.exists()
 
 
-@pytest.mark.parametrize("over", [False, True])
-def test_a_path_is_too_long_by_the_length_that_windows_counts(tmp_path, unit, over):
+@pytest.mark.parametrize(
+    ("length", "too_long"),
+    [
+        (32766, set()),
+        (32767, {"lstat", "move to"}),  # Windows itself says so, and Python makes it ENOENT
+        (32768, {"lstat", "unlink", "move", "move to"}),
+    ],
+)
+def test_a_path_is_too_long_by_the_length_that_windows_counts(tmp_path, unit, length, too_long):
     """The field for the length would wrap, so a longer path would name another one."""
 
     def missing(start: str = "") -> str:
-        """Names that make `start` as long as Windows can take, or one unit longer."""
+        """Names that make `start` as long as `length`."""
         units = lambda text: len(text.encode("utf-16-le")) // 2
-        count, rest = divmod(32767 + over - units(start) - 1, 201)
+        count, rest = divmod(length - units(start) - 1, 201)
         names = f"{SMILE * 100}\\" * count + "x" * (rest + 1)
-        assert units(start + names) == 32767 + over and len(start + names) < 32767
+        assert units(start + names) == length and len(start + names) < 32766
         return names
 
     prefix = f"{long_path(unit)}\\"
     with platform.open_dir(unit, grantable=False) as top:
-        for refused in (
-            lambda: top.lstat(missing(prefix)),
-            lambda: top.unlink(missing()),
-            lambda: platform.move(unit / missing(prefix), tmp_path / "new"),
-            lambda: platform.move(unit / "top", unit / missing(prefix)),
-        ):
+        steps = {
+            "lstat": lambda: top.lstat(missing(prefix)),
+            "unlink": lambda: top.unlink(missing()),
+            "move": lambda: platform.move(unit / missing(prefix), tmp_path / "new"),
+            "move to": lambda: platform.move(unit / "top", unit / missing(prefix)),
+        }
+        for step, refused in steps.items():
             with pytest.raises(OSError) as raised:
                 refused()
-            assert raised.value.errno == (errno.ENAMETOOLONG if over else errno.ENOENT)
+            assert raised.value.errno == (errno.ENAMETOOLONG if step in too_long else errno.ENOENT)
     assert is_whole(unit)
 
 
@@ -1051,51 +1138,42 @@ def test_two_purges_of_one_entry_cause_no_error(
 # Volumes and paths =====
 
 
-def test_mount_points_names_every_volume_path():
-    found = platform.mount_points()
-    assert Path(os.environ["SYSTEMDRIVE"] + "\\") in found
-    assert all(os.path.ismount(path) for path in found)
+QUERIES = ["GetFileInformationByHandleEx", "GetVolumeInformationByHandleW"]
 
 
-VOLUME_CALLS = {
-    "FindFirstVolumeW": wintypes.HANDLE(-1).value,
-    "FindNextVolumeW": 0,
-    "GetVolumePathNamesForVolumeNameW": 0,
-}
-
-
-@pytest.mark.parametrize("call", VOLUME_CALLS)
-@pytest.mark.parametrize("code", [2, 3, 32, 123])
-def test_a_failed_volume_call_never_means_that_the_unit_is_gone(
-    unit, config, rest, monkeypatch, call, code
+@pytest.mark.parametrize("query", QUERIES)
+@pytest.mark.parametrize("code", [2, 3, 123])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_a_failed_query_of_an_open_entry_never_means_that_it_is_gone(
+    unit, config, rest, monkeypatch, query, code, kind
 ):
     def fail(*args):
         ctypes.set_last_error(code)
-        return VOLUME_CALLS[call]
+        return 0
 
     with monkeypatch.context() as patch:
-        patch.setattr(trash, "_delete", lambda *args, **kwargs: None)
-        remove(unit, config)
-    [entry] = rest()
-    make_tree(unit)
-    with monkeypatch.context() as patch:
-        patch.setattr(_win32._kernel32, call, fail)
-        assert len(purge(config)) == 1
-        with pytest.raises(OSError) as raised:
-            remove(unit, config)
-    assert not isinstance(raised.value, (FileNotFoundError, InUse))
-    assert is_whole(entry) and is_whole(unit)
+        patch.setattr(_win32._kernel32, query, fail)
+        with pytest.raises(Leftover):
+            remove(unit / "top" if kind == "file" else unit, config)
+        assert [len(purge(config)) for _ in range(2)] == [1, 1]
+    assert len(rest()) == 1
     assert purge(config) == [] and rest() == []
 
 
-def test_a_volume_that_vanished_refuses_the_delete(unit, config, monkeypatch):
-    """The first call gave its name, and the second one does not find it."""
-    real = _win32._paths_of
-    vanished = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\"
-    monkeypatch.setattr(_win32, "_paths_of", lambda name: real(vanished))
-    with pytest.raises(OSError) as raised:
+def test_a_directory_without_a_drive_letter_is_named_with_the_cause(unit, base, monkeypatch):
+    def fail(*args):
+        ctypes.set_last_error(3)
+        return 0
+
+    config = Config((base,), log_path=None, log_count=5, log_age=None, log_size=None)
+    with monkeypatch.context() as patch:
+        patch.setattr(trash, "_delete", lambda *args, **kwargs: None)
         remove(unit, config)
-    assert not isinstance(raised.value, (FileNotFoundError, InUse)) and is_whole(unit)
+    with monkeypatch.context() as patch:
+        patch.setattr(_win32._kernel32, "GetFinalPathNameByHandleW", fail)
+        [message] = purge(config)
+    assert str(base / ".housekeeping-trash") in message.replace("\\\\", "\\")
+    assert "drive letter" in message
 
 
 def test_canonical_is_the_plain_path_in_the_case_on_disk(tmp_path):
