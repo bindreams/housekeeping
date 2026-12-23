@@ -20,18 +20,47 @@ from housekeeping.state import write_atomically
 _RECORD_NAME = re.compile(r"[0-9a-f]{64}")
 
 
+# The records, and their directory, whose names this process has synced. On macOS each sync
+# flushes the whole drive, and a chore can delete tens of thousands of units in place.
+_durable: set[Path] = set()
+
+
 def remember(parent: Path) -> None:
     """Record the directory, given by its real path. On return the record survives a power loss."""
     path = os.fsencode(parent)
-    record = _directory() / _name(path)
+    directory = _directory()
+    record = directory / _name(path)
     try:
         recorded(record)
     except OSError:  # missing, or damaged, which would hide the sibling from every purge
+        _durable.discard(record)
+        if _make(directory):
+            _durable.discard(directory)
         write_atomically(record, path)
-    # Also for a valid record: the run that wrote it may not have synced it yet.
-    for changed in (_directory(), state_dir()):
-        with platform.open_dir(changed, grantable=False) as opened:
-            opened.sync()
+    if directory not in _durable:
+        # Runs before this one can have left records that they did not sync. One sync is for all.
+        found = records()
+        _sync(directory)
+        _sync(state_dir())
+        _durable.update([directory, *found])
+    elif record not in _durable:
+        _sync(directory)
+        _durable.add(record)
+
+
+def _make(directory: Path) -> bool:
+    """Whether the directory was missing, for example because the user deleted it during the run."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.mkdir()
+    except FileExistsError:
+        return False
+    return True
+
+
+def _sync(directory: Path) -> None:
+    with platform.open_dir(directory, grantable=False) as opened:
+        opened.sync()
 
 
 def records() -> list[Path]:

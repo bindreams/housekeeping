@@ -8,7 +8,6 @@ import textwrap
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import ClassVar
 
 import pytest
 from conftest import (
@@ -132,26 +131,6 @@ def test_failed_chore_exit_1(env):
     assert cli.main(["run"]) == 1
 
 
-class _FakeTimeoutPopen(subprocess.Popen):
-    """For a.py, wait(timeout) returns "expired" once the grandchild is ready: no wall time."""
-
-    reader = -1
-    timeouts: ClassVar[list] = []
-
-    def wait(self, timeout=None):
-        if timeout is not None and str(self.args[-1]).endswith("a.py"):
-            type(self).timeouts.append(timeout)
-            try:
-                ready, _, _ = select.select([type(self).reader], [], [], 60)  # failure bound
-                assert ready, "the grandchild never became ready"
-                assert os.read(type(self).reader, 100) == b"x"
-            except AssertionError:
-                os.killpg(self.pid, signal.SIGKILL)  # leave no signal.pause() process behind
-                raise
-            raise subprocess.TimeoutExpired(self.args, timeout)
-        return super().wait(timeout)
-
-
 @pytest.mark.posix
 def test_timeout_kills_group_and_continues(env, monkeypatch):
     monkeypatch.setenv("HOUSEKEEPING_CHORE_TIMEOUT", "3")
@@ -160,9 +139,18 @@ def test_timeout_kills_group_and_continues(env, monkeypatch):
     os.mkfifo(fifo)
     reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
     monkeypatch.setenv("FIFO", str(fifo))
-    _FakeTimeoutPopen.reader = reader
-    _FakeTimeoutPopen.timeouts = []
-    monkeypatch.setattr(subprocess, "Popen", _FakeTimeoutPopen)
+    real, limits = ChoreProcess.wait, []
+
+    def wait(self, timeout):
+        limits.append(timeout)
+        if len(limits) > 1:
+            return real(self, timeout)
+        ready, _, _ = select.select([reader], [], [], 60)  # failure bound
+        assert ready, "the grandchild never became ready"
+        assert os.read(reader, 100) == b"x"
+        return real(self, 0)  # the limit passes now that the grandchild runs
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
     chore(
         "a.py",
         """
@@ -187,7 +175,7 @@ def test_timeout_kills_group_and_continues(env, monkeypatch):
             break
     finally:
         os.close(reader)
-    assert _FakeTimeoutPopen.timeouts == [3.0]
+    assert limits == [3.0, 3.0]
     assert (env / "order").read_text().split() == ["b"]
     assert "chore a.py: timed out" in log_text()
 

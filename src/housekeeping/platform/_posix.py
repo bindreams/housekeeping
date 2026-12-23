@@ -7,6 +7,7 @@ import resource
 import signal
 import stat
 import subprocess
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
@@ -362,15 +363,25 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
         os.close(fd)
 
 
-class ChoreProcess:
-    """A chore in a session of its own, so that one killpg reaches its whole tree."""
+class ChoreSession:
+    """A chore in a session of its own, so that one killpg reaches its whole tree.
+
+    The group ID is safe to signal only until the chore is reaped: then a foreign group can get it.
+    Each platform's subclass adds _has_ended: whether a child has ended. It does not reap it.
+    """
+
+    _has_ended: Callable[[int], bool]
 
     def __init__(self, process: subprocess.Popen) -> None:
         self._process = process
+        self._reaping = False
 
     @classmethod
     def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError."""
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:  # inherited
+            # The system would reap the chore by itself, and its exit code would be lost.
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         process = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
             start_new_session=True,
@@ -378,14 +389,39 @@ class ChoreProcess:
         return cls(process)
 
     def wait(self, timeout: float) -> int:
-        """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer."""
-        return self._process.wait(timeout=timeout)
+        """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
+
+        Not Popen.wait: a signal can interrupt it after the system has reaped the chore and
+        before Popen knows.
+        """
+        end = time.monotonic() + timeout
+        pause = 0.001
+        while not self._has_ended(self._process.pid):
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(self._process.args, timeout)
+            time.sleep(min(pause, remaining))
+            pause = min(pause * 2, 0.05)
+        return self._reap()
 
     def kill_tree(self) -> None:
-        """SIGKILL the whole session, then reap the chore."""
-        with suppress(ProcessLookupError):
-            os.killpg(self._process.pid, signal.SIGKILL)
-        self._process.wait()
+        """SIGKILL the whole session, then reap the chore.
+
+        When `wait` has begun to reap the chore, it ended by itself, and what it left goes on.
+        """
+        if not self._reaping:
+            try:
+                os.killpg(self._process.pid, signal.SIGKILL)
+            except PermissionError:
+                # macOS says this also when all that is left of the group is the chore, and it has
+                # ended or is about to. Signal 0 raises again when the chore is another user's.
+                with suppress(ProcessLookupError):
+                    os.kill(self._process.pid, 0)
+        self._reap()
+
+    def _reap(self) -> int:
+        self._reaping = True  # first, because a signal can end this method at any point
+        return self._process.wait()
 
     @property
     def notes(self) -> list[tuple[str, str]]:

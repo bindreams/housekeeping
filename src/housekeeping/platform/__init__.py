@@ -27,16 +27,18 @@ same for the names in a directory.
 used_paths(): the paths that processes of this user use, without the directories above them.
 Raises InUseUnknown. A process that hides what it uses is logged.
 holds_loaded_file(path): whether a process runs a program or uses a DLL that is a file at or below
-the path. A link is not followed, and an entry that `names.is_own` names does not count. Raises OSError when that cannot be known, and InUse when the path
-changes while it looks. Always False on POSIX, where used_paths reports such files. Always False on a
-network share, where nothing is asked: `move` refuses a file that was loaded through that share, and
-a program that loaded it by another path is not seen.
+the path. A link is not followed, and an entry that `names.is_own` names does not count. Raises
+OSError when that cannot be known, and InUse when the path changes while it looks. Always False on
+POSIX, where used_paths reports such files. Always False on a network share, where nothing is asked:
+`move` refuses a file that was loaded through that share, and a program that loaded it by another
+path is not seen.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
-ChoreProcess: a started chore whose whole tree kill_tree kills. On Windows the tree also ends with
-the chore, and with the runner, however that ends. `notes`: what the runner has to log about its end,
-as raise_file_limit gives it.
+ChoreProcess: a started chore whose whole tree kill_tree kills. On POSIX, what a chore leaves
+running when it ends by itself goes on, also when kill_tree comes after `wait`. On Windows the tree
+also ends with the chore, and with the runner, however that ends. `notes`: what the runner has to
+log about its end, as raise_file_limit gives it.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
 EINVAL for what is no link, and another OSError for a link whose target cannot be known.

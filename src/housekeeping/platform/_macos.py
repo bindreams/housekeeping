@@ -26,7 +26,7 @@ from housekeeping.platform._common import (
 from housekeeping.platform._posix import (
     READ_FLAGS,
     TERMINATION_SIGNALS,
-    ChoreProcess,
+    ChoreSession,
     FdDir,
     canonical_with,
     escape_literals,
@@ -110,6 +110,21 @@ class _Statfs(ctypes.Structure):
     ]
 
 
+class _SigInfo(ctypes.Structure):
+    _fields_ = [
+        ("si_signo", ctypes.c_int),
+        ("si_errno", ctypes.c_int),
+        ("si_code", ctypes.c_int),
+        ("si_pid", ctypes.c_int32),
+        ("si_uid", ctypes.c_uint32),
+        ("si_status", ctypes.c_int),
+        ("si_addr", ctypes.c_void_p),
+        ("si_value", ctypes.c_void_p),
+        ("si_band", ctypes.c_long),
+        ("pad", ctypes.c_ulong * 7),
+    ]
+
+
 _libc = ctypes.CDLL(None, use_errno=True)
 _utimensat = _libc.utimensat
 _utimensat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(_Timespec), ctypes.c_int]
@@ -117,6 +132,8 @@ _futimens = _libc.futimens
 _futimens.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
 _statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs  # Intel macs: 64-bit inodes
 _statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Statfs)]
+_waitid = _libc.waitid  # os.waitid exists on macOS only since Python 3.13
+_waitid.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(_SigInfo), ctypes.c_int]
 
 
 def sync_file(fd: int) -> None:
@@ -333,3 +350,13 @@ def _on_disk_name(path: str) -> str | None:
     offset = ctypes.c_int32.from_buffer(buffer, 4).value
     length = ctypes.c_uint32.from_buffer(buffer, 8).value
     return os.fsdecode(ctypes.string_at(ctypes.addressof(buffer) + 4 + offset, length - 1))
+
+
+class ChoreProcess(ChoreSession):
+    @staticmethod
+    def _has_ended(pid: int) -> bool:
+        info = _SigInfo()  # with WNOHANG, waitid leaves it as it is while the child runs
+        if _waitid(os.P_PID, pid, ctypes.byref(info), os.WEXITED | os.WNOHANG | os.WNOWAIT) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        return info.si_pid == pid

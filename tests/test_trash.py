@@ -17,7 +17,7 @@ from conftest import (
     unlistable,
 )
 
-from housekeeping import platform, trash
+from housekeeping import platform, sibling_dirs, trash
 from housekeeping.config import Config, state_dir
 from housekeeping.platform import InUse
 from housekeeping.trash import Leftover, MountInTrash, MountInUnit, Vanished, purge, remove
@@ -1283,10 +1283,82 @@ def test_the_record_is_durable_before_the_first_rename(tmp_path, monkeypatch):
     # NTFS logs the changes of its directories in order, so there they need no sync.
     directories = [] if WINDOWS else [record.parent.stat().st_ino, state_dir().stat().st_ino]
     assert calls == [record.stat().st_ino, "replace", *directories, "move"]
-    # Another run can have made the record without having synced it yet.
-    calls.clear()
-    remove(make_tree(parent / "two"), make_config())
-    assert records() == [record] and calls == [*directories, "move"]
+
+
+@pytest.fixture
+def syncs(monkeypatch):
+    """The names of the files and directories that are synced, in order."""
+    calls = []
+    kind, sync, sync_file = dir_type(Path.cwd()), dir_type(Path.cwd()).sync, platform.sync_file
+    monkeypatch.setattr(kind, "sync", lambda self: (sync(self), calls.append(self.path.name)))
+    monkeypatch.setattr(platform, "sync_file", lambda fd: (sync_file(fd), calls.append("record")))
+    return calls
+
+
+FIRST = ["record", "sibling-dirs", "housekeeping"]
+
+
+def new_process(monkeypatch):
+    monkeypatch.setattr(sibling_dirs, "_durable", set())
+
+
+def test_each_directory_is_synced_once_for_many_units(tmp_path, syncs):
+    for name in "abc":
+        remove(make_tree(tmp_path / "cache" / name), make_config())
+    assert syncs == FIRST
+    remove(make_tree(tmp_path / "other" / "unit"), make_config())
+    assert syncs == [*FIRST, "record", "sibling-dirs"]
+
+
+def test_records_of_earlier_runs_are_synced_together(tmp_path, monkeypatch, syncs):
+    """Another run can have made a record without having synced its name yet."""
+    for name in "abc":
+        remove(make_tree(tmp_path / name / "unit"), make_config())
+    new_process(monkeypatch)
+    syncs.clear()
+    for name in "abc":
+        remove(make_tree(tmp_path / name / "unit"), make_config())
+    assert syncs == ["sibling-dirs", "housekeeping"]
+
+
+def test_a_record_that_another_run_makes_later_is_synced(tmp_path, monkeypatch, syncs):
+    remove(make_tree(tmp_path / "a" / "unit"), make_config())
+    with monkeypatch.context() as patch:
+        new_process(patch)
+        remove(make_tree(tmp_path / "b" / "unit"), make_config())
+    syncs.clear()
+    remove(make_tree(tmp_path / "b" / "unit"), make_config())
+    assert syncs == ["sibling-dirs"]
+
+
+@pytest.mark.parametrize("damage", ["record deleted", "record changed", "directory deleted"])
+def test_a_lost_record_is_written_and_synced_again(unit, syncs, damage):
+    remove(make_tree(unit.parent / "first"), make_config())
+    [record] = records()
+    if damage == "record changed":
+        record.write_bytes(b"/elsewhere")
+    else:
+        record.unlink()
+    if damage == "directory deleted":
+        record.parent.rmdir()
+    syncs.clear()
+    remove(unit, make_config())
+    assert record.read_bytes() == os.fsencode(unit.parent)
+    assert syncs == (FIRST if damage == "directory deleted" else FIRST[:2])
+
+
+def test_a_sync_that_failed_is_done_again(unit, monkeypatch, syncs):
+    def fail(self):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dir_type(unit.parent), "sync", fail)
+        with pytest.raises(OSError):
+            remove(unit, make_config())
+    assert is_whole(unit)
+    syncs.clear()
+    remove(unit, make_config())
+    assert syncs == ["sibling-dirs", "housekeeping"]
 
 
 def test_unit_stays_when_the_record_cannot_be_written(unit):

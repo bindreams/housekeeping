@@ -20,7 +20,7 @@ from housekeeping.platform._common import (
 from housekeeping.platform._posix import (
     READ_FLAGS,
     TERMINATION_SIGNALS,
-    ChoreProcess,
+    ChoreSession,
     FdDir,
     canonical_with,
     escape_literals,
@@ -185,3 +185,9 @@ def _proc_fd_paths(pid: int, proc_root: str = "/proc", denied: list[str] | None 
             found.add(target)
             found.add(target.removesuffix(" (deleted)"))
     return found
+
+
+class ChoreProcess(ChoreSession):
+    @staticmethod
+    def _has_ended(pid: int) -> bool:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
