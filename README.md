@@ -19,7 +19,7 @@ A chore can delete a cache one day too early or one day too late.
   On Windows, a path that a program has open cannot move. This is no error: the log says `kept <unit>: in use`, and the unit counts as used now.
   On macOS and Linux, moving a directory back counts as a use of the unit. So for a unit that can never move, the chore can report the error once after each 2 days without use, not in each run. On Windows, moving a directory back is no use, so the chore reports the error in each run.
   Three kinds of path do not go back: a path that a tool made again in the meantime, a path that a runner started at the same time already purges, and a path that the system refuses to move back.
-  At the first such path the chore stops moving paths back. It deletes that path and the others that are not back yet, and reports an error. It keeps what the tool made. The log then has a line `deleted <unit>` with the size of the deleted paths only.
+  At the first such path the chore stops moving paths back. It deletes that path and the others that are not back yet, and reports an error. It keeps what the tool made. The log then has a line `deleted <unit>` with the size of the paths that did not go back.
   On Windows, the system refuses to move a path back while a program has the path, or a file in it, open. It then usually refuses to delete the path too, so the path stays as a leftover until the program ends.
   On macOS and Linux, a file or symlink goes back as a hard link. The system refuses the hard link in these cases:
   - The file system has no hard links: exFAT, FAT and some network mounts.
@@ -88,7 +88,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - On Linux, the kernel cannot give a path of 4096 bytes or more. When an open file, a working directory or a program has such a path, the in-use check cannot finish.
 - A process can deny access to its open files. On Linux, a process that is not dumpable does this, for example `ssh-agent`. On macOS, `lsof` does not list a process that runs with the rights of root, for example `login`. On Windows, a process can deny access to its working directory and its command line.
 - The in-use check looks at each of your processes. On macOS and Linux, a process is yours when its real, effective or saved user is you. When a process denies access to its user, the check cannot know whose process it is. The check treats this process like a process that denies access to its open files.
-- The in-use check cannot see what a process uses when the process denies access to it. On macOS and Linux, a chore can delete a unit that only this process holds open. On Windows, what this process holds open still keeps its unit, but a chore can delete a unit that only the command line of this process names.
+- When a process denies access, the in-use check does not see its working directory. On macOS and Linux, the check also does not see the files that the process has open or loaded. On Windows, it also does not see the command line. On macOS and Linux, a chore can delete a unit that only this process holds open. On Windows, what this process holds open still keeps its unit, but a chore can delete a unit that only the command line of this process names.
 - In each in-use check, the log has one line for each process of yours that denies access, with its PID and its name. All processes that deny access to their user share one line. This line has their number and their names.
 - When the log rotation fails, the runner reports an error. The run exits 1.
 - After a failed log rotation, the run continues and appends to the log.
@@ -107,10 +107,10 @@ The idle rule deletes units from the third or fourth night, because of the first
   When the unit goes, the program can fail, and the runner reports an error in each run until the program ends. Configure such a cache by its local path.
 - On Windows, a chore skips the idle rule on a network drive, because it cannot know whether the server records reads.
 - On Windows, a program that only names a unit on a network drive as an argument protects it only in the spelling on the disk of the server, with the same server name as in the path of the cache. A drive letter of another logon session, or one that `subst` made, does not protect the unit. A dry run can list such a unit as `would delete`.
-- On Windows, a cache on a network drive keeps all uv and prek archives while a symlink in it leads to a local disk, to another share or to a missing drive letter. A cache on a local disk keeps them while a symlink in it leads to a share or to a missing drive letter. The log has a warning that names the symlink.
+- uv and prek point to their archives with symlinks. On Windows, a cache on a network drive keeps all archives while a symlink in a directory for these symlinks leads to a local disk, to another share or to a missing drive letter. A cache on a local disk keeps them while such a symlink leads to a share or to a missing drive letter. The log has a warning that names the symlink.
 - On a network drive on Windows, a chore must clear the read-only attribute of a file to delete it, and sets it back at once. The same holds for every drive on Windows before version 1809, where housekeeping was never tested.
   All hard links of a file share this attribute. When the run is interrupted in between, for example by a power cut, a kill, a lost connection or the time limit of the chore, a hard link outside the deleted unit can stay writable. Its content does not change.
-  After a lost connection, the error names the file by its path in the trash directory, but not its other hard links. After another interruption, nothing names the file. If you keep read-only hard links to files in such a cache, check them after an interrupted run and set the attribute again:
+  After a power cut, a kill or the time limit, nothing names the file. If you keep read-only hard links to files in such a cache, check them after an interrupted run and set the attribute again:
 
   ```bat
   attrib +r <file>
@@ -209,7 +209,7 @@ Then the runner expands `~`. On Windows, `~` is `%USERPROFILE%`.
 An empty variable counts as unset.
 
 On Windows, a backslash only separates the parts of a path. Only `${` starts a variable, and every other `$` stays, as in `\\server\D$`.
-Write a path with backslashes in single quotes. In double quotes, YAML changes the backslashes.
+Write a path with backslashes in single quotes. In double quotes, a backslash starts an escape, so YAML changes the path or refuses the file.
 
 ```yaml
 chores:
@@ -275,7 +275,7 @@ housekeeping run [--dry-run] [--chore NAME]
   A value that is not a number above zero gives a warning, and the runner uses 7200 seconds.
 - When a chore reaches the limit, the runner kills the chore and its child processes. The log says `timed out`. The runner then starts the next chore.
 - On Windows, a process that a chore leaves running ends when the chore ends. When the runner ends for any reason, its chore and the child processes of the chore end too.
-  The runner does not wait for the end of a child process that denies it access. The log has a warning with the name and the PID of this process.
+  The runner does not wait for the end of a child process that denies it access. When such a process still runs at the kill, the log has a warning with its name and its PID.
 
 ### Exit codes
 
@@ -464,7 +464,7 @@ The release commit and D differ only in the pin lines.
     A name such as `nightly-my-custom-build` fails here, because no manifest lists `my-custom-build`.
     The chore does not keep a list of targets, so it also removes the toolchain of a target that only a newer rustup knows.
 - The chore keeps a toolchain when it cannot read the manifest, when the manifest is not valid TOML, or when it is larger than 8 MiB.
-  The chore leaves the access time of the manifest as it was. It cannot do this on Linux when another user owns the file, and on Windows when you may not change the attributes of the file.
+  The chore leaves the access time of the manifest as it was. It cannot do this on macOS and Linux when another user owns the file, and on Windows when you may not change the attributes of the file.
 - The chore never removes these entries:
   - the default toolchain;
   - a symlink, such as a toolchain from `rustup toolchain link`. The chore logs one warning for each symlink;
