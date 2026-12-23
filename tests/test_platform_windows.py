@@ -1660,8 +1660,11 @@ def test_a_listed_name_that_windows_cannot_open_is_no_loaded_file(unit, monkeypa
 
     @contextmanager
     def scandir(path):
-        name = os.path.join(path, "a|b")
-        extra = SimpleNamespace(path=name, is_symlink=lambda: False, is_dir=lambda **_: is_dir)
+        name = "a|b"
+        extra = SimpleNamespace(
+            name=name, path=os.path.join(path, name),
+            is_symlink=lambda: False, is_dir=lambda **_: is_dir,
+        )  # fmt: skip
         with real(path) as entries:
             yield itertools.chain([extra], entries)
 
