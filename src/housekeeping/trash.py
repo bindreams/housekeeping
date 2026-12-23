@@ -274,6 +274,8 @@ def _prepare(base: Path, unit: tuple[Path, ...], dev: int) -> Path | None:
     try:
         probe = base
         while not os.path.lexists(probe):
+            if probe == probe.parent:  # the root: a drive or a share that is not connected
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(probe))
             probe = probe.parent
         if os.stat(probe).st_dev != dev:
             return None

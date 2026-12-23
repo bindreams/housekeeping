@@ -644,6 +644,28 @@ def test_an_unwritable_trash_directory_is_skipped(tmp_path, unit, capsys):
     assert "skipped trash dir" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("root", ["{drive}", "\\\\?\\{drive}", "\\\\127.0.0.1\\claude-no-share\\"])
+def test_a_trash_directory_whose_root_is_missing_is_skipped(
+    tmp_path, unit, monkeypatch, capsys, root
+):
+    """The parent of a root is the root itself, so a second look at a path would never end."""
+    free = next(f"{x}:\\" for x in "ZYXWVUTSRQONMLKJIHGFED" if f"{x}:\\" not in os.listdrives())
+    first, second = Path(root.format(drive=free)) / "caches" / "trash", tmp_path / "second"
+    real, seen = os.path.lexists, set()
+
+    def lexists(path):
+        assert path not in seen
+        seen.add(path)
+        return real(path)
+
+    monkeypatch.setattr(os.path, "lexists", lexists)
+    config = Config((first, second), log_path=None, log_count=5, log_age=None, log_size=None)
+    assert remove(unit, config).removed == (0,)
+    assert not unit.exists() and (second / ".housekeeping-trash").is_dir()
+    assert f"skipped trash dir {first}: " in capsys.readouterr().err
+    assert purge(config) == []
+
+
 def test_the_probe_of_a_directory_leaves_nothing(tmp_path):
     assert platform.writable(tmp_path / "home")
     assert os.listdir(tmp_path / "home") == []
