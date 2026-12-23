@@ -48,3 +48,18 @@ def test_an_absolute_xdg_cache_home_needs_no_home(monkeypatch):
     monkeypatch.delenv("HOME")
     monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
     assert user_cache_dir("linux") == Path(os.path.abspath("/xdg"))
+
+
+def test_user_cache_dir_windows(monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", os.path.abspath("/local"))
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))  # Go does not read it there
+    assert user_cache_dir("win32") == Path(os.path.abspath("/local"))
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_missing_local_app_data_is_an_error_as_in_go(monkeypatch, value):
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    with pytest.raises(ValueError, match="LocalAppData"):
+        user_cache_dir("win32")

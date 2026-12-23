@@ -4,7 +4,7 @@ import errno
 import json
 import math
 import os
-import tempfile
+import secrets
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -110,19 +110,23 @@ def write_atomically(path: Path, data: bytes) -> None:
     Create the parent directory. That the name itself is on the disk needs a sync of the parent.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    name = None
+    # Not the tempfile module: on Windows it tries 2**31 names in a directory that an ACL protects.
+    name = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    temp = open(name, "xb", opener=_for_this_user)  # noqa: SIM115
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as temp:
-            name = temp.name
+        with temp:
             temp.write(data)
             temp.flush()
             platform.sync_file(temp.fileno())
         os.replace(name, path)
     except BaseException:
-        if name is not None:
-            with suppress(FileNotFoundError):
-                os.unlink(name)
+        with suppress(FileNotFoundError):
+            os.unlink(name)
         raise
+
+
+def _for_this_user(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 def _as_time(value: Any) -> float | None:

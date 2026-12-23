@@ -87,8 +87,8 @@ def _run(config: Config, notes: list[Note], *, dry: bool, only: str | None) -> i
 def _exit_on_termination() -> Iterator[None]:
     """Turn each of TERMINATION_SIGNALS into an exit, so the cleanup in `chores.run` kills the chore.
 
-    The default action ends the runner at once; a chore that `kill_tree` did not reach would outlive
-    the lock. A signal that the runner started with ignored (a background job, nohup) stays ignored.
+    The default action ends the runner at once, and the chore could then outlive the lock. A signal
+    that the runner started with ignored (a background job, nohup) stays ignored.
     """
 
     def handler(signum: int, frame: object) -> None:
@@ -132,7 +132,8 @@ def _locked(config: Config, notes: list[Note], *, dry: bool, only: str | None) -
             logger.error(f"{open_error}. The log goes to stderr.")
         for level, message in notes:
             getattr(logger, level)(message)
-        failed = _work(config, logger, state_file, out, dry=dry, only=only)
+        encoding = getattr(handler.stream, "encoding", None) or "utf-8"
+        failed = _work(config, logger, state_file, out, encoding, dry=dry, only=only)
     finally:
         handler.close()
     return 1 if failed or rotation_failed or open_error else 0
@@ -202,6 +203,7 @@ def _work(
     logger: logging.Logger,
     state_file: RunnerState,
     out: int,
+    encoding: str,
     *,
     dry: bool,
     only: str | None,
@@ -229,6 +231,8 @@ def _work(
     env.pop("HOUSEKEEPING_USER_UV_CACHE_DIR", None)
     if "UV_CACHE_DIR" in os.environ:
         env["HOUSEKEEPING_USER_UV_CACHE_DIR"] = os.environ["UV_CACHE_DIR"]
+    # A chore writes into the same log. Python on Windows would take the encoding of the system.
+    env["PYTHONIOENCODING"] = encoding
     if dry:
         env["HOUSEKEEPING_DRY_RUN"] = "1"
     state = state_dir()

@@ -1,0 +1,222 @@
+"""How the runner starts, awaits and kills a chore on Windows, with real processes."""
+
+import _thread
+import _winapi
+import functools
+import msvcrt
+import operator
+import os
+import signal
+import subprocess
+import sys
+
+import psutil
+import pytest
+from conftest import HOLD, HOLD_WITH_A_CHILD
+
+from housekeeping import chores, cli
+from housekeeping.platform import ChoreProcess, _win32
+
+pytestmark = pytest.mark.windows
+
+
+def run(source, *, out=None, timeout=60.0):
+    """60 s is the failure bound."""
+    with open(os.devnull, "wb") as null:
+        return chores.run(
+            [sys.executable, "-c", source],
+            env=dict(os.environ), cwd=None, out=out or null.fileno(), timeout=timeout,
+        )  # fmt: skip
+
+
+def before_wait(monkeypatch, act):
+    """Call act() when the runner starts to wait for the chore."""
+    real = ChoreProcess.wait
+
+    def wait(self, timeout):
+        act()
+        return real(self, timeout)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(149), ValueError("boom")])
+def test_any_exception_kills_the_whole_tree_before_run_returns(monkeypatch, waiting, error):
+    tree = []
+
+    def fail():
+        tree.extend([waiting(), waiting()])
+        raise error
+
+    before_wait(monkeypatch, fail)
+    with pytest.raises(type(error)):
+        run(HOLD_WITH_A_CHILD)
+    assert [process.has_ended() for process in tree] == [True, True]
+
+
+def test_what_a_chore_leaves_running_ends_with_it(monkeypatch, waiting):
+    left = []
+
+    def let_the_chore_end():
+        left.append(waiting())
+        waiting().release()
+
+    before_wait(monkeypatch, let_the_chore_end)
+    detached = "stdout=subprocess.PIPE, creationflags=subprocess.DETACHED_PROCESS)"
+    assert run(HOLD_WITH_A_CHILD.replace("stdout=subprocess.PIPE)", detached)) == "ok"
+    assert left[0].has_ended()
+
+
+def test_a_signal_wakes_the_runner_while_it_waits(monkeypatch, waiting):
+    """The handler here does not end the runner, so the wait goes on until the chore ends."""
+    process = []
+    before_wait(monkeypatch, lambda: process.append(waiting()))
+    real = _winapi.WaitForMultipleObjects
+    signals = [functools.partial(_thread.interrupt_main, signal.SIGBREAK)]
+
+    def wait(*args):
+        """`map` calls both from C. So Python cannot run the handler before the wait begins."""
+        calls = [*signals, functools.partial(real, *args)]
+        signals.clear()
+        return list(map(operator.call, calls))[-1]
+
+    monkeypatch.setattr(_winapi, "WaitForMultipleObjects", wait)
+    saved = signal.signal(signal.SIGBREAK, lambda *_: process[0].release())
+    try:
+        assert run(HOLD) == "ok"
+    finally:
+        signal.signal(signal.SIGBREAK, saved)
+
+
+@pytest.mark.parametrize("timeout", [1e7, 1e300])  # 0xFFFFFFFF ms are 4.3e6 s
+def test_a_time_limit_can_be_longer_than_one_wait_of_windows(timeout):
+    assert run("raise SystemExit(7)", timeout=timeout) == "exit 7"
+
+
+# While the chore starts =====
+
+
+def _signal_before_popen(monkeypatch, signum):
+    _replace_popen(monkeypatch, before=lambda: signal.raise_signal(signum))
+
+
+def _signal_after_popen(monkeypatch, signum):
+    _replace_popen(monkeypatch, after=lambda: signal.raise_signal(signum))
+
+
+def _signal_after_start(monkeypatch, signum):
+    real = ChoreProcess.start
+
+    def start(*args, **kwargs):
+        process = real(*args, **kwargs)
+        signal.raise_signal(signum)
+        return process
+
+    monkeypatch.setattr(ChoreProcess, "start", start)
+
+
+def _replace_popen(monkeypatch, *, before=lambda: None, after=lambda: None):
+    real = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        before()
+        process = real(*args, **kwargs)
+        after()
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+
+@pytest.fixture
+def started(monkeypatch):
+    """Every Popen object that this process makes."""
+    found, real = [], subprocess.Popen.__init__
+
+    def init(self, *args, **kwargs):
+        real(self, *args, **kwargs)
+        found.append(self)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    return found
+
+
+@pytest.mark.usefixtures("default_signals", "waiting")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGBREAK, signal.SIGINT])
+@pytest.mark.parametrize("point", [_signal_before_popen, _signal_after_popen, _signal_after_start])
+def test_termination_while_the_chore_starts_kills_it(monkeypatch, started, point, signum):
+    point(monkeypatch, signum)
+    with cli._exit_on_termination(), pytest.raises(BaseException) as raised:
+        run(HOLD)
+    if signum == signal.SIGINT:
+        assert type(raised.value) is KeyboardInterrupt
+    else:
+        assert type(raised.value) is SystemExit
+        assert raised.value.code == 128 + signum
+    [process] = started
+    assert process.returncode is not None
+
+
+def test_a_chore_runs_nothing_before_it_is_in_its_job(monkeypatch, started):
+    """A child that it starts earlier would not be in the job."""
+    seen = []
+    note = lambda: seen.append(psutil.Process(started[-1].pid).status())
+    _replace_popen(monkeypatch, after=note)
+    assert run("") == "ok"
+    assert seen == [psutil.STATUS_STOPPED]
+
+
+def _refuse(*args):
+    raise PermissionError(13, "refused")
+
+
+def _refuse_by_psutil(self):
+    raise psutil.AccessDenied(self.pid)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "refusal"),
+    [
+        (_win32, "create_job", _refuse),
+        (_win32, "assign_to_job", _refuse),
+        (psutil.Process, "resume", _refuse_by_psutil),
+    ],
+)
+def test_a_start_that_fails_leaves_no_process_and_no_handle(
+    monkeypatch, started, owner, name, refusal
+):
+    assert run("") == "ok"  # what the first start of a process keeps is there now
+    started.clear()
+    monkeypatch.setattr(owner, name, refusal)
+    with open(os.devnull, "wb") as null:
+        before = psutil.Process().num_handles()
+        status = run("", out=null.fileno())
+        assert all(process.returncode is not None for process in started)
+        started.clear()  # each holds its process handle
+        assert psutil.Process().num_handles() == before
+    assert status.startswith("cannot start (")
+
+
+def test_a_program_that_does_not_exist_cannot_start():
+    with open(os.devnull, "wb") as null:
+        out, env = null.fileno(), dict(os.environ)
+        before = psutil.Process().num_handles()
+        status = chores.run(["no-such-program"], env=env, cwd=None, out=out, timeout=60.0)
+        assert psutil.Process().num_handles() == before
+    assert status.startswith("cannot start (")
+
+
+def test_a_chore_inherits_no_handle_but_its_output(monkeypatch):
+    reader, writer = os.pipe()
+    os.set_inheritable(writer, True)
+    monkeypatch.setenv("LEAK", str(msvcrt.get_osfhandle(writer)))
+    try:
+        status = run(
+            "import msvcrt, os\n"
+            "os.write(msvcrt.open_osfhandle(int(os.environ['LEAK']), os.O_WRONLY), b'leaked')\n"
+        )
+    finally:
+        os.close(writer)
+        with open(reader, "rb") as pipe:
+            leaked = pipe.read()
+    assert leaked == b""
+    assert status in ("ok", "exit 1")  # ok: the number stands for another handle in the chore

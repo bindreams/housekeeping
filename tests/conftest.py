@@ -3,11 +3,12 @@ import io
 import os
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from housekeeping.trash import purge
 
 WINDOWS = sys.platform == "win32"
 if WINDOWS:
+    import _winapi
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -28,7 +30,8 @@ else:
     import fcntl
     import resource
 
-    collect_ignore = ["test_platform_windows.py"]  # it imports what only Windows has
+    # They import what only Windows has.
+    collect_ignore = ["test_chores_windows.py", "test_platform_windows.py"]
 
 # The signals that end a run: Ctrl-C, the end of the session, and a plain kill.
 ENDING_SIGNALS = (signal.SIGINT, signal.SIGBREAK if WINDOWS else signal.SIGHUP, signal.SIGTERM)
@@ -141,6 +144,26 @@ def unlistable(path, mode=0):
         yield
     finally:
         os.chmod(path, before)
+
+
+@contextmanager
+def unwritable(directory):
+    """Let nobody create an entry in the directory, until the block ends."""
+    if not WINDOWS:
+        before = stat.S_IMODE(os.stat(directory).st_mode)
+        os.chmod(directory, 0o500)
+        try:
+            yield
+        finally:
+            os.chmod(directory, before)
+        return
+    everyone = "*S-1-1-0"
+    icacls = ["icacls", str(directory)]
+    subprocess.run([*icacls, "/deny", f"{everyone}:(WD,AD)"], check=True, capture_output=True)
+    try:
+        yield
+    finally:
+        subprocess.run([*icacls, "/remove:d", everyone], check=True, capture_output=True)
 
 
 @contextmanager
@@ -335,6 +358,56 @@ def spy_on_sync(monkeypatch, note):
         return result
 
     monkeypatch.setattr(owner, name, spy)
+
+
+# Chores that wait, on Windows =====
+
+# The parent of the process does not matter: it ends at the latest when the test does.
+HOLD = """
+import os, signal, socket
+signal.signal(signal.SIGBREAK, signal.SIG_IGN)  # so that only the runner can end it
+line = socket.create_connection(("127.0.0.1", int(os.environ["HOLD_PORT"])))
+line.sendall(b"%d\\n" % os.getpid())
+print("held", flush=True)
+line.recv(1)
+"""
+HOLD_WITH_A_CHILD = f"""
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", {HOLD!r}], stdout=subprocess.PIPE)
+child.stdout.readline()
+{HOLD}"""
+
+
+class WaitingProcess:
+    """A process that runs HOLD."""
+
+    def __init__(self, line):
+        self._line = line
+        with line.makefile("rb") as text:
+            pid = int(text.readline())
+        synchronize, terminate = 0x100000, 0x1
+        self._handle = _winapi.OpenProcess(synchronize | terminate, False, pid)
+
+    def has_ended(self, *, within=0):
+        """`within` is in seconds: the failure bound where nothing says that it has ended."""
+        return _winapi.WaitForSingleObject(self._handle, within * 1000) == _winapi.WAIT_OBJECT_0
+
+    def release(self):
+        self._line.close()
+
+    def close(self):
+        self._line.close()
+        _winapi.CloseHandle(self._handle)
+
+
+@pytest.fixture
+def waiting(monkeypatch):
+    """waiting() waits for the next process that runs HOLD."""
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        server.settimeout(60)  # failure bound: a chore that never starts
+        monkeypatch.setenv("HOLD_PORT", str(server.getsockname()[1]))
+        yield lambda: stack.enter_context(closing(WaitingProcess(server.accept()[0])))
 
 
 # Siblings that cannot be deleted =====

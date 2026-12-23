@@ -230,7 +230,8 @@ def rc(home, text):
 
 
 def platform_default(home):
-    return home / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "bazelisk"
+    caches = {"darwin": "Library/Caches", "win32": "AppData/Local"}
+    return home / caches.get(sys.platform, ".cache") / "bazelisk"
 
 
 def test_bazeliskrc_sets_the_home(home, root, now):

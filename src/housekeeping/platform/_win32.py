@@ -64,6 +64,11 @@ _LOCK_FAIL_IMMEDIATELY, _LOCK_EXCLUSIVE = 0x1, 0x2
 _DWORD_MAX = 0xFFFFFFFF
 _ON_THIS_MACHINE = (2, 3, 5, 6)  # GetDriveTypeW: removable, fixed, CD-ROM, RAM disk
 
+_JOB_ACCOUNTING, _JOB_EXTENDED_LIMITS = 1, 9  # JOBOBJECTINFOCLASS
+_JOB_KILL_ON_CLOSE = 0x2000
+_QUERY_LIMITED_INFORMATION = 0x1000  # of a process
+_INFINITE = 0xFFFFFFFF
+
 _MAX_PATH_LENGTH = 32767  # in units of UTF-16: what a UNICODE_STRING holds
 
 
@@ -124,6 +129,31 @@ class _RenameInfo(ctypes.Structure):
     ]
 
 
+class _JobAccounting(ctypes.Structure):
+    _fields_ = [
+        ("Times", ctypes.c_longlong * 4),
+        ("PageFaults", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class _JobLimits(ctypes.Structure):
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION"""
+
+    _fields_ = [
+        ("Times", ctypes.c_longlong * 2),
+        ("LimitFlags", wintypes.DWORD),
+        ("WorkingSet", ctypes.c_size_t * 2),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("Classes", wintypes.DWORD * 2),
+        ("IoCounters", ctypes.c_ulonglong * 6),
+        ("Memory", ctypes.c_size_t * 4),
+    ]
+
+
 _ntdll = ctypes.WinDLL("ntdll")
 _NtCreateFile = _ntdll.NtCreateFile
 _NtCreateFile.restype = wintypes.ULONG
@@ -165,6 +195,23 @@ _kernel32.UnlockFileEx.argtypes = [
     wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
 ]  # fmt: skip
 _kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+_kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+_kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+_kernel32.SetInformationJobObject.argtypes = [
+    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+]  # fmt: skip
+_kernel32.QueryInformationJobObject.argtypes = [
+    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
+]  # fmt: skip
+_kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+_kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+_kernel32.IsProcessInJob.argtypes = [
+    wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL),
+]  # fmt: skip
+_kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 _mpr = ctypes.WinDLL("mpr")
 _mpr.WNetGetConnectionW.argtypes = [
     wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
@@ -463,3 +510,68 @@ def share_of(drive: str) -> str | None:
     if _mpr.WNetGetConnectionW(drive, buffer, ctypes.byref(length)):
         return None
     return buffer.value
+
+
+# Jobs -----
+
+
+def create_job() -> int:
+    """A job whose processes die when its last handle closes. The caller closes the handle."""
+    job = _kernel32.CreateJobObjectW(None, None)
+    _check(job)
+    limits = _JobLimits(LimitFlags=_JOB_KILL_ON_CLOSE)
+    try:
+        _check(
+            _kernel32.SetInformationJobObject(
+                job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
+            )
+        )
+    except BaseException:
+        close(job)
+        raise
+    return job
+
+
+def assign_to_job(job: int, process: int) -> None:
+    """Put the process of this handle in the job, for good. What it starts later is in it too."""
+    _check(_kernel32.AssignProcessToJobObject(job, process))
+
+
+def current_process() -> int:
+    """A handle that needs no close."""
+    return _kernel32.GetCurrentProcess()
+
+
+def terminate_job(job: int) -> None:
+    """Begin to end every process of the job. It does not wait."""
+    _check(_kernel32.TerminateJobObject(job, 1))
+
+
+def has_active_processes(job: int) -> bool:
+    """Whether a process of the job runs. One that is ending no longer counts, although it can still
+    hold files and locks.
+    """
+    found = _JobAccounting()
+    _check(
+        _kernel32.QueryInformationJobObject(
+            job, _JOB_ACCOUNTING, ctypes.byref(found), ctypes.sizeof(found), None
+        )
+    )
+    return found.ActiveProcesses > 0
+
+
+def wait_if_in_job(pid: int, job: int) -> None:
+    """Wait for the end of the process, with every handle of it closed, if it belongs to the job.
+
+    A process that is gone, or that this user may not open, is skipped.
+    """
+    process = _kernel32.OpenProcess(_SYNCHRONIZE | _QUERY_LIMITED_INFORMATION, False, pid)
+    if not process:
+        return
+    try:
+        belongs = wintypes.BOOL()
+        _check(_kernel32.IsProcessInJob(process, job, ctypes.byref(belongs)))
+        if belongs:
+            _kernel32.WaitForSingleObject(process, _INFINITE)
+    finally:
+        close(process)

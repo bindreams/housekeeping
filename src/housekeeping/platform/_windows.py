@@ -1,4 +1,4 @@
-"""Windows. The operations of Task 8 are stubs."""
+"""Windows: directories by handle, LockFileEx, jobs, and Windows' own answer to what is in use."""
 
 import errno
 import functools
@@ -8,13 +8,17 @@ import os
 import re
 import secrets
 import signal
+import socket
 import stat
+import subprocess
+import time
 import winreg
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, closing, contextmanager
+from multiprocessing import connection
 from pathlib import Path
-from typing import NoReturn, Self
+from typing import Self
 
 import psutil
 
@@ -631,7 +635,8 @@ def holds_loaded_file(path: Path) -> bool:
     """Ask Windows about each file. The names that it gives for the files of a process can be old
     ones, or those of another hard link.
 
-    A file that a process mapped as data and closed is not looked for.
+    A file that a process mapped as data and closed is not looked for. Nor is a DLL in an alternate
+    data stream (`a.txt:n.dll`): only the file's own contents are asked about.
 
     Raises InUse for an entry that is found and then gone: somebody changes the unit now, and a
     loaded file that was renamed has a name that no listing showed.
@@ -823,24 +828,123 @@ def _file_path(path: str) -> str | None:
     return path
 
 
-# Stubs of Task 8 -----
+# Chore processes -----
+
+_CREATE_SUSPENDED = 0x4
+_LONGEST_WAIT = 86400.0  # seconds: one wait of Windows ends at the latest after 49 days
 
 
-def _missing(name: str) -> NoReturn:
-    raise NotImplementedError(f"housekeeping.platform._windows.{name}")
+@functools.cache
+def _die_with_this_process() -> int:
+    """Put this process, and so all that it starts, in a job that ends when this process does.
+
+    Without it, a runner that is killed right after it made a chore would leave that chore behind.
+    The handle stays open, because its close would end this process.
+    """
+    job = _win32.create_job()
+    try:
+        _win32.assign_to_job(job, _win32.current_process())
+    except BaseException:
+        _win32.close(job)
+        raise
+    return job
 
 
 class ChoreProcess:
+    """A chore in a job of its own, which no process of its tree can leave."""
+
+    def __init__(self, process: subprocess.Popen, job: int) -> None:
+        self._process = process
+        self._job: int | None = job
+
     @classmethod
     def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
-        _missing("ChoreProcess.start")
+        """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError.
+
+        It runs once it is in its job. The new process group keeps Ctrl-C from it: the runner gets
+        that, and kills the chore.
+        """
+        _die_with_this_process()
+        job = _win32.create_job()
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
+                creationflags=_CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )  # fmt: skip
+            try:
+                _win32.assign_to_job(job, int(process._handle))
+                _resume(process.pid)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        except BaseException:
+            _win32.close(job)
+            raise
+        return cls(process, job)
 
     def wait(self, timeout: float) -> int:
-        _missing("ChoreProcess.wait")
+        """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
+
+        What the chore left running is killed. A signal ends the wait when its handler raises:
+        Python runs the handler only after a wait of Windows has returned, so a signal wakes it.
+        """
+        deadline = time.monotonic() + timeout
+        chore = int(self._process._handle)
+        with _signals() as signals:
+            while True:
+                left = min(max(deadline - time.monotonic(), 0), _LONGEST_WAIT)
+                ready = connection.wait([chore, signals], left)
+                if chore in ready:
+                    break
+                if signals in ready:
+                    signals.recv(4096)
+                elif time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(self._process.args, timeout)
+        self.kill_tree()
+        return self._process.returncode
 
     def kill_tree(self) -> None:
-        _missing("ChoreProcess.kill_tree")
+        """Kill the tree, and wait until each process of it is gone, with its files and locks free.
+
+        A process that is ending is no longer active in the job. So all processes of the system are
+        looked at. A process that was killed while it started another one can leave that one in the
+        job, so it goes on until the job is empty.
+        """
+        if self._job is None:
+            return
+        while True:
+            _win32.terminate_job(self._job)
+            for pid in psutil.pids():
+                _win32.wait_if_in_job(pid, self._job)
+            if not _win32.has_active_processes(self._job):
+                break
+        self._process.wait()
+        # In this order, so that a signal in between never leads to a second close.
+        job, self._job = self._job, None
+        _win32.close(job)
+
+
+def _resume(pid: int) -> None:
+    try:
+        psutil.Process(pid).resume()
+    except psutil.Error as error:
+        raise OSError(f"the new process cannot run: {error}") from error
+
+
+@contextmanager
+def _signals() -> Iterator[socket.socket]:
+    """A socket that has data once a signal with a handler arrived."""
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.setblocking(False)
+        previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+        try:
+            yield reader
+        finally:
+            signal.set_wakeup_fd(previous)
 
 
 def raise_file_limit() -> list[tuple[str, str]]:
-    _missing("raise_file_limit")
+    """Nothing to do: Windows has no such limit for a process."""
+    return []
