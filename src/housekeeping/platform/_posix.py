@@ -14,7 +14,7 @@ from typing import Self
 
 import psutil
 
-from housekeeping.platform._common import DENIED_BY_PSUTIL, SKIP, GrantFailed
+from housekeeping.platform._common import DENIED_BY_PSUTIL, OWNER, SKIP, GrantFailed
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
@@ -50,6 +50,11 @@ def is_link(path: str | os.PathLike) -> bool:
 
 def readlink(path: str | os.PathLike) -> str:
     return os.readlink(path)
+
+
+def leads_away(link: Path, root: Path) -> bool:
+    """Never: each path has one real path here."""
+    return False
 
 
 def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
@@ -289,7 +294,7 @@ def _acts_as(proc: psutil.Process, uid: int, denied: list[str]) -> bool:
     try:
         ids = proc.uids()
     except DENIED_BY_PSUTIL:
-        denied.append("uids")
+        denied.append(OWNER)
         return True
     except SKIP:
         return False

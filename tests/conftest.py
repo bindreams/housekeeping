@@ -245,6 +245,27 @@ def dir_type(directory):
         return type(probe)
 
 
+def free_letter():
+    """A drive letter that stands for nothing in this session of Windows."""
+    no_root, kernel32 = 1, ctypes.WinDLL("kernel32", use_last_error=True)
+    letters = (f"{name}:" for name in "ZYXWVUTS")
+    return next(letter for letter in letters if kernel32.GetDriveTypeW(f"{letter}\\") == no_root)
+
+
+SHARE = "\\\\localhost\\C$"  # the C: drive of this machine. Only an administrator can open it.
+
+
+def names_that_say_little(path):
+    """Other names for `path`, on C:, that may lead to it, though nothing here tells so."""
+    assert path.drive == "C:"
+    rest = str(path)[2:]
+    return {
+        "missing letter": f"{free_letter()}{rest}",
+        "share": f"{SHARE}{rest}",
+        "missing share": f"\\\\localhost\\claude-housekeeping-no-such-share{rest}",
+    }
+
+
 def deny_unlink(monkeypatch, directory, denied):
     """Refuse to unlink every entry with the name `denied`. `directory` is any that exists."""
     kind = dir_type(directory)

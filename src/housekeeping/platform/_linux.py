@@ -8,7 +8,15 @@ from pathlib import Path
 
 import psutil
 
-from housekeeping.platform._common import InUseUnknown, argument_paths, call, log_blind
+from housekeeping.platform._common import (
+    OWNER,
+    InUseUnknown,
+    argument_paths,
+    call,
+    command,
+    log_blind,
+    log_unknown_owners,
+)
 from housekeeping.platform._posix import (
     READ_FLAGS,
     TERMINATION_SIGNALS,
@@ -17,6 +25,7 @@ from housekeeping.platform._posix import (
     canonical_with,
     has_long_component,
     is_link,
+    leads_away,
     lstat,
     mount_points,
     move,
@@ -37,6 +46,7 @@ __all__ = [
     "canonical",
     "has_long_component",
     "is_link",
+    "leads_away",
     "lstat",
     "mount_points",
     "move",
@@ -107,14 +117,18 @@ def canonical(path: str) -> str:
 def used_paths() -> frozenset[str]:
     """Paths that processes of this user have open, map, run, work in or name as arguments.
 
-    A process that denies access to `/proc/<pid>`, or to its uids, is skipped, and one line
-    is logged for it.
+    What a process denies is left out. One line is logged for each process of this user that
+    denies something, and one for all whose uids are denied.
     """
     found: set[str] = set()
+    unknown: list[str] = []
     for proc, denied in processes_of_user():
         found |= _process_paths(proc, denied)
-        if denied:
-            log_blind(proc, "The process denies access.")
+        if OWNER in denied:
+            unknown.append(command(proc))
+        elif denied:
+            log_blind(proc, "open files", "The process denies access.")
+    log_unknown_owners(unknown)
     return frozenset(found)
 
 

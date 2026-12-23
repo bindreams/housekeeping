@@ -1,6 +1,7 @@
 """Windows. The operations of Task 8 are stubs."""
 
 import errno
+import functools
 import msvcrt
 import os
 import re
@@ -18,11 +19,14 @@ import psutil
 from housekeeping.platform import _win32
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
+    OWNER,
     SKIP,
     InUse,
     InUseUnknown,
     call,
+    command,
     log_blind,
+    log_unknown_owners,
 )
 
 __all__ = [
@@ -32,6 +36,7 @@ __all__ = [
     "canonical",
     "has_long_component",
     "is_link",
+    "leads_away",
     "lstat",
     "mount_points",
     "move",
@@ -88,8 +93,8 @@ def _extended(path: str | os.PathLike) -> str:
 
 def _plain(path: str) -> str:
     """The path without the prefix of `_extended`, as the tools and psutil spell it."""
-    if path.startswith(_UNC_PREFIX):
-        return "\\\\" + path.removeprefix(_UNC_PREFIX)
+    if path[: len(_UNC_PREFIX)].upper() == _UNC_PREFIX:
+        return "\\\\" + path[len(_UNC_PREFIX) :]
     return path.removeprefix(_PREFIX) if _ON_A_DRIVE.match(path) else path
 
 
@@ -235,6 +240,66 @@ def readlink(path: str | os.PathLike) -> str:
 
 def _unreadable_link(code: int, why: str, path: str | os.PathLike) -> OSError:
     return OSError(code, why, os.fspath(path))
+
+
+# Where a path leads -----
+
+_MOST_LINKS = 63  # Windows opens no path that goes through more reparse points
+
+
+def leads_away(link: Path, root: Path) -> bool:
+    path = _plain(_extended(link))
+    return _beyond(path, _link_target, _place(str(root))) is not None
+
+
+def _beyond(path: str, target_of: Callable[[str], str | None], home: str = "") -> str | None:
+    """Where this plain path leaves `home`, a `_place`, or None if it stays there.
+
+    It reads link by link, because an open would follow them all: a server that does not answer
+    holds each open for 21 s.
+    """
+    for _ in range(_MOST_LINKS + 1):
+        path = _by_share(path)
+        if _place(path) != home:
+            return path
+        drive, root, rest = os.path.splitroot(path)
+        at, names = drive + root, rest.split("\\")
+        for index, name in enumerate(names):
+            at = os.path.join(at, name)
+            if target := target_of(at):
+                break
+        else:
+            return None
+        path = os.path.normpath(os.path.join(os.path.dirname(at), target, *names[index + 1 :]))
+    return None  # Windows cannot open it either
+
+
+def _link_target(path: str) -> str | None:
+    try:
+        return readlink(path) if is_link(path) else None
+    except OSError:  # an open cannot follow it either
+        return None
+
+
+def _by_share(path: str) -> str:
+    """The path with the share in place of a drive letter that stands for one."""
+    drive = os.path.splitdrive(path)[0]
+    share = _win32.share_of(drive) if drive.endswith(":") and _place(path) else None
+    return share + path[len(drive) :] if share else path
+
+
+def _place(path: str) -> str:
+    """The share, or the drive that does not exist, on which a plain path starts, in lower case.
+
+    Empty for a disk of this machine.
+    """
+    drive = os.path.splitdrive(path)[0]
+    on_share = drive.startswith("\\\\") and not _is_volume(drive)
+    return "" if not on_share and _win32.is_on_this_machine(drive) else drive.lower()
+
+
+def _is_volume(drive: str) -> bool:
+    return drive.lower().startswith(f"{_PREFIX}volume{{")
 
 
 # Directories -----
@@ -453,10 +518,15 @@ def rearm_atime(path: Path, info: os.stat_result) -> bool:
 
 
 def atime_tracked(path: Path) -> bool:
-    """NTFS and ReFS have a setting each. Its lowest bit says that reads are not recorded."""
+    """NTFS and ReFS have a setting each. Its lowest bit says that reads are not recorded.
+
+    It says nothing about a volume on the network: there, the server decides.
+    """
     with _win32.opened(
         _extended(path), _win32.READ_ATTRIBUTES, _win32.SHARE_ALL, path, follow=True
     ) as handle:
+        if _place(_plain(_win32.final_path(handle, path))):
+            return False
         file_system = _win32.volume(handle)[0]
     setting = _LAST_ACCESS_SETTING.get(file_system)
     if setting is None:
@@ -525,23 +595,30 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
 # The in-use snapshot -----
 
 
+_SNAPSHOT_SOURCES = "program, mapped files, working directory or arguments"
+
+
 def used_paths() -> frozenset[str]:
     """Paths that processes of this user run, map, work in or name as arguments.
 
-    Open files are left out, because `move` refuses a unit with one. A process that denies
-    access, or whose owner is not known, is logged with one line.
+    Open files are left out, because `move` refuses a unit with one. One line is logged for
+    each process of this user that denies access, and one for all whose owner is not known.
     """
     try:
         owner = psutil.Process().username()
     except (psutil.Error, OSError) as error:
         raise InUseUnknown(f"The name of this user is not known: {error}") from error
     snapshot = _Snapshot()
+    unknown: list[str] = []
     for proc in psutil.process_iter():
         denied: list[str] = []
         if _belongs_to(proc, owner, denied):
             snapshot.add(proc, denied)
-            if denied:
-                log_blind(proc, "The process denies access.")
+            if OWNER in denied:
+                unknown.append(command(proc))
+            elif denied:
+                log_blind(proc, _SNAPSHOT_SOURCES, "The process denies access.")
+    log_unknown_owners(unknown)
     return frozenset(snapshot.found)
 
 
@@ -553,7 +630,7 @@ def _belongs_to(proc: psutil.Process, owner: str, denied: list[str]) -> bool:
     try:
         return proc.username() == owner
     except (*DENIED_BY_PSUTIL, OSError):  # OSError: the account was deleted
-        denied.append("username")
+        denied.append(OWNER)
         return True
     except SKIP:
         return False
@@ -562,8 +639,7 @@ def _belongs_to(proc: psutil.Process, owner: str, denied: list[str]) -> bool:
 class _Snapshot:
     """The used paths, in the form that `canonical` gives a unit.
 
-    Nothing on the network is opened: a server that does not answer holds each open for 21 s.
-    So such a path goes in as text. Its unit matches only if the process spelled the path as it
+    Nothing on the network is opened, see `_beyond`. So such a path goes in as text. Its unit matches only if the process spelled the path as it
     is on the disk, without a link or a short name. `move` refuses the unit in every use but one:
     a process that only names the path as an argument.
     """
@@ -571,7 +647,7 @@ class _Snapshot:
     def __init__(self) -> None:
         self.found: set[str] = set()
         self._done: set[tuple[Callable[[str], None], str]] = set()
-        self._targets: dict[str, str | None] = {}  # of each path that was asked for a link
+        self._target = functools.cache(_link_target)
 
     def add(self, proc: psutil.Process, denied: list[str]) -> None:
         self._each(self._program, [call(proc, "exe", denied)])
@@ -588,18 +664,20 @@ class _Snapshot:
 
     def _program(self, path: str) -> None:
         if path := _file_path(path):
-            self.found.add(self._beyond(path) or canonical(path))
+            self.found.add(_beyond(path, self._target) or canonical(path))
 
     def _mapped(self, path: str) -> None:
         """Windows gives the names as they are on the disk, except that a short name stays."""
         if path := _file_path(path):
-            self.found.add(self._beyond(path) or (canonical(path) if "~" in path else path))
+            self.found.add(
+                _beyond(path, self._target) or (canonical(path) if "~" in path else path)
+            )
 
     def _directory(self, path: str) -> None:
         """The working directory. Reached by a link, it uses the link too."""
         self._argument(path)
         if path := _file_path(path):
-            self.found.add(self._beyond(path) or realpath(path))
+            self.found.add(_beyond(path, self._target) or realpath(path))
 
     def _argument(self, path: str) -> None:
         """A path that exists. One on the network counts, because nobody looked."""
@@ -608,43 +686,12 @@ class _Snapshot:
             if not (file := _file_path(spelled)):
                 continue
             parent, name = os.path.split(file)
-            if beyond := self._beyond(parent):  # the last name may be a link, which is the unit
+            if beyond := _beyond(
+                parent, self._target
+            ):  # the last name may be a link, which is the unit
                 self.found.add(os.path.join(beyond, name))
             elif os.path.lexists(_extended(file)):
                 self.found.add(canonical(file))
-
-    def _beyond(self, path: str) -> str | None:
-        """The path on the network that this one leads to, or None if it stays on this machine.
-
-        It reads link by link, because an open would follow them all.
-        """
-        passed: set[str] = set()
-        while True:
-            drive, root, rest = os.path.splitroot(path)
-            if drive.startswith("\\\\") and not _is_volume(drive):
-                return path
-            if not _win32.is_on_this_machine(drive):
-                return (_win32.share_of(drive) or drive) + root + rest
-            at, names = drive + root, rest.split("\\")
-            for index, name in enumerate(names):
-                at = os.path.join(at, name)
-                if target := self._target(at):
-                    break
-            else:
-                return None
-            if at in passed:
-                return None  # a loop leads nowhere
-            passed.add(at)
-            path = os.path.join(os.path.dirname(at), target, *names[index + 1 :])
-            path = os.path.normpath(path)
-
-    def _target(self, path: str) -> str | None:
-        if path not in self._targets:
-            try:
-                self._targets[path] = readlink(path) if is_link(path) else None
-            except OSError:
-                self._targets[path] = None  # an open cannot follow it either
-        return self._targets[path]
 
 
 def _file_path(path: str) -> str | None:
@@ -661,10 +708,6 @@ def _file_path(path: str) -> str | None:
     if not (drive and root) or (drive.startswith(_PREFIX) and not _is_volume(drive)):
         return None
     return path
-
-
-def _is_volume(drive: str) -> bool:
-    return drive.lower().startswith(f"{_PREFIX}volume{{")
 
 
 # Stubs of Task 8 -----

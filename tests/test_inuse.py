@@ -259,8 +259,8 @@ def test_access_denied_process_skipped_and_logged(tmp_path, monkeypatch, capsys)
     assert in_use(unit, used_paths())
     lines = blind_lines(capsys)
     assert len(lines) == 3
-    assert "process 30 " in lines[0] and "process 31 " in lines[1]
-    assert "process 32 (tool)" in lines[2]
+    assert "process 31 " in lines[0] and "process 32 (tool)" in lines[1]
+    assert "1 processes" in lines[2]  # the one whose user is not known
 
 
 # A process that denies access to its open files, on Linux -----
@@ -270,7 +270,7 @@ LINUX_SOURCES = ["open_files", "memory_maps", "cwd", "exe"]
 
 def blind_lines(capsys) -> list[str]:
     err = capsys.readouterr().err
-    return [line for line in err.splitlines() if "cannot see the open files" in line]
+    return [line for line in err.splitlines() if "cannot see" in line]
 
 
 def without_proc_fds(monkeypatch):
@@ -608,12 +608,19 @@ def test_linux_process_of_another_user_is_not_read_or_logged(tmp_path, monkeypat
 
 
 @pytest.mark.linux
-def test_linux_process_with_denied_uids_is_logged(monkeypatch, capsys):
-    fake_processes(monkeypatch, FakeProc(pid=4242, name="helper", uids=psutil.AccessDenied(4242)))
+def test_linux_processes_with_denied_uids_share_one_line(monkeypatch, capsys):
+    denied = psutil.AccessDenied(4242)
+    fake_processes(
+        monkeypatch,
+        *(FakeProc(pid=pid, name="helper", uids=denied) for pid in (41, 42)),
+        FakeProc(pid=43, name="agent", uids=denied),
+        FakeProc(pid=44, name="mine", cwd=denied),
+    )
     without_proc_fds(monkeypatch)
     used_paths()
-    [line] = blind_lines(capsys)
-    assert "process 4242 (helper)" in line
+    mine, others = blind_lines(capsys)
+    assert "process 44 (mine)" in mine
+    assert "3 processes" in others and others.endswith(": agent, helper")
 
 
 @pytest.mark.linux
@@ -689,10 +696,13 @@ def test_macos_process_with_denied_uids_that_lsof_does_not_list_is_logged(
     tmp_path, monkeypatch, capsys
 ):
     lsof_lists(tmp_path, monkeypatch)
-    fake_processes(monkeypatch, FakeProc(pid=4242, name="login", uids=psutil.AccessDenied(4242)))
+    denied = psutil.AccessDenied(4242)
+    fake_processes(
+        monkeypatch, *(FakeProc(pid=pid, name="login", uids=denied) for pid in (4242, 4243))
+    )
     _macos.used_paths()
     [line] = blind_lines(capsys)
-    assert "process 4242 (login)" in line
+    assert "2 processes" in line and line.endswith(": login")
 
 
 @pytest.mark.posix
@@ -1366,7 +1376,7 @@ def test_system_error_from_another_source_skips_the_process_and_logs_it_once(
     without_proc_fds(monkeypatch)
     assert in_use(unit, used_paths())
     [line] = blind_lines(capsys)
-    assert "process 40 (login)" in line
+    assert ("process 40 (login)" if source != "uids" else ": login") in line
 
 
 @pytest.mark.linux

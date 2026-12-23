@@ -17,8 +17,11 @@ from housekeeping import log
 from housekeeping.platform import _lsof
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
+    OWNER,
     argument_paths,
+    command,
     log_blind,
+    log_unknown_owners,
 )
 from housekeeping.platform._posix import (
     READ_FLAGS,
@@ -28,6 +31,7 @@ from housekeeping.platform._posix import (
     canonical_with,
     has_long_component,
     is_link,
+    leads_away,
     lstat,
     mount_points,
     move,
@@ -48,6 +52,7 @@ __all__ = [
     "canonical",
     "has_long_component",
     "is_link",
+    "leads_away",
     "lstat",
     "mount_points",
     "move",
@@ -220,16 +225,22 @@ def used_paths() -> frozenset[str]:
     A process that hides its open files is skipped, and the check logs one line for it: lsof
     does not list it, as it does for a process that runs setuid root. lsof lists a process by
     its effective uid, so a process with another effective uid is a candidate for that line.
+    All processes whose uids are denied share one line.
     """
     started = time.time()
     found, listed = _lsof.paths()
+    unknown: list[str] = []
     for proc, denied in processes_of_user():
         found |= argument_paths(proc, denied, canonical)
-        seen = proc.pid in listed
-        if denied and not seen:
-            log_blind(proc, "The process denies access.")
-        elif not seen and _lsof_omitted(proc, started):
-            log_blind(proc, "lsof does not list the process.")
+        if proc.pid in listed:
+            continue
+        if OWNER in denied:
+            unknown.append(command(proc))
+        elif denied:
+            log_blind(proc, "open files", "The process denies access.")
+        elif _lsof_omitted(proc, started):
+            log_blind(proc, "open files", "lsof does not list the process.")
+    log_unknown_owners(unknown)
     return frozenset(found)
 
 

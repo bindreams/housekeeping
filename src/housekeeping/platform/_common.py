@@ -13,6 +13,7 @@ from housekeeping import log
 SKIP = (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied)
 # psutil raises SystemError on macOS for a process whose command line it cannot read.
 DENIED_BY_PSUTIL = (psutil.AccessDenied, SystemError)
+OWNER = "owner"  # among the sources that a process denies: whose process it is
 
 
 class InUseUnknown(Exception):
@@ -118,7 +119,7 @@ def argument_paths(
     return found
 
 
-def _command(proc: psutil.Process) -> str:
+def command(proc: psutil.Process) -> str:
     """The process name, or the program of its command line. Arguments can hold secrets."""
     try:
         if name := proc.name():
@@ -133,8 +134,17 @@ def _command(proc: psutil.Process) -> str:
     return "command not readable"
 
 
-def log_blind(proc: psutil.Process, cause: str) -> None:
+def log_blind(proc: psutil.Process, unseen: str, cause: str) -> None:
+    """`unseen` names what the snapshot of this platform reads of a process."""
     log.info(
-        f"The in-use check cannot see the open files of process {proc.pid} "
-        f"({_command(proc)}). {cause}"
+        f"The in-use check cannot see the {unseen} of process {proc.pid} ({command(proc)}). {cause}"
     )
+
+
+def log_unknown_owners(programs: list[str]) -> None:
+    """One line for every process that denies OWNER, given the `command` of each."""
+    if programs:
+        log.info(
+            f"The in-use check cannot see whose {len(programs)} processes are, and may miss "
+            f"what they use: {', '.join(sorted(set(programs)))}"
+        )

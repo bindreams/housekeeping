@@ -18,11 +18,14 @@ from types import SimpleNamespace
 import psutil
 import pytest
 from conftest import (
+    SHARE,
     _windows_handle,
     before,
     dir_type,
+    free_letter,
     hold_lock,
     long_path,
+    names_that_say_little,
     set_times,
     unlistable,
 )
@@ -253,6 +256,18 @@ def rest(via, tmp_path, base):
         ]
 
     return find
+
+
+@pytest.fixture
+def network_drive():
+    """A drive letter for the C: drive of this machine, over the network."""
+    net = lambda *args: subprocess.run(
+        ["net", "use", *args], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+    letter = free_letter()
+    net(letter, SHARE, "/persistent:no")
+    yield letter, SHARE
+    net(letter, "/delete", "/y")
 
 
 # Links =====
@@ -1229,6 +1244,16 @@ def test_atime_untracked_on_unknown_file_system(tmp_path, monkeypatch):
     assert platform.atime_tracked(tmp_path) is False
 
 
+def test_reads_on_the_network_are_not_tracked(tmp_path, network_drive):
+    """The server decides whether it records them, and this PC's setting says nothing about it."""
+    assert platform.atime_tracked(tmp_path)  # the same directory, here
+    letter, share = network_drive
+    rest = str(tmp_path)[2:]
+    (tmp_path / "link").symlink_to(f"{share}{rest}", target_is_directory=True)
+    for path in (f"{letter}{rest}", f"{share}{rest}", tmp_path / "link"):
+        assert platform.atime_tracked(Path(path)) is False
+
+
 @pytest.mark.parametrize("call", ["lstat", "scandir", "realpath"])
 def test_a_path_over_the_limit_is_too_long_and_no_bad_value(tmp_path, call):
     """Python gives a ValueError, which a caller that expects an OSError lets through."""
@@ -1564,22 +1589,39 @@ def pipe():
 def letter_of_pipes():
     """A drive letter that leads to the pipes of this machine, over the network."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    no_root = 1
-    letter = next(
-        f"{name}:" for name in "ZYXWVUTS" if kernel32.GetDriveTypeW(f"{name}:\\") == no_root
-    )
+    letter = free_letter()
     target, exact_remove = "\\\\localhost\\pipe", 0x2 | 0x4
     assert kernel32.DefineDosDeviceW(0, letter, target)
     yield letter
     assert kernel32.DefineDosDeviceW(exact_remove, letter, target)
 
 
-@pytest.mark.parametrize("way", ["device", "extended", "share", "extended share", "letter", "link"])
+@pytest.mark.parametrize(
+    "way",
+    [
+        "device",
+        "extended",
+        "share",
+        "extended share",
+        "letter",
+        "link",
+        "a link that is passed twice",
+        "as many links as Windows follows",
+    ],
+)
 def test_an_argument_on_the_network_or_a_device_is_not_touched(
     tmp_path, processes, owner, letter_of_pipes, way
 ):
     """The pipe stands for a server that does not answer: it sees every open of its path."""
     (tmp_path / "link").symlink_to("\\\\localhost\\pipe", target_is_directory=True)
+    turn = tmp_path / "turn"
+    turn.mkdir()
+    (tmp_path / "again").symlink_to(turn, target_is_directory=True)
+    (turn / "x").symlink_to(tmp_path / "again" / "y", target_is_directory=True)
+    (turn / "y").symlink_to("\\\\localhost\\pipe", target_is_directory=True)
+    (tmp_path / "1").symlink_to("\\\\localhost\\pipe", target_is_directory=True)
+    for number in range(2, 63):  # one more, and Windows does not open the target
+        (tmp_path / f"{number}").symlink_to(tmp_path / f"{number - 1}", target_is_directory=True)
     start = {
         "device": "\\\\.\\pipe",
         "extended": "\\\\?\\pipe",
@@ -1587,6 +1629,8 @@ def test_an_argument_on_the_network_or_a_device_is_not_touched(
         "extended share": "\\\\?\\UNC\\localhost\\pipe",
         "letter": letter_of_pipes,
         "link": str(tmp_path / "link"),
+        "a link that is passed twice": str(tmp_path / "again" / "x"),
+        "as many links as Windows follows": str(tmp_path / "62"),
     }[way]
     with pipe() as (name, touched):
         path = f"{start}\\{name}"
@@ -1599,22 +1643,8 @@ def test_an_argument_on_the_network_or_a_device_is_not_touched(
         assert touched()
 
 
-@pytest.fixture
-def network_drive():
-    """A drive letter for the C: drive of this machine, over the network."""
-    share = "\\\\localhost\\C$"
-    net = lambda *args: subprocess.run(
-        ["net", "use", *args], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL
-    )
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    letter = next(f"{c}:" for c in "ZYXWVUTS" if kernel32.GetDriveTypeW(f"{c}:\\") == 1)
-    net(letter, share, "/persistent:no")
-    yield letter, share
-    net(letter, "/delete", "/y")
-
-
 @pytest.mark.parametrize("source", ["exe", "cwd", "cmdline", "memory_maps"])
-@pytest.mark.parametrize("by", ["letter", "share", "link"])
+@pytest.mark.parametrize("by", ["letter", "share", "extended", "link"])
 def test_a_path_on_the_network_has_the_form_that_its_unit_gets(
     unit, tmp_path, processes, owner, network_drive, source, by
 ):
@@ -1622,7 +1652,12 @@ def test_a_path_on_the_network_has_the_form_that_its_unit_gets(
     assert unit.drive == "C:"
     rest = str(unit)[2:]
     (tmp_path / "link").symlink_to(f"{share}{rest}", target_is_directory=True)
-    start = {"letter": f"{letter}{rest}", "share": f"{share}{rest}", "link": tmp_path / "link"}[by]
+    start = {
+        "letter": f"{letter}{rest}",
+        "share": f"{share}{rest}",
+        "extended": f"\\\\?\\unc{share[1:]}{rest}",  # Windows takes UNC in any case
+        "link": tmp_path / "link",
+    }[by]
     path = f"{start}\\a"
     answers = {"cmdline": [path], "memory_maps": [SimpleNamespace(path=path)]}
     processes(Proc(username=owner, **{source: answers.get(source, path)}))
@@ -1663,10 +1698,14 @@ def test_a_process_of_another_user_is_ignored(unit, processes, capsys):
     "error", [psutil.AccessDenied(77), OSError(None, "no mapping", None, 1332)]
 )
 def test_a_process_whose_owner_is_not_known_counts_and_is_logged(unit, processes, capsys, error):
-    processes(Proc(username=error, cmdline=["tool", str(unit)]))
+    processes(
+        Proc(username=error, cmdline=["tool", str(unit)]),
+        Proc(pid=78, username=error, cwd=psutil.AccessDenied(78)),
+        Proc(pid=79, username=error, name="other"),
+    )
     assert platform.used_paths() == {str(unit)}
     [line] = blind_lines(capsys)
-    assert "process 77 (tool)" in line and str(unit) not in line
+    assert "3 processes" in line and line.endswith(": other, tool") and str(unit) not in line
 
 
 @pytest.mark.parametrize("source", ["exe", "cwd", "cmdline", "memory_maps"])
@@ -1782,6 +1821,57 @@ def test_resolve_root_reads_a_name_as_it_is(tmp_path, name):
     os.symlink(literal(root), tmp_path / "link", target_is_directory=True)
     assert str(units.resolve_root(root)) == str(root)
     assert str(units.resolve_root(tmp_path / "link")) == str(root)
+
+
+@pytest.mark.parametrize("name", ["missing letter", "share", "missing share"])
+def test_a_link_by_a_name_that_says_little_leads_away(cache, tmp_path, name):
+    """The letter can belong to another session, and the share can be a directory of this machine."""
+    target = names_that_say_little(cache / "archive-v0" / "Name1")[name]
+    (tmp_path / "last").symlink_to(target, target_is_directory=True)
+    (tmp_path / "through").symlink_to(tmp_path / "last", target_is_directory=True)
+    link = cache / "links" / "link"
+    for way in (target, tmp_path / "through"):
+        link.symlink_to(way, target_is_directory=True)
+        archives = Archives(cache)
+        assert archives.leads_away(link) and archives.archive_of(link) is None
+        link.unlink()
+
+
+def test_a_link_on_this_machine_does_not_lead_away(cache, tmp_path):
+    for target in (cache / "archive-v0" / "Name1", "..\\archive-v0", tmp_path / "missing"):
+        link = cache / "links" / "link"
+        link.symlink_to(target, target_is_directory=True)
+        assert not Archives(cache).leads_away(link)
+        link.unlink()
+
+
+def test_a_link_that_leads_away_is_not_followed(cache):
+    link = cache / "links" / "link"
+    with pipe() as (name, _):
+        link.symlink_to(f"\\\\localhost\\pipe\\{name}")  # this looks at the target
+    with pipe() as (_, touched):  # it has the same name, and sees an open
+        assert Archives(cache).leads_away(link) and Archives(cache).archive_of(link) is None
+        assert not touched()
+
+
+@pytest.mark.parametrize("root", ["letter", "share"])
+def test_a_link_from_a_cache_on_a_share(cache, network_drive, root):
+    """The share of the cache is known. A disk of this machine may hold the same directory."""
+    letter, share = network_drive
+    rest = str(cache)[2:]
+    there = Path(f"{letter if root == 'letter' else share}{rest}")
+    archives, link = Archives(there), there / "links" / "link"
+    targets = {
+        f"{letter}{rest}\\archive-v0\\Name1": there / "archive-v0" / "Name1",
+        f"{share}{rest}\\archive-v0\\Name1": there / "archive-v0" / "Name1",
+        "..\\archive-v0\\Name1": there / "archive-v0" / "Name1",
+        f"{cache}\\archive-v0\\Name1": None,
+    }
+    for target, archive in targets.items():
+        (cache / "links" / "link").symlink_to(target, target_is_directory=True)
+        assert archives.archive_of(link) == archive, target
+        assert archives.leads_away(link) == (archive is None), target
+        (cache / "links" / "link").unlink()
 
 
 def relative_symlink(link: Path, target: str) -> Path:

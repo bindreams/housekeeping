@@ -42,8 +42,8 @@ class Archives:
 
         The link itself is never followed. The directory part of the target resolves by real
         paths, as the kernel does it, and the last name is kept: a link to a symlink names that
-        symlink. A path that is no symlink gives None. An OSError means that the target is not
-        known, so the link may name any archive.
+        symlink. A path that is no symlink gives None, and so does one that `leads_away`. An
+        OSError means that the target is not known, so the link may name any archive.
         """
         try:
             target = platform.readlink(link)
@@ -51,6 +51,8 @@ class Archives:
             if error.errno == errno.EINVAL:  # not a symlink
                 return None
             raise
+        if self.leads_away(link):
+            return None
         full = os.path.join(link.parent, target.rstrip("/") or "/")
         directory, name = os.path.split(full)
         if name in (".", ".."):
@@ -64,6 +66,11 @@ class Archives:
         if len(parts) < 2 or not fnmatch.fnmatchcase(parts[0], "archive-v*"):
             return None
         return self.root / parts[0] / parts[1]
+
+    def leads_away(self, link: Path) -> bool:
+        """Whether the link may name an archive though `archive_of` gives None, by a name that
+        cannot be compared. It opens nothing there, and neither may the caller."""
+        return platform.leads_away(link, self._real_root)
 
     def walk(
         self,

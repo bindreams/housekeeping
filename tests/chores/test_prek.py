@@ -7,7 +7,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, answer_lookups, hold_lock, run_chore, simulate_now, stamp
+from conftest import (
+    CHORES,
+    answer_lookups,
+    hold_lock,
+    names_that_say_little,
+    run_chore,
+    simulate_now,
+    stamp,
+)
 from hookfixtures import (
     hook_started,
     make_hook_repo,
@@ -705,6 +713,21 @@ def test_prek_venv_links_that_are_no_references_cause_no_doubt(home, tmp_path, n
     assert result.returncode == 0, result.stderr
     assert held.exists() and not orphan.exists()
     assert REFERENCES not in result.stderr
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("name", ["missing letter", "share", "missing share"])
+def test_prek_link_by_a_name_that_says_little_keeps_every_archive(home, tmp_path, now, name):
+    root = tmp_path / "prek"
+    held = archive(root, "a1", now)
+    venv = venv_in(root)
+    path = link(venv, "lib/abs", names_that_say_little(held / "data")[name])
+    use(venv, now + 2 * DAY)
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert held.exists()
+    [warning] = [line for line in result.stderr.splitlines() if REFERENCES in line]
+    assert warning.startswith("WARNING:") and str(path) in warning
 
 
 def doubt_unreadable_directory(root, venv, tmp_path, now):

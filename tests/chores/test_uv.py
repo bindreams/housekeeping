@@ -12,7 +12,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, answer_lookups, hold_lock, run_chore, simulate_now, stamp
+from conftest import (
+    CHORES,
+    answer_lookups,
+    hold_lock,
+    names_that_say_little,
+    run_chore,
+    simulate_now,
+    stamp,
+)
 from uvfixtures import make_git_package, make_sdist, make_wheel
 
 from housekeeping import config, platform, references
@@ -1143,6 +1151,25 @@ def test_a_dry_run_only_names_an_idle_empty_group_dir(home, cache, tmp_path, now
     assert result.returncode == 0, result.stderr
     assert f"would delete {empty_group}" in result.stderr
     assert empty_group.exists()
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("name", ["missing letter", "share", "missing share"])
+def test_a_link_by_a_name_that_says_little_keeps_every_archive(
+    cache, now, uvchore, monkeypatch, capsys, name
+):
+    monkeypatch.setattr(uvchore, "symlink_link_mode", lambda: False)  # else every archive stays
+    held = make_dir(cache / "archive-v0" / "a1")
+    stamp(held, now - 30 * DAY)
+    link = make_dir(cache / "wheels-v7" / "index" / "h") / "p"
+    link.symlink_to(names_that_say_little(held)[name], target_is_directory=True)
+    ctx = clean_with(uvchore, monkeypatch, cache, now, frozenset)
+    assert held.exists() and ctx.errors == []
+    [warning] = [line for line in capsys.readouterr().err.splitlines() if "WARNING" in line]
+    assert "the archive references are unknown" in warning and str(link) in warning
+    link.unlink()  # without it, the archive goes
+    clean_with(uvchore, monkeypatch, cache, now, frozenset)
+    assert not held.exists()
 
 
 def clean_with(uvchore, monkeypatch, cache, at, used_paths):

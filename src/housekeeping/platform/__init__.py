@@ -33,6 +33,10 @@ TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
 EINVAL for what is no link, and another OSError for a link whose target cannot be known.
 realpath(path, *, strict=False): os.path.realpath, for any path that lstat accepts.
+leads_away(link, root): whether the link leads to a place that can be a directory below `root`
+under a name that no comparison of paths shows. It opens nothing there. `root` is a real path.
+Never on POSIX. On Windows: a share, or a drive letter that this session lacks. If `root` is on a
+share itself: all but that share.
 mount_points(): the mount points that a delete could enter. Raises OSError when they are not known.
 None on Windows, where a volume mounted to a folder is a link.
 has_long_component(path): whether lstat's ENAMETOOLONG for the path means that no entry can have it.
@@ -52,6 +56,7 @@ if sys.platform == "darwin":
         canonical,
         has_long_component,
         is_link,
+        leads_away,
         lstat,
         mount_points,
         move,
@@ -76,6 +81,7 @@ elif sys.platform == "win32":
         canonical,
         has_long_component,
         is_link,
+        leads_away,
         lstat,
         mount_points,
         move,
@@ -100,6 +106,7 @@ else:
         canonical,
         has_long_component,
         is_link,
+        leads_away,
         lstat,
         mount_points,
         move,
@@ -127,6 +134,7 @@ __all__ = [
     "canonical",
     "has_long_component",
     "is_link",
+    "leads_away",
     "lstat",
     "mount_points",
     "move",

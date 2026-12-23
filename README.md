@@ -73,7 +73,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - A process can deny access to its open files. On Linux, a process that is not dumpable does this, for example `ssh-agent`. On macOS, `lsof` does not list a process that runs with the rights of root, for example `login`.
 - The in-use check looks at each process where the real, the effective or the saved user is you. When a process denies access to its user, the check cannot know whose process it is. The check treats this process like a process that denies access to its open files.
 - The in-use check cannot see the open files of a process that denies access to them. The in-use check skips this process. A chore can delete a unit that only this process holds open.
-- The log names each such process with its PID and its name. The log has one line for each such process in each in-use check.
+- In each in-use check, the log has one line for each process of yours that denies access, with its PID and its name. All processes that deny access to their user share one line. This line has their number and their names.
 - When the log rotation fails, the runner reports an error. The run exits 1.
 - After a failed log rotation, the run continues and appends to the log.
 - The runner raises the open-file limit to 10240, or to the hard limit when that is lower.
