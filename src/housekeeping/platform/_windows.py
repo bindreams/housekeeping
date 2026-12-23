@@ -2,6 +2,7 @@
 
 import errno
 import functools
+import itertools
 import msvcrt
 import os
 import re
@@ -10,7 +11,8 @@ import signal
 import stat
 import winreg
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 from typing import NoReturn, Self
 
@@ -477,7 +479,7 @@ class HandleDir:
 
 def _is_known_to_be_used(handle: int, shown: Path) -> bool:
     try:
-        return _win32.is_used(handle, shown)
+        return bool(_win32.process_ids_using(handle, shown))
     except OSError:
         return False
 
@@ -613,6 +615,7 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
 # Loaded files -----
 
 _IMAGE_START = b"MZ"  # Windows loads no program or DLL that starts otherwise
+_ASKED_AT_ONCE = 8  # 4.5 to 9 times as fast as one; 16 gain little and load the virus scanner more
 
 
 def holds_loaded_file(path: Path) -> bool:
@@ -628,8 +631,14 @@ def holds_loaded_file(path: Path) -> bool:
     except FileNotFoundError:
         return False
     if not stat.S_ISDIR(mode):
-        return not stat.S_ISLNK(mode) and _is_loaded(path)
-    pending = [os.fspath(path)]
+        return not stat.S_ISLNK(mode) and bool(_users_of(path))
+    with closing(_files_below(os.fspath(path))) as files:
+        return _any_has_users(files)
+
+
+def _files_below(directory: str) -> Iterator[str]:
+    """Every entry at any depth that is no directory and no link."""
+    pending = [directory]
     while pending:
         try:
             with scandir(pending.pop()) as entries:
@@ -638,29 +647,59 @@ def holds_loaded_file(path: Path) -> bool:
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(entry.path)
-                    elif _is_loaded(entry.path):
-                        return True
+                    else:
+                        yield entry.path
         except FileNotFoundError:  # the directory vanished
             continue
-    return False
 
 
-def _is_loaded(file: str | os.PathLike) -> bool:
-    """Whether a process uses the file, if Windows can load it or its contents are refused."""
+def _any_has_users(files: Iterator[str]) -> bool:
+    """Whether `_users_of` names a process for one of the files. It asks several at once.
+
+    The first of True and an error that comes in ends it. Either one keeps the unit.
+
+    A question about one name of a file counts the handle that another thread holds on another
+    name. So where it names only this process, the file is asked again while no other is open.
+    """
+    own = os.getpid()
+    with ThreadPoolExecutor(_ASKED_AT_ONCE) as pool:  # on every way out, it waits for its threads
+        asked: dict[Future[tuple[int, ...]], str] = {}
+        while True:
+            for file in itertools.islice(files, _ASKED_AT_ONCE - len(asked)):
+                asked[pool.submit(_users_of, file)] = file
+            if not asked:
+                return False
+            done = wait(asked, return_when=FIRST_COMPLETED).done
+            alone = []
+            while done:
+                for future in done:
+                    file, users = asked.pop(future), future.result()
+                    if any(user != own for user in users):
+                        return True
+                    if users:
+                        alone.append(file)
+                done = wait(asked).done if alone else ()
+            if any(_users_of(file) for file in alone):
+                return True
+
+
+def _users_of(file: str | os.PathLike) -> tuple[int, ...]:
+    """The processes that use the file, if Windows can load it or its contents are refused."""
     try:
         with read_quietly(file) as fd:
-            is_image = os.read(fd, len(_IMAGE_START)) == _IMAGE_START
-            return is_image and _win32.is_used(msvcrt.get_osfhandle(fd), file)
+            if os.read(fd, len(_IMAGE_START)) != _IMAGE_START:
+                return ()
+            return _win32.process_ids_using(msvcrt.get_osfhandle(fd), file)
     except FileNotFoundError:
-        return False
+        return ()
     except OSError:
         pass  # ask below, when the handle for reading, which would count, is closed
     name, rights = _extended(file), _win32.READ_ATTRIBUTES
     try:
         with _win32.opened(name, rights, _win32.SHARE_ALL, file) as handle:
-            return _win32.is_used(handle, file)
+            return _win32.process_ids_using(handle, file)
     except FileNotFoundError:
-        return False
+        return ()
 
 
 # The in-use snapshot -----

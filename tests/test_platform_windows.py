@@ -9,6 +9,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -1656,6 +1657,85 @@ def test_the_check_for_loaded_files_leaves_the_atime_and_no_handle(unit):
     platform.holds_loaded_file(unit)
     assert handles() == count
     assert [os.stat(file).st_atime for file in files] == [OLD[0]] * 2
+
+
+def dlls_in(directory: Path, count: int) -> list[Path]:
+    """DLLs of their own, listed in the order of their numbers."""
+    first = dll_in(directory)
+    copies = [directory / f"{number:02}.dll" for number in range(count)]
+    for copy in copies:
+        shutil.copyfile(first, copy)
+    first.unlink()
+    return copies
+
+
+@pytest.mark.parametrize("position", [0, 20, 39])
+def test_a_loaded_dll_among_more_files_than_are_asked_at_once_is_found(tmp_path, position):
+    dlls = dlls_in(tmp_path / "unit", 40)
+    with loading(dlls[position]):
+        platform.holds_loaded_file(tmp_path / "unit")  # what a first call keeps open
+        before = handles(), threading.active_count()
+        assert platform.holds_loaded_file(tmp_path / "unit")
+        assert (handles(), threading.active_count()) == before
+    assert not platform.holds_loaded_file(tmp_path / "unit")
+
+
+def test_one_file_among_many_that_cannot_be_asked_about_is_an_error(tmp_path, monkeypatch):
+    unit = tmp_path / "unit"
+    dll = dll_in(unit)
+    for number in range(40):
+        (unit / f"{number:02}").write_text("x")
+    monkeypatch.setattr(_win32, "_NtQueryInformationFile", no_answer)
+    threads = threading.active_count()
+    with pytest.raises(OSError) as raised:
+        platform.holds_loaded_file(unit)
+    assert raised.value.filename == str(dll) and threading.active_count() == threads
+
+
+def ask_two_together(monkeypatch) -> list:
+    """Hold each question of another thread until a second one is asked, and both files open until
+    both have their answers. Return the list that gets one item per question held so."""
+    caller, two, held = threading.current_thread(), threading.Barrier(2), []
+    real = _win32._NtQueryInformationFile
+
+    def ask(*args):
+        if threading.current_thread() is caller:
+            return real(*args)
+        held.append(args)
+        two.wait()
+        status = real(*args)
+        two.wait()
+        return status
+
+    monkeypatch.setattr(_win32, "_NtQueryInformationFile", ask)
+    return held
+
+
+def test_two_files_are_asked_at_the_same_time(tmp_path, monkeypatch):
+    dlls_in(tmp_path / "unit", 2)
+    held = ask_two_together(monkeypatch)
+    assert not platform.holds_loaded_file(tmp_path / "unit")
+    assert len(held) == 2
+
+
+def test_two_names_of_one_file_asked_at_the_same_time_are_no_use_of_it(tmp_path, monkeypatch):
+    """As Cargo's hard links. Windows counts each open handle, so each question sees the other's."""
+    dll = dll_in(tmp_path / "unit")
+    os.link(dll, dll.with_name("m.dll"))
+    held = ask_two_together(monkeypatch)
+    assert not platform.holds_loaded_file(dll.parent)
+    assert len(held) == 2
+
+
+def test_a_dll_that_this_process_has_loaded_is_found(tmp_path):
+    dll = dll_in(tmp_path / "unit")
+    free = ctypes.WinDLL("kernel32").FreeLibrary
+    free.argtypes = [wintypes.HMODULE]
+    library = ctypes.WinDLL(str(dll))
+    try:
+        assert platform.holds_loaded_file(dll.parent)
+    finally:
+        assert free(library._handle)
 
 
 @pytest.fixture

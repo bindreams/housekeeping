@@ -349,8 +349,8 @@ def volume(handle: int) -> tuple[str, int]:
     return name.value, flags.value
 
 
-def is_used(handle: int, shown: str | os.PathLike) -> bool:
-    """Whether a process has the open file loaded, mapped or open, by any of its names.
+def process_ids_using(handle: int, shown: str | os.PathLike) -> tuple[int, ...]:
+    """The processes that have the open file loaded, mapped or open, by any of its names.
 
     This handle does not count. Every other one does, also one of this process.
     """
@@ -366,7 +366,8 @@ def is_used(handle: int, shown: str | os.PathLike) -> bool:
     if status:
         code = _RtlNtStatusToDosError(status)
         raise _query_failed("the processes that use a file are not known", shown, code)
-    return _ProcessIds.from_buffer(buffer).Count > 0
+    count = _ProcessIds.from_buffer(buffer).Count
+    return tuple((ctypes.c_size_t * count).from_buffer(buffer, _ProcessIds.First.offset))
 
 
 def keep_access_time(handle: int, shown: str | os.PathLike) -> None:
