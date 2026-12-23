@@ -148,13 +148,17 @@ FAILING_STAT = textwrap.dedent(
     failing = os.environ["DIFFOCI_TEST_FAILING_ENTRY"]
 
 
+    def plain(path):
+        return str(path).removeprefix("\\\\\\\\?\\\\")
+
+
     class Entry:
         def __init__(self, entry):
             self.entry = entry
             self.name = entry.name
 
         def stat(self, *, follow_symlinks=True):
-            if self.entry.path == failing:
+            if plain(self.entry.path) == failing:
                 raise PermissionError(13, "Permission denied", failing)
             return self.entry.stat(follow_symlinks=follow_symlinks)
 
@@ -173,12 +177,15 @@ FAILING_STAT = textwrap.dedent(
             return self.scan.__exit__(*exc)
 
         def __iter__(self):
-            return (Entry(entry) for entry in self.scan)
+            return self
+
+        def __next__(self):
+            return Entry(next(self.scan))
 
 
 
     def scandir(path="."):
-        if str(path) == failing:
+        if plain(path) == failing:
             raise PermissionError(13, "Permission denied", failing)
         return Scan(real(path))
 
