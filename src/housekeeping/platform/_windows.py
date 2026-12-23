@@ -565,11 +565,20 @@ def read_quietly(path: Path) -> Iterator[int]:
 
     That needs the right to write the file's attributes. Without it, a read moves the atime.
     """
+    with _reading(path, only_quietly=False) as fd:
+        yield fd
+
+
+@contextmanager
+def _reading(path: str | os.PathLike, *, only_quietly: bool) -> Iterator[int]:
+    """`read_quietly`. With `only_quietly`, a read that would move the atime is a PermissionError."""
     name, rights = _extended(path), _win32.READ_DATA | _win32.READ_ATTRIBUTES
     try:
         handle = _win32.open_file(name, rights | _win32.WRITE_ATTRIBUTES, path, create=False)
         quiet = True
     except PermissionError:
+        if only_quietly:
+            raise
         handle, quiet = _win32.open_file(name, rights, path, create=False), False
     try:
         if quiet:
@@ -623,6 +632,9 @@ def holds_loaded_file(path: Path) -> bool:
     ones, or those of another hard link.
 
     A file that a process mapped as data and closed is not looked for.
+
+    Raises InUse for an entry that is found and then gone: somebody changes the unit now, and a
+    loaded file that was renamed has a name that no listing showed.
     """
     if _place(canonical(str(path))):
         return False
@@ -630,10 +642,13 @@ def holds_loaded_file(path: Path) -> bool:
         mode = lstat(path).st_mode
     except FileNotFoundError:
         return False
-    if not stat.S_ISDIR(mode):
-        return not stat.S_ISLNK(mode) and bool(_users_of(path))
-    with closing(_files_below(os.fspath(path))) as files:
-        return _any_has_users(files)
+    try:
+        if not stat.S_ISDIR(mode):
+            return not stat.S_ISLNK(mode) and bool(_users_of(path))
+        with closing(_files_below(os.fspath(path))) as files:
+            return _any_has_users(files)
+    except FileNotFoundError as error:
+        raise InUse(None, error.strerror, error.filename, error.winerror) from error
 
 
 def _files_below(directory: str) -> Iterator[str]:
@@ -649,7 +664,7 @@ def _files_below(directory: str) -> Iterator[str]:
                         pending.append(entry.path)
                     else:
                         yield entry.path
-        except FileNotFoundError:  # the directory vanished
+        except _win32.InvalidName:  # listed, and no program can open it
             continue
 
 
@@ -684,22 +699,23 @@ def _any_has_users(files: Iterator[str]) -> bool:
 
 
 def _users_of(file: str | os.PathLike) -> tuple[int, ...]:
-    """The processes that use the file, if Windows can load it or its contents are refused."""
+    """The processes that use the file, if Windows can load it, or if it cannot be read with its
+    atime kept.
+    """
     try:
-        with read_quietly(file) as fd:
+        with _reading(file, only_quietly=True) as fd:
             if os.read(fd, len(_IMAGE_START)) != _IMAGE_START:
                 return ()
             return _win32.process_ids_using(msvcrt.get_osfhandle(fd), file)
-    except FileNotFoundError:
+    except _win32.InvalidName:
         return ()
+    except FileNotFoundError:
+        raise  # not the question below: it could be about a new file of that name
     except OSError:
         pass  # ask below, when the handle for reading, which would count, is closed
     name, rights = _extended(file), _win32.READ_ATTRIBUTES
-    try:
-        with _win32.opened(name, rights, _win32.SHARE_ALL, file) as handle:
-            return _win32.process_ids_using(handle, file)
-    except FileNotFoundError:
-        return ()
+    with _win32.opened(name, rights, _win32.SHARE_ALL, file) as handle:
+        return _win32.process_ids_using(handle, file)
 
 
 # The in-use snapshot -----

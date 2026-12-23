@@ -171,20 +171,25 @@ _mpr.WNetGetConnectionW.argtypes = [
 ]  # fmt: skip
 
 
+class InvalidName(FileNotFoundError):
+    """Windows refuses the name itself, so no program can open an entry by it."""
+
+
 def error(code: int, path: str | os.PathLike | None = None) -> OSError:
     """The OSError of a Windows error code. Python picks its subclass and errno.
 
-    A name that Windows cannot hold does not exist, so its error is FileNotFoundError. A path that
-    is too long says nothing about the entry. Python would make that one FileNotFoundError too.
-    A loop of links gets ELOOP, as on POSIX.
+    A name that Windows cannot hold does not exist, so its error is InvalidName, a
+    FileNotFoundError. A path that is too long says nothing about the entry. Python would make that
+    one FileNotFoundError too. A loop of links gets ELOOP, as on POSIX.
     """
     if code == PATH_TOO_LONG:
         return _path_too_long(path)
     if code == LINK_LOOP:
         return OSError(errno.ELOOP, os.strerror(errno.ELOOP), path and os.fspath(path))
+    kind = OSError
     if code == INVALID_NAME:
-        code = _FILE_NOT_FOUND
-    return OSError(None, ctypes.FormatError(code).strip(), path and os.fspath(path), code)
+        kind, code = InvalidName, _FILE_NOT_FOUND
+    return kind(None, ctypes.FormatError(code).strip(), path and os.fspath(path), code)
 
 
 def _path_too_long(path: str | os.PathLike | None) -> OSError:

@@ -3,6 +3,7 @@
 import _winapi
 import ctypes
 import errno
+import itertools
 import os
 import shutil
 import stat
@@ -39,7 +40,7 @@ from housekeeping.config import Config
 from housekeeping.evidence import look
 from housekeeping.files import read_foreign
 from housekeeping.inuse import in_use, used_paths
-from housekeeping.platform import InUse, InUseUnknown, _win32
+from housekeeping.platform import InUse, InUseUnknown, _win32, _windows
 from housekeeping.reap import Context, reap
 from housekeeping.references import Archives, Doubt
 from housekeeping.state import State
@@ -1610,16 +1611,62 @@ def test_an_entry_that_cannot_be_opened_by_any_program_is_no_loaded_file(unit):
     assert not platform.holds_loaded_file(unit)
 
 
-def test_a_path_that_vanished_holds_no_loaded_file(tmp_path, unit, monkeypatch):
-    assert not platform.holds_loaded_file(tmp_path / "missing")
+def test_a_loaded_dll_that_is_renamed_before_its_open_keeps_the_unit(tmp_path, monkeypatch):
+    """As an updater does. The listing that was read has only the old name."""
+    dll = dll_in(tmp_path / "unit")
+    with loading(dll):
+        renamed = before(monkeypatch, _win32, "open_file", lambda: os.rename(dll, f"{dll}.old"))
+        with pytest.raises(InUse):
+            platform.holds_loaded_file(dll.parent)
+        assert renamed()
+
+
+@pytest.mark.parametrize("what", ["a file", "a directory", "a unit of one file"])
+def test_what_is_gone_after_it_was_found_keeps_the_unit(unit, monkeypatch, what):
     file, directory = unit / "a" / "b" / "file", unit / "a" / "b"
-    gone = before(monkeypatch, _win32, "open_file", file.unlink, lambda name, *_: "file" in name)
-    assert not platform.holds_loaded_file(unit)
+    if what == "a directory":
+        rename = lambda: os.rename(directory, directory.with_name("c"))
+        listed = lambda path: str(path).endswith("b")
+        gone = before(monkeypatch, os, "scandir", rename, listed)
+    else:
+        opened = lambda name, *_: name.endswith("file")
+        gone = before(monkeypatch, _win32, "open_file", file.unlink, opened)
+    with pytest.raises(InUse):
+        platform.holds_loaded_file(file if what == "a unit of one file" else unit)
     assert gone()
-    listed = lambda path: str(path).endswith("b")
-    gone = before(monkeypatch, os, "scandir", directory.rmdir, listed)
+
+
+def test_a_file_that_is_gone_at_its_first_open_is_not_asked_about_again(unit, monkeypatch):
+    """By then the name can belong to a new file, as after an updater."""
+
+    def gone():
+        raise _win32.error(2, unit / "a" / "b" / "file")
+
+    opened = lambda name, *_: name.endswith("file")
+    answered = before(monkeypatch, _win32, "open_file", gone, opened)
+    with pytest.raises(InUse):
+        platform.holds_loaded_file(unit)
+    assert answered()
+
+
+def test_a_unit_that_is_missing_holds_no_loaded_file(tmp_path):
+    assert not platform.holds_loaded_file(tmp_path / "missing")
+
+
+@pytest.mark.parametrize("is_dir", [False, True], ids=["a file", "a directory"])
+def test_a_listed_name_that_windows_cannot_open_is_no_loaded_file(unit, monkeypatch, is_dir):
+    """As a name that another system left on FAT. It is not gone, and no program can open it."""
+    real = _windows.scandir
+
+    @contextmanager
+    def scandir(path):
+        name = os.path.join(path, "a|b")
+        extra = SimpleNamespace(path=name, is_symlink=lambda: False, is_dir=lambda **_: is_dir)
+        with real(path) as entries:
+            yield itertools.chain([extra], entries)
+
+    monkeypatch.setattr(_windows, "scandir", scandir)
     assert not platform.holds_loaded_file(unit)
-    assert gone()
 
 
 def test_a_directory_that_cannot_be_listed_is_an_error(unit):
@@ -1659,6 +1706,18 @@ def test_the_check_for_loaded_files_leaves_the_atime_and_no_handle(unit):
     assert [os.stat(file).st_atime for file in files] == [OLD[0]] * 2
 
 
+def test_a_file_whose_times_may_not_be_written_is_asked_about_and_not_read(unit):
+    """A read would move its atime, and the idle rule would take the check for a use."""
+    dll = dll_in(unit)
+    os.utime(dll, OLD)
+    with denied(dll, "WA"):
+        assert platform.atime_tracked(dll)  # else the test proves nothing
+        assert not platform.holds_loaded_file(unit)
+        assert os.stat(dll).st_atime == OLD[0]
+        with loading(dll):
+            assert platform.holds_loaded_file(unit)
+
+
 def dlls_in(directory: Path, count: int) -> list[Path]:
     """DLLs of their own, listed in the order of their numbers."""
     first = dll_in(directory)
@@ -1694,19 +1753,34 @@ def test_one_file_among_many_that_cannot_be_asked_about_is_an_error(tmp_path, mo
 
 def ask_two_together(monkeypatch) -> list:
     """Hold each question of another thread until a second one is asked, and both files open until
-    both have their answers. Return the list that gets one item per question held so."""
+    both have their answers. Return the list that gets one item per question held so.
+
+    Where no second one can be asked meanwhile, none is held.
+    """
     caller, two, held = threading.current_thread(), threading.Barrier(2), []
-    real = _win32._NtQueryInformationFile
+    real, real_wait = _win32._NtQueryInformationFile, _windows.wait
+    threads = set(threading.enumerate())
+
+    def wait(*args, **kwargs):
+        # The caller queues nothing more until a question ends, and a pool has started its
+        # threads for what is queued.
+        if len(set(threading.enumerate()) - threads) < 2:
+            two.abort()
+        return real_wait(*args, **kwargs)
 
     def ask(*args):
         if threading.current_thread() is caller:
             return real(*args)
+        try:
+            two.wait()
+        except threading.BrokenBarrierError:
+            return real(*args)
         held.append(args)
-        two.wait()
         status = real(*args)
         two.wait()
         return status
 
+    monkeypatch.setattr(_windows, "wait", wait)
     monkeypatch.setattr(_win32, "_NtQueryInformationFile", ask)
     return held
 
@@ -1725,6 +1799,32 @@ def test_two_names_of_one_file_asked_at_the_same_time_are_no_use_of_it(tmp_path,
     held = ask_two_together(monkeypatch)
     assert not platform.holds_loaded_file(dll.parent)
     assert len(held) == 2
+
+
+def test_no_file_is_asked_about_after_a_loaded_one_and_at_most_8_are_queued(monkeypatch):
+    taken, release = [], threading.Event()
+    real_wait = _windows.wait
+
+    def files():
+        for number in range(40):
+            taken.append(number)
+            yield str(number)
+
+    def users_of(file):
+        if file == "0":  # the loaded one
+            return (0,)
+        release.wait()
+        return ()
+
+    def wait(*args, **kwargs):
+        done = real_wait(*args, **kwargs)  # the first time, only "0" can be done
+        release.set()
+        return done
+
+    monkeypatch.setattr(_windows, "_users_of", users_of)
+    monkeypatch.setattr(_windows, "wait", wait)
+    assert _windows._any_has_users(files())
+    assert len(taken) == 8
 
 
 def test_a_dll_that_this_process_has_loaded_is_found(tmp_path):

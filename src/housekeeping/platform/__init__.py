@@ -27,8 +27,9 @@ same for the names in a directory.
 used_paths(): the paths that processes of this user use, without the directories above them.
 Raises InUseUnknown. A process that hides what it uses is logged.
 holds_loaded_file(path): whether a process runs a program or uses a DLL that is a file at or below
-the path. A link is not followed. Raises OSError when that cannot be known. Always False on POSIX,
-where used_paths reports such files, and on a network share, where move refuses them.
+the path. A link is not followed. Raises OSError when that cannot be known, and InUse when the path
+changes while it looks. Always False on POSIX, where used_paths reports such files, and on a network
+share, where move refuses them.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
