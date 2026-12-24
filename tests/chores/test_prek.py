@@ -799,7 +799,8 @@ def test_prek_environment_in_an_archive_keeps_the_archives_that_it_links_to(
 
 def test_prek_link_to_an_environment_is_a_pointer_and_no_environment(home, tmp_path, now):
     root = tmp_path / "prek"
-    environment = make_environment(uv_dir(root), tmp_path, "env", bucket="archive-v0")
+    environment = archive(root, "env", now)
+    (environment / "CACHEDIR.TAG").touch()  # unfinished: it holds no link that names itself
     stamp(environment, now - 30 * DAY)
     orphan = archive(root, "a3", now)
     bucket = uv_dir(root) / "environments-v2"
