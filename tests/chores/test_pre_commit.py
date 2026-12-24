@@ -5,7 +5,16 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import WINDOWS, dll_in, hold_lock, loading, run_chore, simulate_now, stamp
+from conftest import (
+    WINDOWS,
+    dll_in,
+    fake_tool,
+    hold_lock,
+    loading,
+    run_chore,
+    simulate_now,
+    stamp,
+)
 from hookfixtures import (
     make_hook_repo,
     make_project,
@@ -93,7 +102,6 @@ def pre_commit(env, cwd, *args):
 
 
 @pytest.mark.precommit
-@pytest.mark.posix
 def test_pre_commit_repo_reaped_with_db_rows(home, tmp_path, project, now):
     env, work = project
     root = Path(env["PRE_COMMIT_HOME"])
@@ -114,7 +122,6 @@ def test_pre_commit_repo_reaped_with_db_rows(home, tmp_path, project, now):
 
 
 @pytest.mark.precommit
-@pytest.mark.posix
 def test_pre_commit_lock_kind(home, tmp_path, project):
     """pre-commit waits on a held flock of `<cache>/.lock`, so the chore takes the same kind.
 
@@ -133,7 +140,6 @@ def test_pre_commit_lock_kind(home, tmp_path, project):
 
 
 @pytest.mark.precommit
-@pytest.mark.posix
 def test_pre_commit_rows_deleted_through_symlinked_home(home, tmp_path, now):
     """pre-commit stores real paths. The chore reaches the cache through a symlink."""
     real = tmp_path / "real-home"
@@ -156,7 +162,6 @@ def test_pre_commit_rows_deleted_through_symlinked_home(home, tmp_path, now):
 
 
 @pytest.mark.precommit
-@pytest.mark.posix
 def test_pre_commit_dry_run_changes_nothing(home, tmp_path, project, now):
     """No file below the cache, the fake home or the tool directories changes in a dry run.
 
@@ -171,8 +176,8 @@ def test_pre_commit_dry_run_changes_nothing(home, tmp_path, project, now):
     assert cloned
     seed_state(home, "pre-commit", cloned, now - 30 * DAY)
     watched = (home, root, tmp_path / "xdg-cache", tmp_path / "xdg-data", tmp_path / "xdg-config")
+    db_before = (root / "db.db").read_bytes()  # first: a read can move the atime of the snapshot
     before = without(home, snapshot(*watched), ".config", ".local")
-    db_before = (root / "db.db").read_bytes()
     result = chore(home, now + 3 * DAY, root=root, env={"HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr
     assert result.stderr.count("would delete") >= 2, result.stderr
@@ -538,20 +543,14 @@ def test_symlink_unit_is_never_followed(home, tmp_path, now):
         assert result.stderr.count(f"{root / name} is a symlink") == 1, result.stderr
 
 
-@pytest.mark.posix
 def test_the_chore_never_runs_pre_commit(home, tmp_path, now):
     """A `pre-commit` on PATH that records a call would show it."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    marker = tmp_path / "called"
-    script = bin_dir / "pre-commit"
-    script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
-    script.chmod(0o755)
+    fake = fake_tool(tmp_path / "bin" / "pre-commit", {})
     root = tmp_path / "pre-commit"
     folder = unit(root)
     make_db(root, ("repo", "ref", str(folder)))
     result = nights(
-        home, now, root=root, env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+        home, now, root=root, env={"PATH": f"{fake.path.parent}{os.pathsep}{os.environ['PATH']}"}
     )
     assert result.returncode == 0, result.stderr
-    assert not marker.exists() and not folder.exists()
+    assert fake.calls == [] and not folder.exists()

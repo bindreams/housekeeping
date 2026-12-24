@@ -5,12 +5,20 @@ import os
 import re
 import shutil
 import subprocess
-import textwrap
 import time
 from dataclasses import replace
 
 import pytest
-from conftest import CHORES, home_env, run_chore, simulate_now, stamp
+from conftest import (
+    CHORES,
+    SYSTEM_PATH,
+    Answer,
+    fake_tool,
+    home_env,
+    run_chore,
+    simulate_now,
+    stamp,
+)
 from hookfixtures import put, snapshot, without
 
 from housekeeping import config as housekeeping_config
@@ -77,32 +85,17 @@ def toolchain(root, name, *, hash=True, manifest=True):
     return path
 
 
-def fake_rustup(tmp_path, stdout="", stderr="", code=0):
-    """A script that records its arguments in `rustup-args` and `$RUSTUP_HOME` in `rustup-home`."""
-    (tmp_path / "rustup-out").write_text(stdout)
-    (tmp_path / "rustup-err").write_text(stderr)
-    script = tmp_path / "bin" / "rustup"
-    script.parent.mkdir(exist_ok=True)
-    script.write_text(
-        textwrap.dedent(f"""\
-        #!/bin/sh
-        printf '%s\\n' "$*" >> '{tmp_path}/rustup-args'
-        printf '%s\\n' "$RUSTUP_HOME" >> '{tmp_path}/rustup-home'
-        cat '{tmp_path}/rustup-out'
-        cat '{tmp_path}/rustup-err' >&2
-        exit {code}
-        """)
-    )
-    script.chmod(0o755)
-    return script
+def rustup_answering(tmp_path, answer):
+    """A rustup whose `default` command gives `answer`."""
+    return fake_tool(tmp_path / "bin" / "rustup", {("default",): answer})
 
 
 def with_default(tmp_path, name=DEFAULT):
-    return fake_rustup(tmp_path, stdout=f"{name} (default)\n")
+    return rustup_answering(tmp_path, Answer(f"{name} (default)\n"))
 
 
 def without_default(tmp_path):
-    return fake_rustup(tmp_path, stderr=NO_DEFAULT + "\n", code=1)
+    return rustup_answering(tmp_path, Answer(stderr=NO_DEFAULT + "\n", code=1))
 
 
 def chore(home, at, exe, root=None, env=None):
@@ -121,11 +114,6 @@ def nights(home, now, exe, root=None, env=None):
     return chore(home, now + 3 * DAY, exe, root, env)
 
 
-def calls(tmp_path):
-    path = tmp_path / "rustup-args"
-    return path.read_text().splitlines() if path.exists() else []
-
-
 def names(root):
     return sorted(p.name for p in (root / "toolchains").iterdir())
 
@@ -137,7 +125,6 @@ def hashes(root):
 # Fake rustup -----
 
 
-@pytest.mark.posix
 def test_rustup_default_and_links_kept(home, tmp_path, root, now):
     toolchain(root, DEFAULT)
     toolchain(root, OLD)
@@ -145,18 +132,17 @@ def test_rustup_default_and_links_kept(home, tmp_path, root, now):
     link = root / "toolchains" / OTHER
     link.symlink_to(target)
     esp = toolchain(root, "esp")
-    exe = with_default(tmp_path)
-    result = nights(home, now, exe, root)
+    fake = with_default(tmp_path)
+    result = nights(home, now, fake.path, root)
     assert result.returncode == 0, result.stderr
     assert names(root) == sorted([DEFAULT, OTHER, "esp"])
     assert hashes(root) == sorted([DEFAULT, "esp"])
     assert (target / "lib" / "file").exists() and esp.exists()
     assert result.stderr.count(f"{link} is a symlink") == 1
-    assert set(calls(tmp_path)) == {"default"}
-    assert set((tmp_path / "rustup-home").read_text().splitlines()) == {str(root)}
+    assert {call.args for call in fake.calls} == {("default",)}
+    assert {call.env["RUSTUP_HOME"] for call in fake.calls} == {str(root)}
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize(
     "name",
     [
@@ -184,13 +170,12 @@ def test_rustup_default_and_links_kept(home, tmp_path, root, now):
 def test_rustup_custom_toolchain_kept(home, tmp_path, root, now, name):
     custom = toolchain(root, name, manifest=manifest_text(HOST))
     toolchain(root, OLD)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert custom.exists() and (root / "update-hashes" / name).exists()
     assert names(root) == sorted([name])
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("name", [DEFAULT, f"beta-{HOST}", OTHER, f"1.80-{HOST}", OLD,
                                   "stable-x86_64-unknown-linux-gnu", "stable-x86_64-pc-windows-gnullvm",
                                   "stable-x86_64-pc-windows-msvc", "stable-wasm32-wasip1",
@@ -199,12 +184,11 @@ def test_rustup_custom_toolchain_kept(home, tmp_path, root, now, name):
                                   "stable-x86_64-unknown-redox", "nightly-2025-01-01-riscv64gc-unknown-linux-musl"])  # fmt: skip
 def test_rustup_dist_names_are_units(home, tmp_path, root, now, name):
     toolchain(root, name)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert names(root) == [] and hashes(root) == []
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize(
     "name",
     [
@@ -215,30 +199,28 @@ def test_rustup_dist_names_are_units(home, tmp_path, root, now, name):
 )
 def test_rustup_target_that_the_manifest_lists_is_a_unit(home, tmp_path, root, now, name):
     toolchain(root, name)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert names(root) == [] and hashes(root) == []
 
 
-@pytest.mark.posix
+@pytest.mark.posix  # Windows refuses `*` in a name
 def test_rustup_wildcard_target_kept(home, tmp_path, root, now):
     """`*` is the target of a package for every host. It is no target of a toolchain."""
     unit = toolchain(root, "stable-*", manifest=manifest_text("*"))
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert unit.exists() and hashes(root) == ["stable-*"]
 
 
-@pytest.mark.posix
 def test_rustup_target_listed_for_another_package_kept(home, tmp_path, root, now):
     text = manifest_text(HOST).replace("pkg.rust.", "pkg.rust-std.")
     unit = toolchain(root, OLD, manifest=text)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert unit.exists() and hashes(root) == [OLD]
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize(
     "text",
     [
@@ -263,32 +245,29 @@ def test_rustup_target_listed_for_another_package_kept(home, tmp_path, root, now
 )  # fmt: skip
 def test_rustup_unreadable_or_unconvincing_manifest_kept(home, tmp_path, root, now, text):
     unit = toolchain(root, OLD, manifest=text)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert unit.exists() and hashes(root) == [OLD]
 
 
-@pytest.mark.posix
 def test_rustup_manifest_read_keeps_its_atime(home, tmp_path, root, now):
     unit = toolchain(root, DEFAULT)
     manifest = unit / "lib" / "rustlib" / MANIFEST
     stamp(manifest, now - 100 * DAY)
     before = os.stat(manifest).st_atime_ns
-    result = nights(home, now, with_default(tmp_path), root)
+    result = nights(home, now, with_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert unit.exists() and os.stat(manifest).st_atime_ns == before
 
 
-@pytest.mark.posix
 def test_rustup_dist_name_without_manifest_kept(home, tmp_path, root, now):
     """rustup writes the manifest for each toolchain that it installs. A copy has none."""
     copy = toolchain(root, OLD, manifest=False)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert copy.exists() and hashes(root) == [OLD]
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("kind", ["symlink", "directory", "dangling symlink"])
 def test_rustup_manifest_that_is_not_a_regular_file_kept(home, tmp_path, root, now, kind):
     unit = toolchain(root, OLD, manifest=False)
@@ -300,12 +279,11 @@ def test_rustup_manifest_that_is_not_a_regular_file_kept(home, tmp_path, root, n
         manifest.symlink_to(put(tmp_path, "elsewhere", MANIFEST))
     else:
         manifest.symlink_to(tmp_path / "gone")
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert unit.exists() and hashes(root) == [OLD]
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("link", ["lib", "rustlib"])
 def test_rustup_manifest_behind_a_symlinked_directory_kept(home, tmp_path, root, now, link):
     unit = toolchain(root, OLD, manifest=False)
@@ -316,12 +294,11 @@ def test_rustup_manifest_behind_a_symlinked_directory_kept(home, tmp_path, root,
     else:
         (unit / "lib").mkdir()
         (unit / "lib" / "rustlib").symlink_to(real / "lib" / "rustlib")
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert unit.exists() and (real / "lib" / "rustlib" / MANIFEST).exists()
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize(
     ("stdout", "stderr", "code"),
     [
@@ -337,7 +314,7 @@ def test_rustup_manifest_behind_a_symlinked_directory_kept(home, tmp_path, root,
 def test_rustup_unreadable_default_deletes_nothing(home, tmp_path, root, now, stdout, stderr, code):
     toolchain(root, DEFAULT)
     toolchain(root, OLD)
-    exe = fake_rustup(tmp_path, stdout, stderr, code)
+    exe = rustup_answering(tmp_path, Answer(stdout, stderr, code)).path
     for at in (now, now + 3 * DAY, now + 6 * DAY):
         assert chore(home, at, exe, root).returncode == 1
     assert names(root) == sorted([DEFAULT, OLD]) and hashes(root) == sorted([DEFAULT, OLD])
@@ -350,20 +327,18 @@ def test_rustup_missing_tool_deletes_nothing(home, tmp_path, root, now):
     assert names(root) == [OLD]
 
 
-@pytest.mark.posix
 def test_rustup_no_default_configured_is_not_an_error(home, tmp_path, root, now):
     toolchain(root, DEFAULT)
     toolchain(root, OLD)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert names(root) == [] and hashes(root) == []
 
 
-@pytest.mark.posix
 def test_rustup_idle_toolchain_removed(home, tmp_path, root, now):
     old = toolchain(root, OLD)
     used = toolchain(root, OTHER)
-    exe = without_default(tmp_path)
+    exe = without_default(tmp_path).path
     first = chore(home, now, exe, root)
     assert first.returncode == 0, first.stderr
     assert old.exists() and used.exists()
@@ -375,26 +350,24 @@ def test_rustup_idle_toolchain_removed(home, tmp_path, root, now):
     assert (root / "toolchains").is_dir() and (root / "update-hashes").is_dir()
 
 
-@pytest.mark.posix
 def test_rustup_no_candidate_runs_no_rustup(home, tmp_path, root, now):
     toolchain(root, "esp")
     link = root / "toolchains" / DEFAULT
     link.symlink_to(tmp_path)
-    result = nights(home, now, with_default(tmp_path), root)
+    fake = with_default(tmp_path)
+    result = nights(home, now, fake.path, root)
     assert result.returncode == 0, result.stderr
-    assert calls(tmp_path) == []
+    assert fake.calls == []
 
 
-@pytest.mark.posix
 def test_rustup_missing_root_or_toolchains_is_no_error(home, tmp_path, root, now):
-    exe = with_default(tmp_path)
-    assert nights(home, now, exe, root).returncode == 0
+    fake = with_default(tmp_path)
+    assert nights(home, now, fake.path, root).returncode == 0
     root.mkdir()
-    assert nights(home, now, exe, root).returncode == 0
-    assert calls(tmp_path) == [] and list(root.iterdir()) == []
+    assert nights(home, now, fake.path, root).returncode == 0
+    assert fake.calls == [] and list(root.iterdir()) == []
 
 
-@pytest.mark.posix
 def test_rustup_symlinked_root_is_followed(home, tmp_path, root, now):
     real = tmp_path / "real"
     toolchain(real, OLD)
@@ -402,18 +375,17 @@ def test_rustup_symlinked_root_is_followed(home, tmp_path, root, now):
     linked = real / "toolchains" / f"nightly-2025-02-02-{HOST}"
     linked.symlink_to(tmp_path)
     root.symlink_to(real)
-    exe = with_default(tmp_path, OTHER)
-    result = nights(home, now, exe, root)
+    fake = with_default(tmp_path, OTHER)
+    result = nights(home, now, fake.path, root)
     assert result.returncode == 0, result.stderr
     assert not (real / "toolchains" / OLD).exists() and not (real / "update-hashes" / OLD).exists()
     assert (real / "toolchains" / OTHER).exists()  # the default toolchain stays
     assert f"{root} resolves to {real}" in result.stderr
     assert result.stderr.count("is a symlink, so") == 1  # a symlink below the root
     assert result.stderr.count(f"{linked} is a symlink") == 1
-    assert set((tmp_path / "rustup-home").read_text().splitlines()) == {str(real)}
+    assert {call.env["RUSTUP_HOME"] for call in fake.calls} == {str(real)}
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("what", ["toolchains", "update-hashes"])
 def test_rustup_symlinked_directory_skipped_and_warned_once(home, tmp_path, root, now, what):
     real = tmp_path / "real"
@@ -425,40 +397,38 @@ def test_rustup_symlinked_directory_skipped_and_warned_once(home, tmp_path, root
         toolchain(root, OLD, hash=False)
     else:
         put(root, "update-hashes", OLD)
-    result = nights(home, now, without_default(tmp_path), root)
+    result = nights(home, now, without_default(tmp_path).path, root)
     assert result.returncode == 0, result.stderr
     assert (real / "toolchains" / OLD).exists() and (real / "update-hashes" / OLD).exists()
     assert (root / "toolchains" / OLD).exists()
     assert result.stderr.count(f"{link} is a symlink") == 1
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("source", ["key", "env", "default"])
 def test_rustup_root_from_key_env_or_home(home, tmp_path, now, source):
     key, env, default = tmp_path / "key", tmp_path / "env", home / ".rustup"
     stale = {name: toolchain(path, OLD) for name, path in
              {"key": key, "env": env, "default": default}.items()}  # fmt: skip
-    exe = without_default(tmp_path)
+    fake = without_default(tmp_path)
     kwargs = {
         "key": {"root": key, "env": {"RUSTUP_HOME": str(env)}},
         "env": {"env": {"RUSTUP_HOME": str(env)}},
         "default": {"env": {"RUSTUP_HOME": ""}},  # an empty variable counts as unset
     }[source]
-    result = nights(home, now, exe, **kwargs)
+    result = nights(home, now, fake.path, **kwargs)
     assert result.returncode == 0, result.stderr
     assert {name: path.exists() for name, path in stale.items()} == {
         name: name != source for name in stale
     }
-    assert set((tmp_path / "rustup-home").read_text().splitlines()) == {
+    assert {call.env["RUSTUP_HOME"] for call in fake.calls} == {
         str({"key": key, "env": env, "default": default}[source])
     }
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("env", [{"RUSTUP_HOME": "relative"}, {"RUSTUP_HOME": "~/x"}])
 def test_rustup_relative_root_is_an_error(home, tmp_path, now, env):
-    assert chore(home, now, without_default(tmp_path), env=env).returncode == 1
-    assert chore(home, now, without_default(tmp_path), root="relative").returncode == 1
+    assert chore(home, now, without_default(tmp_path).path, env=env).returncode == 1
+    assert chore(home, now, without_default(tmp_path).path, root="relative").returncode == 1
 
 
 # In-process: the callback -----
@@ -527,7 +497,7 @@ def real_env(home, tmp_path, root):
         **home_env(home),
         "RUSTUP_HOME": str(root),
         "CARGO_HOME": str(tmp_path / "cargo-home"),
-        "PATH": "/usr/bin:/bin",
+        "PATH": SYSTEM_PATH,
     }
 
 
@@ -540,7 +510,6 @@ def set_default(root, name):
 
 
 @pytest.mark.rustup
-@pytest.mark.posix
 def test_rustup_default_real(home, tmp_path, root, now):
     """The chore reads the real output of `rustup default`, with a default and without one."""
     exe = real_rustup()
@@ -567,7 +536,6 @@ def test_rustup_default_real(home, tmp_path, root, now):
 
 
 @pytest.mark.rustup
-@pytest.mark.posix
 def test_rustup_dry_run_changes_nothing(home, tmp_path, root, now):
     """The real rustup runs in the dry run. The snapshot comes before any chore run."""
     exe = real_rustup()
@@ -670,24 +638,24 @@ def test_rustup_is_dist_without_the_manifest_path_is_a_plain_false(
     assert ctx.errors == []
 
 
-@pytest.mark.posix
+@pytest.mark.posix  # no search permission
 def test_rustup_unsearchable_root_is_reported_not_a_traceback(home, tmp_path, root, now):
     toolchain(root, OLD)
     root.chmod(0o600)
     try:
-        result = chore(home, now, with_default(tmp_path), root)
+        result = chore(home, now, with_default(tmp_path).path, root)
     finally:
         root.chmod(0o700)
     assert result.returncode == 1
     assert "Traceback" not in result.stderr and "Permission denied" in result.stderr
 
 
-@pytest.mark.posix
+@pytest.mark.posix  # no search permission
 def test_rustup_unsearchable_toolchain_is_reported_and_kept(home, tmp_path, root, now):
     unit = toolchain(root, OLD)
     (unit / "lib").chmod(0)
     try:
-        result = nights_raw(home, now, without_default(tmp_path), root)
+        result = nights_raw(home, now, without_default(tmp_path).path, root)
     finally:
         (unit / "lib").chmod(0o700)
     assert result.returncode == 1

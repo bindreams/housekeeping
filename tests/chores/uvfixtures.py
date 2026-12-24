@@ -6,6 +6,9 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+# A line of `uv --version` that the chores accept, for the fake uv of a test.
+UV_VERSION = "uv 0.13.1 (abc123 2026-10-14 aarch64-apple-darwin)"
+
 METADATA = "Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
 WHEEL = "Wheel-Version: 1.0\nGenerator: t\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
 
@@ -90,4 +93,4 @@ def make_git_package(directory: Path, name: str, value: int = 1) -> str:
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(directory)]
     for command in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "init"]):
         subprocess.run([*git, *command], check=True, capture_output=True)
-    return f"{name} @ git+file://{directory}"
+    return f"{name} @ git+{directory.as_uri()}"

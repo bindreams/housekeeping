@@ -2,10 +2,12 @@
 
 import json
 import os
+import queue
 import select
 import signal
 import stat
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -93,7 +95,7 @@ repos:
         name: say
         entry: python -c 'import foo'
         language: python
-        additional_dependencies: ["{wheel}"]
+        additional_dependencies: ["{wheel.as_posix()}"]
         pass_filenames: false
         always_run: true
 """
@@ -109,6 +111,24 @@ def seed_state(home: Path, chore: str, units, at: float) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {"version": 1, "units": {str(unit): at for unit in units}, "extras": {}}
     path.write_text(json.dumps(state))
+
+
+def output_of(child: subprocess.Popen) -> queue.SimpleQueue:
+    """The stdout of `child` in chunks, then b"" at its end.
+
+    A thread reads the pipe, because `select` on Windows takes no pipe.
+    """
+    chunks = queue.SimpleQueue()
+
+    def read():
+        with child.stdout as pipe:
+            while chunk := pipe.read1(4096):
+                chunks.put(chunk)
+        chunks.put(b"")
+
+    # A daemon: a process that the tool leaves behind can hold the pipe open.
+    threading.Thread(target=read, daemon=True).start()
+    return chunks
 
 
 def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
@@ -128,26 +148,29 @@ def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        chunks = output_of(child)
         try:
-            fd = child.stdout.fileno()
             while message.encode() not in output:
-                ready, _, _ = select.select([fd], [], [], FAILURE_BOUND)
-                assert ready, f"no {message!r} in {FAILURE_BOUND} s: {output!r}"
-                chunk = os.read(fd, 4096)
+                try:
+                    chunk = chunks.get(timeout=FAILURE_BOUND)
+                except queue.Empty:
+                    raise AssertionError(
+                        f"no {message!r} in {FAILURE_BOUND} s: {output!r}"
+                    ) from None
                 assert chunk, f"the tool ended without {message!r}: {output!r}"
                 output += chunk
         except BaseException:
             child.kill()
             raise
     try:
-        rest, _ = child.communicate(timeout=FAILURE_BOUND)
-    except subprocess.TimeoutExpired:
+        while chunk := chunks.get(timeout=FAILURE_BOUND):
+            output += chunk
+        child.wait(timeout=FAILURE_BOUND)
+    except (queue.Empty, subprocess.TimeoutExpired):
         child.kill()
         raise
-    finally:
-        child.stdout.close()
-    assert child.returncode == 0, (output + rest).decode(errors="replace")
-    return (output + rest).decode(errors="replace")
+    assert child.returncode == 0, output.decode(errors="replace")
+    return output.decode(errors="replace")
 
 
 PAUSING_CONFIG = """\

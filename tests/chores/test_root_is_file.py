@@ -1,31 +1,21 @@
-import textwrap
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import pytest
-from conftest import run_chore, simulate_now
+from conftest import Answer, fake_tool, run_chore, simulate_now
+from uvfixtures import UV_VERSION
 
 pytest_plugins = ["dirplugin"]  # the fixtures home and now
 
 
-def fake_tool(tmp_path: Path, name: str, printed: Path) -> Path:
-    """A tool that prints `printed` for every command, except `--version`, which gives a uv version."""
-    script = tmp_path / "bin" / name
-    script.parent.mkdir(exist_ok=True)
-    script.write_text(
-        textwrap.dedent(f"""\
-        #!/bin/sh
-        if [ "$1" = "--version" ]; then echo 'uv 0.13.1 (abc123 2026-10-14 aarch64-apple-darwin)'; exit 0; fi
-        echo '{printed}'
-        """)
-    )
-    script.chmod(0o755)
-    return script
-
-
-def with_fakes_marked(names, faked):
-    """The names as parameters. Those in `faked` need `fake_tool`, a shell script."""
-    return [pytest.param(n, marks=[pytest.mark.posix] if n in faked else []) for n in names]
+def naming_tool(path, chore, root):
+    """The fake tool of a chore, which names `root` as the place of its cache."""
+    named = Answer(f"{root}\n")
+    if chore == "npm":
+        return fake_tool(path, {}, otherwise=named)  # its call names a random folder
+    if chore == "brew":
+        return fake_tool(path, {("--cache",): named})
+    answers = {("--version",): Answer(f"{UV_VERSION}\n"), ("cache", "dir"): named}
+    return fake_tool(path, answers)
 
 
 @dataclass(frozen=True)
@@ -73,9 +63,7 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize(
-    "name", with_fakes_marked(CASES, {name for name, case in CASES.items() if case.tool})
-)
+@pytest.mark.parametrize("name", CASES)
 def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
     """The chore reports the root and deletes nothing, as uv does."""
     case = CASES[name]
@@ -88,7 +76,10 @@ def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
 
     section = {key: fill(value) for key, value in case.key.items()}
     if case.tool is not None:
-        section["executable"] = str(fake_tool(tmp_path, case.chore, Path(fill(case.tool))))
+        named = fill(case.tool)
+        section["executable"] = str(
+            naming_tool(tmp_path / "bin" / case.chore, case.chore, named).path
+        )
     env = {key: fill(value) for key, value in case.env.items()}
     config = {"chores": {case.chore: section}}
     result = run_chore(case.chore, home, config, {**simulate_now(now), **env})

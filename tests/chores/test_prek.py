@@ -10,11 +10,13 @@ import pytest
 from conftest import (
     CHORES,
     answer_lookups,
+    fake_tool,
     hold_lock,
     names_that_say_little,
     run_chore,
     simulate_now,
     stamp,
+    unlistable,
 )
 from hookfixtures import (
     hook_started,
@@ -98,7 +100,6 @@ def project(home, tmp_path):
 
 
 @pytest.mark.prek
-@pytest.mark.posix
 def test_prek_cache_reaped_and_prek_recovers(home, tmp_path, project, now):
     env, work = project
     root = Path(env["PREK_HOME"])
@@ -131,23 +132,20 @@ def links_into_archives(root):
     for top, dirs, files in os.walk(root / "hooks", followlinks=False):
         for name in (*dirs, *files):
             path = Path(top, name)
-            if path.is_symlink() and "/cache/uv/archive-v" in os.readlink(path):
+            if path.is_symlink() and "/cache/uv/archive-v" in Path(os.readlink(path)).as_posix():
                 found.append(path)
     return found
 
 
 @pytest.mark.prek
-@pytest.mark.posix
 def test_prek_symlink_mode_hook_venv_keeps_its_archive(home, tmp_path, now):
     """With UV_LINK_MODE=symlink the hook venv links into its archive, so the archive stays."""
     env, work = python_project(home, tmp_path, "symlink")
     root = Path(env["PREK_HOME"])
     prek(env, work, "run", "--all-files")
     venv = hook_venv(root)
-    archives = {
-        Path(os.readlink(link)).relative_to(root / "cache" / "uv").parts[:2]
-        for link in links_into_archives(root)
-    }
+    cache = (root / "cache" / "uv").resolve()  # os.readlink on Windows gives a `\\?\` path
+    archives = {link.resolve().relative_to(cache).parts[:2] for link in links_into_archives(root)}
     assert archives, "uv made no symlink into an archive"
     archives = [root / "cache" / "uv" / Path(*parts) for parts in archives]
     assert chore(home, now, root=root).returncode == 0
@@ -163,7 +161,6 @@ def test_prek_symlink_mode_hook_venv_keeps_its_archive(home, tmp_path, now):
 
 
 @pytest.mark.prek
-@pytest.mark.posix
 def test_prek_default_link_mode_archive_goes_after_14_days(home, tmp_path, now):
     """Without symlinks, no venv points into an archive. The archive goes by its age."""
     env, work = python_project(home, tmp_path, None)
@@ -194,7 +191,6 @@ def pointer_files(root):
 
 
 @pytest.mark.prek
-@pytest.mark.posix
 @pytest.mark.parametrize("link_mode", [None, "symlink"], ids=["default", "symlink"])
 def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
     home, tmp_path, link_mode
@@ -217,7 +213,6 @@ def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
 
 
 @pytest.mark.prek
-@pytest.mark.posix
 def test_prek_pointer_keeps_its_archive_and_prek_recovers(home, tmp_path, now):
     """The pointer is in use, so the archive stays past 14 days. A new hook venv needs it."""
     env, work = python_project(home, tmp_path, None)
@@ -265,7 +260,7 @@ def test_prek_waits_while_the_chore_holds_the_cache_lock(home, tmp_path):
 
 
 @pytest.mark.prek
-@pytest.mark.posix
+@pytest.mark.posix  # paused_in_hook uses FIFOs and killpg
 def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
     """prek holds a shared flock on `<cache>/.lock` while it runs, and the chore's exclusive
     flock of the same file finds it busy."""
@@ -282,7 +277,6 @@ def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
 
 
 @pytest.mark.prek
-@pytest.mark.posix
 def test_prek_dry_run_changes_nothing(home, tmp_path, now):
     """No file below the cache, the fake home or the tool directories changes in a dry run.
 
@@ -303,7 +297,9 @@ def test_prek_dry_run_changes_nothing(home, tmp_path, now):
     result = chore(home, now + 20 * DAY, root=root, env={"HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr
     for part in ("hooks/python-", "cache/uv/archive-v0/", "cache/go/mod", "patches/p"):
-        assert f"would delete {root}/{part}" in result.stderr, result.stderr
+        assert f"would delete {root}{os.sep}{part.replace('/', os.sep)}" in result.stderr, (
+            result.stderr
+        )
     assert without(home, snapshot(*watched), ".config", ".local") == before
 
 
@@ -472,7 +468,6 @@ def test_symlinked_archive_bucket_skipped_and_warned_once(home, tmp_path, now):
     assert result.stderr.count(f"{uv_dir(root) / 'archive-v0'} is a symlink") == 1, result.stderr
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("scan", ["uv", "archive-v0", "wheels-v7"])
 def test_a_failing_uv_scan_is_one_error(home, tmp_path, now, scan):
     """The listing and the reference walk read the same directory. It is one error."""
@@ -480,11 +475,8 @@ def test_a_failing_uv_scan_is_one_error(home, tmp_path, now, scan):
     archive(root, "a1", now)
     directory = uv_dir(root) if scan == "uv" else uv_dir(root) / scan
     directory.mkdir(exist_ok=True)
-    directory.chmod(0o300)  # no read permission: the listing fails
-    try:
+    with unlistable(directory, 0o300):
         result = chore(home, now, root=root)
-    finally:
-        directory.chmod(0o755)
     assert result.returncode == 1
     assert "freed 0 bytes in 0 units, 1 errors" in result.stderr, result.stderr
 
@@ -536,23 +528,17 @@ def test_symlink_unit_is_removed_not_followed(home, tmp_path, now):
     assert target.exists()
 
 
-@pytest.mark.posix
 def test_the_chore_never_runs_prek(home, tmp_path, now):
     """A `prek` on PATH that records a call would show it."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    marker = tmp_path / "called"
-    script = bin_dir / "prek"
-    script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
-    script.chmod(0o755)
+    fake = fake_tool(tmp_path / "bin" / "prek", {})
     root = tmp_path / "prek"
     put(root, "repos", "x")
-    path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+    path = f"{fake.path.parent}{os.pathsep}{os.environ['PATH']}"
     first = chore(home, now, root=root, env={"PATH": path})
     assert first.returncode == 0, first.stderr
     result = chore(home, now + 3 * DAY, env={"PATH": path, "PREK_HOME": str(root)})
     assert result.returncode == 0, result.stderr
-    assert not marker.exists()
+    assert fake.calls == []
     assert not (root / "repos" / "x").exists()
 
 
@@ -733,8 +719,7 @@ def test_prek_link_by_a_name_that_says_little_keeps_every_archive(home, tmp_path
 def doubt_unreadable_directory(root, venv, tmp_path, now):
     hidden = venv / "lib" / "hidden"
     hidden.mkdir(parents=True)
-    hidden.chmod(0)
-    return lambda: hidden.chmod(0o755)
+    return hidden
 
 
 def doubt_directory_outside_hooks(root, venv, tmp_path, now):
@@ -773,15 +758,13 @@ def doubt_pointer_bucket_that_is_a_symlink(root, venv, tmp_path, now):
 def doubt_unreadable_pointer_directory(root, venv, tmp_path, now):
     hidden = put(uv_dir(root), "wheels-v7", "url", "h", "f").parent
     stamp(hidden.parent, now + 2 * DAY)
-    hidden.chmod(0)
-    return lambda: hidden.chmod(0o755)
+    return hidden
 
 
 def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
     hidden = put(uv_dir(root), "environments-v2", "g", "h", "f").parent
     stamp(hidden.parent, now + 2 * DAY)
-    hidden.chmod(0)
-    return lambda: hidden.chmod(0o755)
+    return hidden
 
 
 DOUBTS = [
@@ -803,12 +786,8 @@ def test_prek_doubt_keeps_every_archive_and_warns_once(home, tmp_path, now, doub
     venv = venv_in(root)
     link(venv, "lib/abs", held / "data")
     use(venv, now + 2 * DAY)
-    undo = doubt(root, venv, tmp_path, now)
-    try:
-        result = nights(home, now, root=root)
-    finally:
-        if undo:
-            undo()
+    doubt(root, venv, tmp_path, now)
+    result = nights(home, now, root=root)
     assert result.returncode == 0, result.stderr
     assert held.exists() and orphan.exists()
     assert result.stderr.count(REFERENCES) == 1, result.stderr
@@ -821,7 +800,6 @@ READ_ERRORS = [
 ]
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("doubt", READ_ERRORS, ids=lambda f: f.__name__.removeprefix("doubt_"))
 def test_prek_read_error_in_the_walk_is_one_error_and_keeps_every_archive(
     home, tmp_path, now, doubt
@@ -832,13 +810,9 @@ def test_prek_read_error_in_the_walk_is_one_error_and_keeps_every_archive(
     venv = venv_in(root)
     link(venv, "lib/abs", held / "data")
     use(venv, now + 2 * DAY)
-    undo = doubt(root, venv, tmp_path, now)
-    try:
+    with unlistable(doubt(root, venv, tmp_path, now)):
         chore(home, now, root=root)
         result = chore(home, now + 3 * DAY, root=root)
-    finally:
-        if undo:
-            undo()
     assert result.returncode == 1, result.stderr
     assert held.exists() and orphan.exists()
     assert result.stderr.count(REFERENCES) == 1, result.stderr

@@ -1,5 +1,6 @@
 import errno
 import io
+import json
 import os
 import shutil
 import signal
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import zipfile
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import astuple, dataclass, field
 from pathlib import Path
 
 import pytest
@@ -41,6 +43,8 @@ _PREFIXES = (
     "CARGO_", "HF_", "DOCKER_", "PRE_COMMIT", "PREK_", "GIT_", "HOUSEKEEPING_", "NODE_", "FNM_",
 )  # fmt: skip
 _NAMES = ("VIRTUAL_ENV", "CONDA_PREFIX", "RUSTC_BOOTSTRAP")
+# A PATH with the system's own programs only, so without the rustup proxies in ~/.cargo/bin.
+SYSTEM_PATH = str(Path(os.environ["SYSTEMROOT"], "System32")) if WINDOWS else "/usr/bin:/bin"
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +61,11 @@ def isolated_env(tmp_path, monkeypatch):
 
 
 def home_env(home):
-    """The variables that lead a process to `home` and to the caches in it, not to the real ones."""
+    """The variables that lead a process to `home` and to the caches in it, not to the real ones.
+
+    On Windows they also hold SYSTEMROOT, without which Python does not start, and PATHEXT,
+    without which pre-commit and prek find no git.
+    """
     if not WINDOWS:
         return {"HOME": str(home)}
     local = str(home / "AppData" / "Local")
@@ -67,6 +75,8 @@ def home_env(home):
         "APPDATA": str(home / "AppData" / "Roaming"),
         "LOCALAPPDATA": local,
         "WIN_PD_OVERRIDE_LOCAL_APPDATA": local,  # platformdirs asks the system for the folder
+        "SYSTEMROOT": os.environ["SYSTEMROOT"],
+        "PATHEXT": os.environ["PATHEXT"],
     }
 
 
@@ -129,10 +139,10 @@ def set_times(path, *times, **ns):
 
 @contextmanager
 def unlistable(path, mode=0):
-    """Make a read of the directory `path` raise PermissionError, until the block ends.
+    """Make a read of `path` raise PermissionError, until the block ends.
 
     POSIX gives it `mode`. Windows holds a handle that shares nothing: lstat still works, a
-    listing, a rename and a delete do not.
+    read, a listing, a rename and a delete do not.
     """
     if WINDOWS:
         list_directory = 0x1
@@ -230,6 +240,68 @@ def _launcher():
     [wheel] = Path(ensurepip.__file__).parent.glob("_bundled/pip-*.whl")
     with zipfile.ZipFile(wheel) as pip:
         return pip.read("pip/_vendor/distlib/t64.exe")
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What a fake tool prints, as UTF-8 and with no newline added, and its exit code."""
+
+    stdout: str = ""
+    stderr: str = ""
+    code: int = 0
+
+
+@dataclass(frozen=True)
+class Call:
+    """One call of a fake tool. On Windows, the names in `env` are in upper case."""
+
+    args: tuple[str, ...]
+    env: dict[str, str] = field(repr=False)  # a failed assertion must not print the environment
+
+
+@dataclass(frozen=True)
+class FakeTool:
+    path: Path  # the executable
+    _record: Path
+
+    @property
+    def calls(self) -> list[Call]:
+        """The calls so far, in order."""
+        if not self._record.exists():
+            return []
+        with self._record.open(encoding="utf-8") as lines:
+            return [Call(tuple(args), env) for args, env in map(json.loads, lines)]
+
+
+_FAKE_TOOL = """\
+import json, os, sys
+args = tuple(sys.argv[1:])
+with open({record!a}, "a", encoding="utf-8") as record:
+    record.write(json.dumps([args, dict(os.environ)]) + "\\n")
+answer = {answers!a}.get(args, {otherwise!a})
+if answer is None:
+    sys.stderr.write(f"fake tool: no answer for the arguments {{args}}\\n")
+    sys.exit(97)
+sys.stdout.buffer.write(answer[0].encode())
+sys.stderr.buffer.write(answer[1].encode())
+sys.exit(answer[2])
+"""
+
+
+def fake_tool(path, answers, *, otherwise=None) -> FakeTool:
+    """A program that answers each call by its arguments, from `answers`, and records it.
+
+    A call that `answers` does not hold gets `otherwise`. Without that, it exits 97 and names its
+    arguments.
+    """
+    record = path.with_name(f"{path.name}.calls")
+    record.unlink(missing_ok=True)
+    source = _FAKE_TOOL.format(
+        record=str(record),
+        answers={args: astuple(answer) for args, answer in answers.items()},
+        otherwise=otherwise and astuple(otherwise),
+    )
+    return FakeTool(program(path, source), record)
 
 
 def before(monkeypatch, owner, name, act, when=lambda *args: True):
@@ -523,8 +595,6 @@ def run_chore(name, home, config=None, env=None):
         with target.open("w") as out:
             YAML().dump(config, out)
     child_env = {**home_env(home), "PATH": os.environ["PATH"], **(env or {})}
-    if WINDOWS:
-        child_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Python does not start without it
     return subprocess.run(
         [sys.executable, str(CHORES / f"{name}.py")],
         env=child_env,

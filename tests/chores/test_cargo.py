@@ -1,13 +1,12 @@
 import importlib.util
 import os
 import subprocess
-import textwrap
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import CHORES, home_env, run_chore, simulate_now
+from conftest import CHORES, SYSTEM_PATH, Answer, fake_tool, home_env, run_chore, simulate_now
 from hookfixtures import put, snapshot, without
 
 from housekeeping.errors import Errors
@@ -16,7 +15,9 @@ from housekeeping.inuse import InUseUnknown
 # Read at import: the autouse fixture drops every HOUSEKEEPING_ variable before a test runs.
 TEST_CARGO = os.environ.get("HOUSEKEEPING_TEST_CARGO")
 STATE = (".global-cache", ".package-cache", ".package-cache-mutate")  # cargo creates them
-ARGS = ["-Zgc", "clean", "gc", "--max-download-age=2days"]
+ARGS = ("-Zgc", "clean", "gc", "--max-download-age=2days")
+DRY_ARGS = (*ARGS, "--dry-run")
+SILENT = Answer()
 
 
 @pytest.fixture
@@ -38,21 +39,9 @@ def seed(cargo_home, *, without=None):
     return cargo_home
 
 
-def fake_cargo(tmp_path, code=0, stderr=""):
-    """A script that records its arguments and RUSTC_BOOTSTRAP in `cargo-args` and `cargo-env`."""
-    script = tmp_path / "bin" / "cargo"
-    script.parent.mkdir(exist_ok=True)
-    script.write_text(
-        textwrap.dedent(f"""\
-        #!/bin/sh
-        printf '%s\\n' "$@" >> '{tmp_path}/cargo-args'
-        printf '%s\\n' "$RUSTC_BOOTSTRAP" >> '{tmp_path}/cargo-env'
-        echo '{stderr}' >&2
-        exit {code}
-        """)
-    )
-    script.chmod(0o755)
-    return script
+def cargo_answering(tmp_path, answer=SILENT):
+    """A cargo that answers its clean command, dry or not, with `answer`."""
+    return fake_tool(tmp_path / "bin" / "cargo", {ARGS: answer, DRY_ARGS: answer})
 
 
 def chore(home, at, *, exe, env=None):
@@ -62,104 +51,96 @@ def chore(home, at, *, exe, env=None):
     )
 
 
-def calls(tmp_path):
-    path = tmp_path / "cargo-args"
-    return path.read_text().splitlines() if path.exists() else []
-
-
-@pytest.mark.posix
 @pytest.mark.parametrize("dry", [False, True])
 def test_cargo_command_and_dry_run(home, tmp_path, now, dry):
     cargo_home = seed(tmp_path / "cargo-home")
-    exe = fake_cargo(tmp_path, stderr="Removed 3 files")
+    fake = cargo_answering(tmp_path, Answer(stderr="Removed 3 files\n"))
     env = {"CARGO_HOME": str(cargo_home), **({"HOUSEKEEPING_DRY_RUN": "1"} if dry else {})}
-    result = chore(home, now, exe=exe, env=env)
+    result = chore(home, now, exe=fake.path, env=env)
     assert result.returncode == 0, result.stderr
-    assert calls(tmp_path) == ARGS + (["--dry-run"] if dry else [])
-    assert (tmp_path / "cargo-env").read_text() == "1\n"
+    assert [call.args for call in fake.calls] == [DRY_ARGS if dry else ARGS]
+    assert [call.env["RUSTC_BOOTSTRAP"] for call in fake.calls] == ["1"]
     assert "Removed 3 files" in result.stderr
 
 
-@pytest.mark.posix
 def test_cargo_default_home_is_dot_cargo(home, tmp_path, now):
     seed(home / ".cargo")
-    result = chore(home, now, exe=fake_cargo(tmp_path))
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path)
     assert result.returncode == 0, result.stderr
-    assert calls(tmp_path) == ARGS
+    assert [call.args for call in fake.calls] == [ARGS]
 
 
-@pytest.mark.posix
 def test_cargo_empty_cargo_home_counts_as_unset(home, tmp_path, now):
     seed(home / ".cargo")
-    result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": ""})
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env={"CARGO_HOME": ""})
     assert result.returncode == 0, result.stderr
-    assert calls(tmp_path) == ARGS
+    assert [call.args for call in fake.calls] == [ARGS]
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("where", ["env", "default"])
 def test_cargo_missing_home_does_nothing(home, tmp_path, now, where):
     missing = tmp_path / "nope" if where == "env" else home / ".cargo"
     env = {"CARGO_HOME": str(missing)} if where == "env" else None
-    result = chore(home, now, exe=fake_cargo(tmp_path), env=env)
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env=env)
     assert result.returncode == 0, result.stderr
     assert f"not present: {missing}" in result.stderr
-    assert calls(tmp_path) == []
+    assert fake.calls == []
     assert not missing.exists()
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("missing", STATE)
 def test_cargo_dry_run_without_cargo_state_does_nothing(home, tmp_path, now, missing):
     """cargo makes a missing database or lock file also in a dry run, so the chore waits for it."""
     cargo_home = seed(tmp_path / "cargo-home", without=missing)
-    exe = fake_cargo(tmp_path)
+    fake = cargo_answering(tmp_path)
     env = {"CARGO_HOME": str(cargo_home), "HOUSEKEEPING_DRY_RUN": "1"}
-    result = chore(home, now, exe=exe, env=env)
+    result = chore(home, now, exe=fake.path, env=env)
     assert result.returncode == 0, result.stderr
     assert f"not present: {cargo_home / missing}" in result.stderr
-    assert calls(tmp_path) == []
+    assert fake.calls == []
     assert not (cargo_home / missing).exists()
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("missing", [*((name,) for name in STATE), STATE])
 def test_cargo_real_run_without_cargo_state_runs_cargo(home, tmp_path, now, missing):
     """A real run needs no state files: cargo makes its own."""
     cargo_home = seed(tmp_path / "cargo-home")
     for name in missing:
         (cargo_home / name).unlink()
-    result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": str(cargo_home)})
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env={"CARGO_HOME": str(cargo_home)})
     assert result.returncode == 0, result.stderr
-    assert calls(tmp_path) == ARGS
+    assert [call.args for call in fake.calls] == [ARGS]
     assert "not present" not in result.stderr
 
 
-@pytest.mark.posix
 def test_cargo_dangling_home_symlink_is_not_present(home, tmp_path, now):
     link = tmp_path / "link"
     link.symlink_to(tmp_path / "gone")
-    result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": str(link)})
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env={"CARGO_HOME": str(link)})
     assert result.returncode == 0, result.stderr
     assert f"not present: {tmp_path / 'gone'}" in result.stderr
-    assert calls(tmp_path) == []
+    assert fake.calls == []
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("dry", [False, True], ids=["real", "dry"])
 def test_cargo_symlinked_home_is_followed(home, tmp_path, now, dry):
     real = seed(tmp_path / "real-cargo-home")
     link = tmp_path / "link"
     link.symlink_to(real)
     env = {"CARGO_HOME": str(link), **({"HOUSEKEEPING_DRY_RUN": "1"} if dry else {})}
-    result = chore(home, now, exe=fake_cargo(tmp_path), env=env)
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env=env)
     assert result.returncode == 0, result.stderr
-    assert calls(tmp_path) == ARGS + (["--dry-run"] if dry else [])
+    assert [call.args for call in fake.calls] == [DRY_ARGS if dry else ARGS]
     assert f"{link} resolves to {real}" in result.stderr
     assert "is a symlink, so" not in result.stderr
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("present", [False, True])
 def test_cargo_dry_run_changes_nothing(home, tmp_path, now, present):
     """Whether cargo runs or not, a dry run changes nothing in the home or in the cargo home."""
@@ -167,34 +148,33 @@ def test_cargo_dry_run_changes_nothing(home, tmp_path, now, present):
     if present:
         seed(cargo_home)
         put(cargo_home, "registry", "cache", "index", "foo-1.0.0.crate")
-    exe = fake_cargo(tmp_path)
+    fake = cargo_answering(tmp_path)
     before = without(home, snapshot(home), ".config")  # the test setup owns `.config`
-    result = chore(home, now, exe=exe, env={"HOUSEKEEPING_DRY_RUN": "1"})
+    result = chore(home, now, exe=fake.path, env={"HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr
     assert without(home, snapshot(home), ".config") == before
-    assert calls(tmp_path) == (ARGS + ["--dry-run"] if present else [])
+    assert [call.args for call in fake.calls] == ([DRY_ARGS] if present else [])
 
 
-@pytest.mark.posix
 @pytest.mark.parametrize("value", ["relative/path", "~/cargo"])
 def test_cargo_relative_home_is_an_error(home, tmp_path, now, value):
-    result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": value})
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env={"CARGO_HOME": value})
     assert result.returncode == 1
-    assert calls(tmp_path) == []
+    assert fake.calls == []
 
 
-@pytest.mark.posix
 def test_cargo_home_that_is_a_file_is_an_error(home, tmp_path, now):
     path = put(tmp_path, "file")
-    result = chore(home, now, exe=fake_cargo(tmp_path), env={"CARGO_HOME": str(path)})
+    fake = cargo_answering(tmp_path)
+    result = chore(home, now, exe=fake.path, env={"CARGO_HOME": str(path)})
     assert result.returncode == 1
-    assert calls(tmp_path) == []
+    assert fake.calls == []
 
 
-@pytest.mark.posix
 def test_cargo_failure_is_an_error(home, tmp_path, now):
     seed(home / ".cargo")
-    result = chore(home, now, exe=fake_cargo(tmp_path, code=3, stderr="boom"))
+    result = chore(home, now, exe=cargo_answering(tmp_path, Answer(stderr="boom\n", code=3)).path)
     assert result.returncode == 1
     assert "boom" in result.stderr
 
@@ -232,7 +212,6 @@ def test_cargo_path_that_cannot_be_checked_is_counted_once_per_path(tmp_path, fa
     assert expected in capsys.readouterr().err  # the different failure is not hidden
 
 
-@pytest.mark.posix
 def test_cargo_not_run_when_in_use_check_is_unknown(home, tmp_path, monkeypatch):
     """cargo deletes by itself, so the chore cannot keep a unit. It keeps all of them."""
 
@@ -241,14 +220,14 @@ def test_cargo_not_run_when_in_use_check_is_unknown(home, tmp_path, monkeypatch)
 
     monkeypatch.setattr("housekeeping.reap.used_paths", unknown)
     seed(home / ".cargo")
-    exe = fake_cargo(tmp_path)
+    fake = cargo_answering(tmp_path)
     config = home / ".config" / "housekeeping" / "config.yaml"
     config.parent.mkdir(parents=True)
-    config.write_text(f"chores:\n  cargo:\n    executable: {exe}\n")
+    config.write_text(f"chores:\n  cargo:\n    executable: {fake.path}\n")
     with pytest.raises(SystemExit) as stop:
         load_chore().main()
     assert stop.value.code == 1
-    assert calls(tmp_path) == []
+    assert fake.calls == []
 
 
 # Real cargo -----
@@ -261,7 +240,6 @@ def real_cargo():
 
 
 @pytest.mark.cargo
-@pytest.mark.posix
 def test_cargo_chore_dry_run_real(home, tmp_path, now):
     """The chore runs the real cargo with a private CARGO_HOME and RUSTUP_HOME and no network."""
     exe = real_cargo()
@@ -274,7 +252,7 @@ def test_cargo_chore_dry_run_real(home, tmp_path, now):
         "CARGO_HOME": str(cargo_home),
         "RUSTUP_HOME": str(tmp_path / "rustup-home"),
         "CARGO_NET_OFFLINE": "true",
-        "PATH": "/usr/bin:/bin",  # no ~/.cargo/bin, so no rustup proxy
+        "PATH": SYSTEM_PATH,  # no ~/.cargo/bin, so no rustup proxy
     }
 
     def cargo(*args):
