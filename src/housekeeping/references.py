@@ -217,7 +217,7 @@ class Archives:
         return self.root / bucket.decode() / name.decode()
 
     def _can_hold_pointers(self, directory: Path) -> bool:
-        """Whether a file in `directory`, which is below `root`, can be a pointer.
+        """Whether an entry of `directory`, which is below `root`, can be a pointer.
 
         Not below the `src` into which uv unpacks a source distribution. uv does so only in
         `sdists-v*`, and never above `sdists-v*/url/<h>/<revision>/src`. Any other `src` is the
@@ -282,7 +282,8 @@ class Archives:
         """Add to `into` each archive that a pointer below a top names, with its pointers. Return `into`.
 
         With `files`, pointer files count too, as `archive_of` reads them, and each top is below
-        `root`. Otherwise only symlinks do.
+        `root`. Then the walk does not enter an unpacked source distribution, whose symlinks are its
+        own. Otherwise only symlinks count.
         The walk uses lstat and never enters a symlink. A top must be a real directory. A path in
         `gone`, with everything below it, is skipped: it went, or in a dry run would go, or the
         caller walks it apart. So is an entry that `is_own` names: no tool uses it again.
@@ -293,10 +294,11 @@ class Archives:
         archives. Without `other` it is a doubt. An OSError is raised as it is.
         """
         found = defaultdict(list) if into is None else into
-        stack = [(top, files) for top in tops]
+        stack = list(tops)
         while stack:
-            directory, reads = stack.pop()
-            reads = reads and self._can_hold_pointers(directory)
+            directory = stack.pop()
+            if files and not self._can_hold_pointers(directory):
+                continue
             with platform.scandir(directory) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
             for entry in entries:
@@ -312,8 +314,8 @@ class Archives:
                     else:
                         other(path)
                 elif entry.is_dir(follow_symlinks=False):
-                    stack.append((path, reads))
-                elif reads:
+                    stack.append(path)
+                elif files:
                     try:
                         archive = self._named_in(path)
                     except Doubt:

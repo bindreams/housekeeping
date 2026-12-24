@@ -354,17 +354,6 @@ def test_a_directory_with_a_name_that_no_pointer_has_is_entered(uv, name):
     assert set(Archives(uv).walk([uv / "wheels-v7"], files=True)) == {uv / "archive-v0" / "a1"}
 
 
-def check_that_only_links_count(uv, top):
-    text = pointer(top / "deep" / "text", "no pointer")
-    beside = pointer(top / "text", "no pointer")
-    held = link(top / "deep" / "link", uv / "archive-v0" / "a1")
-    archives = Archives(uv)
-    with unlistable(text), unlistable(beside):
-        assert archives.archive_of(text) is None and archives.archive_of(beside) is None
-        found = archives.walk([uv / top.relative_to(uv).parts[0]], files=True)
-    assert found == {uv / "archive-v0" / "a1": [held]}
-
-
 # `<rev>` is a revision: uv unpacks a source distribution into `src` there.
 SOURCES = [
     "pypi/foo/1.0/rev/src",
@@ -379,8 +368,18 @@ SOURCES = [
 
 
 @pytest.mark.parametrize("place", SOURCES)
-def test_in_an_unpacked_source_distribution_only_links_count(uv, place):
-    check_that_only_links_count(uv, uv / "sdists-v9" / place)
+def test_an_unpacked_source_distribution_holds_no_pointer_and_no_doubt(uv, tmp_path, place):
+    source = uv / "sdists-v9" / place
+    beside = pointer(source.parent / "p", "archive-v0/a2")
+    text = pointer(source / "deep" / "text", "no pointer")
+    link(source / "deep" / "outside", tmp_path / "elsewhere")
+    link(source / "latest", "deep")
+    link(source / "loop", "loop")
+    archives = Archives(uv)
+    assert archives.archive_of(text) is None
+    with unlistable(source / "deep"):
+        found = archives.walk([uv / "sdists-v9"], files=True)
+    assert found == {uv / "archive-v0" / "a2": [beside]}
 
 
 @pytest.mark.parametrize("bucket", ["wheels-v7", "sdists-v9", "environments-v2"])

@@ -747,6 +747,17 @@ def test_prek_stray_file_with_the_name_of_a_pointer_bucket_changes_nothing(home,
     assert held.exists() and not orphan.exists() and stray.exists()
 
 
+def test_prek_symlink_in_an_unpacked_source_distribution_stops_no_cleaning(home, tmp_path, now):
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    revision = put(uv_dir(root), "sdists-v10", "pypi", "foo", "1.0", "rev", "a.msgpack").parent
+    write_pointer(revision / "foo-1.0-py3-none-any", held)
+    link(revision, "src/docs/readme", "../README.md")
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    assert held.exists() and not orphan.exists()
+
+
 def test_prek_dry_run_reports_the_archive_of_a_unit_that_would_go(home, tmp_path, now):
     """The unit that would go holds no reference, so its archive would go too."""
     root = tmp_path / "prek"

@@ -1897,6 +1897,16 @@ def test_a_pointer_of_a_package_with_the_name_src_keeps_its_archive(
     assert os.path.lexists(pointer) and archive.exists()
 
 
+def test_a_symlink_in_an_unpacked_source_distribution_stops_no_cleaning(home, cache, tmp_path, now):
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    revision = make_dir(cache / "sdists-v10" / "pypi" / "foo" / "1.0" / "rev")
+    write_pointer(revision / "foo-1.0-py3-none-any", held)
+    (make_dir(revision / "src" / "docs") / "readme").symlink_to("../README.md")
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists() and not orphan.exists()
+
+
 def test_link_outside_the_archives_does_not_hide_the_archive_evidence(home, cache, tmp_path, now):
     archive = make_dir(cache / "archive-v0" / "a1")
     pointer = make_dir(cache / "wheels-v7" / "index" / "h")
