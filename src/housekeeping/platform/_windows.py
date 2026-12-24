@@ -44,6 +44,7 @@ __all__ = [
     "ChoreProcess",
     "atime_tracked",
     "canonical",
+    "command_line",
     "escape_literals",
     "has_long_component",
     "holds_loaded_file",
@@ -109,6 +110,11 @@ def _plain(path: str) -> str:
     if path[: len(_UNC_PREFIX)].upper() == _UNC_PREFIX:
         return "\\\\" + path[len(_UNC_PREFIX) :]
     return path.removeprefix(_PREFIX) if _ON_A_DRIVE.match(path) else path
+
+
+def command_line(program: Path, args: Iterable[str]) -> str:
+    """With the program in quotes, which subprocess puts only around one with a space."""
+    return f'"{program}" {subprocess.list2cmdline(args)}'
 
 
 def escape_literals(value: str) -> str:

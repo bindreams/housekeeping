@@ -57,6 +57,9 @@ share itself: all but that share.
 mount_points(): the mount points that a delete could enter. Raises OSError when they are not known.
 None on Windows, where a volume mounted to a folder is a link.
 has_long_component(path): whether lstat's ENAMETOOLONG for the path means that no entry can have it.
+command_line(program, args): what subprocess takes to run the program, also a batch file in a
+directory with any name. On Windows, cmd.exe still parses the arguments of a batch file, so a path
+cannot be one.
 escape_literals(value): a value of the config file, with a backslash before each character that the
 expansion of variables treats as special and this platform does not.
 writable(directory): whether this user may create and delete entries in it.
@@ -73,6 +76,7 @@ if sys.platform == "darwin":
         ChoreProcess,
         atime_tracked,
         canonical,
+        command_line,
         escape_literals,
         has_long_component,
         holds_loaded_file,
@@ -101,6 +105,7 @@ elif sys.platform == "win32":
         ChoreProcess,
         atime_tracked,
         canonical,
+        command_line,
         escape_literals,
         has_long_component,
         holds_loaded_file,
@@ -129,6 +134,7 @@ else:
         ChoreProcess,
         atime_tracked,
         canonical,
+        command_line,
         escape_literals,
         has_long_component,
         holds_loaded_file,
@@ -161,6 +167,7 @@ __all__ = [
     "Note",
     "atime_tracked",
     "canonical",
+    "command_line",
     "escape_literals",
     "has_long_component",
     "holds_loaded_file",

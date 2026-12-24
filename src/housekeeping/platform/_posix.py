@@ -9,7 +9,7 @@ import signal
 import socket
 import stat
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Self
@@ -67,6 +67,10 @@ def holds_loaded_file(path: Path) -> bool:
 
 def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
     return os.path.realpath(path, strict=strict)
+
+
+def command_line(program: Path, args: Iterable[str]) -> list[str]:
+    return [str(program), *args]
 
 
 def escape_literals(value: str) -> str:

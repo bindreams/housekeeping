@@ -78,6 +78,16 @@ def test_run_tool_survives_invalid_utf8(tmp_path):
     assert run_tool(exe).stdout == "\ufffd\n"
 
 
+@pytest.mark.windows
+@pytest.mark.parametrize("name", ["a&b", "a(b)", "a^b", "a b&c"])
+def test_a_batch_file_runs_from_a_directory_with_any_name(tmp_path, name):
+    """cmd.exe parses the command line of a batch file, and Python quotes only a space."""
+    exe = tmp_path / name / "npm.cmd"
+    exe.parent.mkdir()
+    exe.write_text("@echo %1 %2\n")
+    assert run_tool(exe, "config", "get").stdout.strip() == "config get"
+
+
 def test_tool_failed_message(tmp_path):
     exe = program(tmp_path / "dir with space" / "fake-tool", "raise SystemExit(4)")
     with pytest.raises(ToolFailed) as info:

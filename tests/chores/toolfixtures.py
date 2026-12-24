@@ -8,7 +8,7 @@ def naming_tool(path, chore, named):
     """The fake tool of a chore. It names `named` as the place of its cache, or gives that `Answer`."""
     answer = named if isinstance(named, Answer) else Answer(f"{named}\n")
     if chore == "npm":
-        return fake_tool(path, {}, otherwise=answer)  # its call names a random folder
+        return fake_tool(path, {("config", "get", "cache"): answer})
     if chore == "brew":
         return fake_tool(path, {("--cache",): answer})
     if chore == "uv":

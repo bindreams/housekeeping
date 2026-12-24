@@ -341,21 +341,36 @@ def test_executable_override_used(home, tmp_path, now):
     cache = tmp_path / "from-fake"
     stale = put(cache / "_cacache", "index-v5", "aa", "bb", "stale")
     fake = naming_tool(tmp_path / "bin" / "npm", "npm", cache)
-    result = nights(home, now, exe=fake.path)
+    # npm takes the names in any case, so a second spelling could win.
+    user = {"NPM_CONFIG_LOGS_DIR": "from-the-user", "NPM_CONFIG_UPDATE_NOTIFIER": "true"}
+    result = nights(home, now, exe=fake.path, env=user)
     assert result.returncode == 0, result.stderr
     assert not stale.exists() and decoy.exists()
     assert len(fake.calls) == 2
     for call in fake.calls:
-        assert call.args[:3] == ("config", "get", "cache"), call.args
+        settings = [(name.lower(), value) for name, value in call.env.items()]
         # The update notifier would write a stamp beside the cache and use the network.
-        assert "--no-update-notifier" in call.args, call.args
+        assert [v for n, v in settings if n == "npm_config_update_notifier"] == ["false"]
+        [logs] = [value for name, value in settings if name == "npm_config_logs_dir"]
+        assert Path(logs).name.startswith("housekeeping-npm-")
 
 
-# Writes its arguments to `record`, then runs the real npm with them.
+@pytest.mark.npm
+def test_an_ampersand_in_the_temp_directory_is_no_command(home, tmp_path, now):
+    """On Windows, npm is a batch file, and cmd.exe parses its command line."""
+    stale = put(home / DEFAULT_CACHE / "_cacache", "index-v5", "aa", "bb", "stale")
+    temp = tmp_path / "a&b"
+    temp.mkdir()
+    result = nights(home, now, env={"TEMP": str(temp), "TMP": str(temp), "TMPDIR": str(temp)})
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+
+
+# Writes the logs directory that it got to `record`, then runs the real npm.
 WRAPPER = """\
-import subprocess, sys
+import os, subprocess, sys
 from pathlib import Path
-Path({record!a}).write_text("\\n".join(sys.argv[1:]), encoding="utf-8")
+Path({record!a}).write_text(os.environ["npm_config_logs_dir"], encoding="utf-8")
 sys.exit(subprocess.run([{npm!a}, *sys.argv[1:]]).returncode)
 """
 
@@ -371,14 +386,12 @@ def test_user_logs_untouched_and_npm_logs_private(home, tmp_path, now):
     record.mkdir()
     private = tmp_path / "tmpdir"
     private.mkdir()
-    source = WRAPPER.format(record=str(record / "args"), npm=real_npm())
+    source = WRAPPER.format(record=str(record / "logs"), npm=real_npm())
     wrapper = program(tmp_path / "bin" / "npm", source)
     before = without(home, snapshot(home), ".config", ".local")
     result = nights(home, now, exe=wrapper, env={"TMPDIR": str(private)})
     assert result.returncode == 0, result.stderr
-    args = (record / "args").read_text(encoding="utf-8").splitlines()
-    (logs_arg,) = [a for a in args if a.startswith("--logs-dir=")]
-    logs_dir = Path(logs_arg.removeprefix("--logs-dir="))
+    logs_dir = Path((record / "logs").read_text(encoding="utf-8"))
     assert logs_dir.parent == private
     assert not logs_dir.exists()
     assert without(home, snapshot(home), ".config", ".local") == before
@@ -410,7 +423,7 @@ def test_npm_dry_run_changes_nothing(home, tmp_path, tarball, now):
     runs in it. Only the dry run runs npm, with the default settings.
 
     The snapshot cannot always show a write by npm: the update-notifier stamp write races the
-    exit of npm. `test_executable_override_used` guards the flag that turns the notifier off.
+    exit of npm. `test_executable_override_used` guards the setting that turns the notifier off.
     """
     cache = home / DEFAULT_CACHE
     npm(home, cache, tmp_path / "seed-logs", "cache", "add", str(tarball), cwd=tmp_path)
