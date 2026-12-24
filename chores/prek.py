@@ -176,15 +176,16 @@ def references(
 
 
 def _pointer_buckets(uv: Path) -> list[Path]:
-    """The pointer buckets of `uv`. A bucket that is no real directory is a doubt."""
+    """The pointer buckets of `uv`. A symlink with such a name is a doubt. A file holds no pointer."""
     found = []
     with platform.scandir(uv) as scan:
         entries = sorted(scan, key=lambda entry: entry.name)
     for entry in entries:
         if any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in _POINTER_BUCKETS):
-            if not entry.is_dir(follow_symlinks=False):
-                raise Doubt(f"{entry.path} is not a directory")
-            found.append(Path(entry.path))
+            if entry.is_symlink():
+                raise Doubt(f"{entry.path} is a symlink")
+            if entry.is_dir(follow_symlinks=False):
+                found.append(Path(entry.path))
     return found
 
 

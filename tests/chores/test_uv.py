@@ -1390,11 +1390,16 @@ def test_symlinked_bucket_means_references_unknown(home, cache, tmp_path, now):
     assert orphan.exists()
 
 
-def test_bucket_that_is_a_file_means_references_unknown(home, cache, tmp_path, now):
-    orphan = make_dir(cache / "archive-v0" / "a1")
-    (cache / "sdists-v10").write_text("")
-    run_twice(home, cache, tmp_path, now)
-    assert orphan.exists()
+@pytest.mark.parametrize("name", ["environments-v2.txt", "wheels-v7.txt", "sdists-v10"])
+def test_a_stray_file_with_the_name_of_a_pointer_bucket_changes_nothing(
+    home, cache, tmp_path, now, name
+):
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    write_pointer_file(make_dir(cache / "wheels-v7" / "g") / "h", held)
+    (cache / name).write_text("x")
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists() and not orphan.exists() and (cache / name).exists()
 
 
 def test_symlinked_directory_in_bucket_means_references_unknown(home, cache, tmp_path, now):
@@ -1564,7 +1569,7 @@ def test_a_pointer_that_cannot_be_read_is_logged_also_when_the_references_are_un
 
 def test_unknown_references_build_no_env_link_units(home, cache, tmp_path, now):
     link, archive = link_archive(cache, "g", "l", "a1")
-    (cache / "sdists-v10").write_text("")
+    (cache / "sdists-v10").symlink_to(tmp_path / "missing")
     run_twice(home, cache, tmp_path, now)
     assert os.path.lexists(link) and archive.exists()
 

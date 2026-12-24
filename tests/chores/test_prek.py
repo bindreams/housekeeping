@@ -714,6 +714,16 @@ def test_prek_stray_file_directly_in_a_pointer_bucket_counts_only_as_a_pointer(h
     assert held.exists() and not orphan.exists() and stray.exists()
 
 
+def test_prek_stray_file_with_the_name_of_a_pointer_bucket_changes_nothing(home, tmp_path, now):
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    write_pointer_file(put(uv_dir(root), "wheels-v7", "g", ".lock").with_name("p"), held)
+    stray = put(uv_dir(root), "sdists-v10")
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    assert held.exists() and not orphan.exists() and stray.exists()
+
+
 def test_prek_dry_run_reports_the_archive_of_a_unit_that_would_go(home, tmp_path, now):
     """The unit that would go holds no reference, so its archive would go too."""
     root = tmp_path / "prek"
@@ -892,10 +902,6 @@ def doubt_half_written_pointer_file(root, venv, tmp_path, now):
         stamp(path, now + 2 * DAY)
 
 
-def doubt_pointer_bucket_that_is_a_file(root, venv, tmp_path, now):
-    put(uv_dir(root), "sdists-v10")
-
-
 def doubt_pointer_bucket_that_is_a_symlink(root, venv, tmp_path, now):
     link(uv_dir(root), "wheels-v7", put(tmp_path, "elsewhere", "f").parent)
 
@@ -915,7 +921,6 @@ def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
 DOUBTS = [
     doubt_pointer_to_elsewhere,
     doubt_half_written_pointer_file,
-    doubt_pointer_bucket_that_is_a_file,
     doubt_pointer_bucket_that_is_a_symlink,
     doubt_file_in_an_archive_through_another_link,
     doubt_link_to_the_archive_bucket,

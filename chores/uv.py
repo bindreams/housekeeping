@@ -268,11 +268,12 @@ class Cache:
                 continue
             if stat.S_ISDIR(mode):
                 self.dirs[pattern].append(path)
-            elif pattern in _REFERENCING:
-                self.doubts.append(f"{path} is not a directory")
             elif stat.S_ISLNK(mode):
-                warn_symlink(path)
-            else:
+                if pattern in _REFERENCING:
+                    self.doubts.append(f"{path} is a symlink")
+                else:
+                    warn_symlink(path)
+            else:  # it holds no pointer
                 log.info(f"unknown uv cache entry {name}")
         self.scan_environments()
 
