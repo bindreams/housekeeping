@@ -7,6 +7,8 @@ A pointer is a symlink, or a pointer file: uv on Windows writes a small file wit
 lists the pointers, and any doubt that the walk saw all of them means "references unknown": the
 chore keeps every archive.
 
+The chores for uv and for prek, which has a uv cache of its own, share `Archives.in_uv_cache`.
+
 An archive can itself hold a virtual environment (`uv run --with`, `uvx`), whose links name other
 archives.
 """
@@ -218,6 +220,30 @@ class Archives:
                         continue
                     if archive is not None:
                         found.setdefault(archive, []).append(path)
+        return found
+
+    def in_uv_cache(
+        self,
+        buckets: Collection[Path],
+        environments: Collection[Path],
+        archives: Callable[[], list[Path]],
+        *,
+        into: dict[Path, list[Path]] | None = None,
+        gone: Collection[Path] = (),
+    ) -> dict[Path, list[Path]]:
+        """Add to `into` each archive that something in the uv cache at `root` names. Return `into`.
+
+        `buckets` are the directories that hold pointers. `environments` are the virtual
+        environments directly in them, without those in `gone`. `archives` lists all archives. It
+        is called only if the walk gets that far. No file in an environment is a pointer, and its
+        links to other places are no doubt, except as `outside` says. The same holds for an
+        environment that is an archive. Raises as `walk`, `is_environment` and `check_names` do.
+        """
+        found = self.walk(buckets, into=into, files=True, gone={*gone, *environments})
+        archived = [archive for archive in archives() if is_environment(archive)]
+        for environment in [*environments, *archived]:
+            self.walk([environment], into=found, other=self.outside(environment))
+        self.check_names(found, archives())
         return found
 
     def check_names(self, found: Iterable[Path], listed: Iterable[Path]) -> None:

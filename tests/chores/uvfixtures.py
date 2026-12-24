@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 from conftest import WINDOWS
+from dirfixtures import make_dir
 
 # A line of `uv --version` that the chores accept, for the fake uv of a test.
 UV_VERSION = "uv 0.13.1 (abc123 2026-10-14 aarch64-apple-darwin)"
@@ -123,3 +124,32 @@ def pointers_below(top: Path, cache: Path) -> dict[Path, Path]:
     return {
         path: cache / text.decode() for path, text in texts.items() if text.startswith(b"archive-v")
     }
+
+
+# Virtual environments in the cache -----
+
+
+def make_environment(cache, tmp_path, name="tool-1a2b", *, finished=True, bucket="environments-v2"):
+    """What `uv_virtualenv::create_venv` leaves. uv writes CACHEDIR.TAG first and pyvenv.cfg late."""
+    interpreter = tmp_path / "interpreters" / "python3"
+    interpreter.parent.mkdir(exist_ok=True)
+    interpreter.write_text("an interpreter outside the cache")
+    environment = make_dir(cache / bucket / name, "CACHEDIR.TAG")
+    (environment / ".gitignore").write_text("*")
+    (environment / "bin").mkdir()
+    (environment / "bin" / "python").symlink_to(interpreter)
+    (environment / "bin" / "python3").symlink_to("python")
+    (environment / "bin" / "file").write_text("archive-v0/a1")  # no file here is a pointer
+    make_dir(environment / "lib" / "site-packages", "module.py")
+    (environment / "lib64").symlink_to("lib", target_is_directory=True)
+    if finished:
+        (environment / "pyvenv.cfg").write_text("home = x\n")
+    return environment
+
+
+def cached_environment(cache, tmp_path, *, finished=True):
+    """What `uv run --with` leaves: an environment in the archive `env`, and its pointer."""
+    environment = make_environment(cache, tmp_path, "env", finished=finished, bucket="archive-v0")
+    pointer = make_dir(cache / "environments-v2" / "g", ".DS_Store") / "h"
+    write_pointer(pointer, environment)
+    return pointer, environment

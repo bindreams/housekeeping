@@ -27,6 +27,8 @@ from conftest import (
 from toolfixtures import naming_tool
 from uvfixtures import (
     UV_VERSION,
+    cached_environment,
+    make_environment,
     make_git_package,
     make_sdist,
     make_wheel,
@@ -1022,24 +1024,6 @@ def test_a_pointer_file_that_cannot_be_read_keeps_every_archive(home, cache, tmp
 # Virtual environments in the environments bucket -----
 
 
-def make_environment(cache, tmp_path, name="tool-1a2b", *, finished=True, bucket="environments-v2"):
-    """What `uv_virtualenv::create_venv` leaves. uv writes CACHEDIR.TAG first and pyvenv.cfg late."""
-    interpreter = tmp_path / "interpreters" / "python3"
-    interpreter.parent.mkdir(exist_ok=True)
-    interpreter.write_text("an interpreter outside the cache")
-    environment = make_dir(cache / bucket / name, "CACHEDIR.TAG")
-    (environment / ".gitignore").write_text("*")
-    (environment / "bin").mkdir()
-    (environment / "bin" / "python").symlink_to(interpreter)
-    (environment / "bin" / "python3").symlink_to("python")
-    (environment / "bin" / "file").write_text("archive-v0/a1")  # no file here is a pointer
-    make_dir(environment / "lib" / "site-packages", "module.py")
-    (environment / "lib64").symlink_to("lib", target_is_directory=True)
-    if finished:
-        (environment / "pyvenv.cfg").write_text("home = x\n")
-    return environment
-
-
 def old_archive(cache, name, now):
     archive = make_dir(cache / "archive-v0" / name)
     stamp(archive, now - 30 * DAY)
@@ -1230,14 +1214,6 @@ def test_a_tag_makes_no_environment_in_another_bucket(home, cache, tmp_path, now
 
 
 # Virtual environments in archives -----
-
-
-def cached_environment(cache, tmp_path, *, finished=True):
-    """What `uv run --with` leaves: an environment in the archive `env`, and its pointer."""
-    environment = make_environment(cache, tmp_path, "env", finished=finished, bucket="archive-v0")
-    pointer = make_dir(cache / "environments-v2" / "g", ".DS_Store") / "h"
-    write_pointer(pointer, environment)
-    return pointer, environment
 
 
 @both

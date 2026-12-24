@@ -9,7 +9,8 @@
 """Clean the prek cache. It never runs `prek`, because every prek command truncates `prek.log`,
 the debug log of the last real run. It never touches the logs.
 
-Config key: `root` (the cache directory). Default: `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`.
+Config key: `root` (the cache directory). Default: `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`,
+or `%LOCALAPPDATA%\\prek` on Windows.
 prek 0.5.12 and newer hold a shared flock on `<root>/.lock` while a command runs; older prek
 holds it while it clones a repository.
 
@@ -17,22 +18,26 @@ prek runs uv with only `UV_CACHE_DIR` set (source v0.5.5 and v0.3.6), so a `UV_L
 `link-mode` in a `uv.toml` reaches it. prek makes a venv only below `<root>/hooks` (`uv venv` and
 `uv pip install` on `hooks/<language>-<random>`), and in symlink mode that venv links into
 `<root>/cache/uv/archive-v*`. The pointers in `cache/uv/wheels-v*`, `sdists-v*` and
-`environments-v*` are symlinks to archives in every link mode, and uv fails on every command
-while one dangles. The chore keeps each archive that a venv link or a pointer names.
+`environments-v*` name archives in every link mode, and uv fails on every command while the archive
+of one is missing. The chore keeps each archive that a venv link or a pointer names. It treats
+`cache/uv` as the uv chore treats its cache: see `housekeeping.references`.
 """
 
 import fnmatch
 import os
 import stat
+import sys
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
+
+import platformdirs  # a dependency of housekeeping
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, log, platform
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
-from housekeeping.references import Archives, Doubt, unless_in_doubt
+from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
 from housekeeping.units import Guard, at_depth, children, resolve_root
 
 _BUCKETS = ("repos", "hooks", "scratch", "tools")
@@ -61,10 +66,13 @@ def main() -> None:
     finish(ctx)
 
 
-def default_root(ctx: Context) -> Path | None:
-    """The cache directory as prek finds it. A relative `PREK_HOME` is an error.
+def default_root(ctx: Context, platform: str = sys.platform) -> Path | None:
+    """The cache directory as prek finds it. A relative `PREK_HOME` is an error, and so is a relative
+    `LOCALAPPDATA`: prek takes it from its working directory, which the chore cannot know.
 
     prek expands a leading `~` in `PREK_HOME`, and ignores an `XDG_CACHE_HOME` that is not absolute.
+    On Windows it never reads that variable, and an empty `LOCALAPPDATA` gives the known folder
+    (`choose_base_strategy` of etcetera 0.11.0, in prek 0.4.14 and 0.6.2).
     """
     given = os.environ.get("PREK_HOME")
     if given:
@@ -74,6 +82,12 @@ def default_root(ctx: Context) -> Path | None:
             ctx.fail(f"prek: PREK_HOME must be an absolute path, not {given!r}.")
             return None
         return path
+    if platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA") or platformdirs.user_data_dir())
+        if not local.is_absolute():
+            ctx.fail(f"prek: LOCALAPPDATA must be an absolute path, not {str(local)!r}.")
+            return None
+        return local / "prek"
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
     return base / "prek"
@@ -131,7 +145,8 @@ def list_archives(ctx: Context, uv: Path) -> list[Path]:
 def references(
     ctx: Context, root: Path, archives: Callable[[], list[Path]], gone: set = frozenset()
 ) -> set[Path] | None:
-    """The archives that a symlink below `<root>/hooks` or a uv pointer names. None if in doubt.
+    """The archives that a symlink below `<root>/hooks` or the uv cache of prek names. None if in
+    doubt.
 
     `archives` lists the real archive directories. It is called only if the walk gets that far.
     The walk uses lstat and never enters a symlink. One message says why it is in doubt: a warning
@@ -144,8 +159,15 @@ def references(
         found: dict[Path, list[Path]] = {}
         if (hooks := _real_hooks(root / "hooks")) is not None:
             links.walk([hooks], into=found, gone=gone, other=links.outside(hooks))
-        links.walk(_pointer_buckets(uv), into=found, gone=gone)
-        links.check_names(found, archives())
+        buckets = _pointer_buckets(uv)
+        environments = [
+            entry
+            for bucket in buckets
+            if fnmatch.fnmatchcase(bucket.name, "environments-v*")
+            for entry in children(bucket, errors=ctx.errors)
+            if entry not in gone and not platform.is_link(entry) and is_environment(entry)
+        ]
+        links.in_uv_cache(buckets, environments, archives, into=found, gone=gone)
         return set(found)
 
     return unless_in_doubt(ctx, "prek", scan)

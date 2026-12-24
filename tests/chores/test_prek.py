@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import (
     CHORES,
+    WINDOWS,
     answer_lookups,
     fake_tool,
     hold_lock,
@@ -33,7 +34,15 @@ from hookfixtures import (
     wait_for_flock_waiter,
     without,
 )
-from uvfixtures import make_wheel
+from uvfixtures import (
+    cached_environment,
+    make_environment,
+    make_wheel,
+    pointers_below,
+    write_link,
+    write_pointer,
+    write_pointer_file,
+)
 
 from housekeeping import references
 from housekeeping.errors import Errors
@@ -121,6 +130,18 @@ def test_prek_cache_reaped_and_prek_recovers(home, tmp_path, project, now):
     assert [p.name for p in (root / "repos").iterdir()] == [p.name for p in cloned]
 
 
+@pytest.mark.prek
+def test_the_chore_finds_the_cache_that_prek_makes_without_prek_home(home, project, now):
+    env, work = project
+    del env["PREK_HOME"]
+    prek(env, work, "run", "--all-files")
+    root = home / "AppData" / "Local" / "prek" if WINDOWS else Path(env["XDG_CACHE_HOME"], "prek")
+    [cloned] = (root / "repos").iterdir()
+    result = nights(home, now, env={"XDG_CACHE_HOME": env["XDG_CACHE_HOME"]})
+    assert result.returncode == 0, result.stderr
+    assert not cloned.exists()
+
+
 def hook_venv(root):
     (venv,) = (root / "hooks").glob("python-*")
     return venv
@@ -181,12 +202,13 @@ def test_prek_default_link_mode_archive_goes_after_14_days(home, tmp_path, now):
 
 
 def pointer_files(root):
-    """The symlinks below `cache/uv/wheels-v*` and `cache/uv/sdists-v*`: the pointers to archives."""
+    """The pointers below `cache/uv/wheels-v*` and `cache/uv/sdists-v*`."""
+    uv = uv_dir(root)
     return [
-        p
+        pointer
         for pattern in ("wheels-v*", "sdists-v*")
-        for p in root.glob(f"cache/uv/{pattern}/**/*")
-        if p.is_symlink()
+        for bucket in uv.glob(pattern)
+        for pointer in pointers_below(bucket, uv)
     ]
 
 
@@ -195,7 +217,7 @@ def pointer_files(root):
 def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
     home, tmp_path, link_mode
 ):
-    """Measured with the installed prek and uv: uv does not rebuild a dangling pointer.
+    """Measured with the installed prek and uv: uv does not rebuild the archive, on any system.
 
     This is why the chore counts the pointers as references.
     """
@@ -203,13 +225,14 @@ def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
     root = Path(env["PREK_HOME"])
     prek(env, work, "run", "--all-files")
     (pointer,) = pointer_files(root)
-    for archive_dir in root.glob("cache/uv/archive-v*/*"):
-        shutil.rmtree(archive_dir)
+    [held] = pointers_below(pointer.parent, uv_dir(root)).values()
+    shutil.rmtree(held)
+    missing = "os error 3" if WINDOWS else "No such file or directory"
     for _ in range(3):
         shutil.rmtree(root / "hooks")
         result = run(["prek", "run", "--all-files"], env, work, check=False)
-        assert result.returncode != 0 and "No such file or directory" in result.stderr, result
-        assert pointer.is_symlink() and not pointer.exists()
+        assert result.returncode != 0 and missing in result.stderr, result
+        assert os.path.lexists(pointer) and not held.exists()
 
 
 @pytest.mark.prek
@@ -226,7 +249,7 @@ def test_prek_pointer_keeps_its_archive_and_prek_recovers(home, tmp_path, now):
         stamp(path, now + 19 * DAY)  # uv reads the pointer on every install
     result = chore(home, now + 20 * DAY, root=root)
     assert result.returncode == 0, result.stderr
-    assert pointer.exists() and all(a.exists() for a in archives)
+    assert os.path.lexists(pointer) and all(a.exists() for a in archives)
     shutil.rmtree(root / "hooks")
     assert "Passed" in prek(env, work, "run", "--all-files").stdout
 
@@ -369,14 +392,17 @@ def test_busy_lock_finishes_without_deletions(home, tmp_path, now):
     assert not any(p.exists() for p in units)
 
 
+DEFAULT = "AppData/Local/prek" if WINDOWS else ".cache/prek"
+
+
 @pytest.mark.parametrize("where", ["config-root", "prek-home", "tilde", "xdg", "default"])
 def test_cache_root_resolution(home, tmp_path, now, where):
     chosen = {
         "config-root": tmp_path / "chosen",
         "prek-home": tmp_path / "chosen",
         "tilde": home / "chosen",
-        "xdg": tmp_path / "xdg" / "prek",
-        "default": home / ".cache" / "prek",
+        "xdg": home / DEFAULT if WINDOWS else tmp_path / "xdg" / "prek",
+        "default": home / DEFAULT,
     }[where]
     env = {
         "config-root": {"PREK_HOME": str(tmp_path / "decoy-home")},
@@ -387,10 +413,10 @@ def test_cache_root_resolution(home, tmp_path, now, where):
     }[where]
     decoys = [
         put(tmp_path / "decoy-home", "repos", "x"),
-        put(home / ".cache" / "prek", "repos", "x"),
+        put(home / DEFAULT, "repos", "x"),
+        put(tmp_path / "xdg" / "prek", "repos", "x"),
     ]
-    if where == "default":
-        decoys.pop()
+    decoys = [path for path in decoys if chosen not in path.parents]
     stale = put(chosen, "repos", "x")
     root = chosen if where == "config-root" else None
     result = nights(home, now, root=root, env=env)
@@ -412,11 +438,38 @@ def test_relative_root_is_an_error(home, tmp_path, now, variable):
 
 @pytest.mark.parametrize("value", ["", "relative"])
 def test_empty_and_relative_xdg_cache_home_are_ignored(home, tmp_path, now, value):
-    stale = put(home / ".cache" / "prek", "repos", "x")
+    stale = put(home / DEFAULT, "repos", "x")
     decoy = put(tmp_path / "relative" / "prek", "repos", "x")
     result = nights(home, now, env={"XDG_CACHE_HOME": value})
     assert result.returncode == 0, result.stderr
     assert not stale.exists() and decoy.exists()
+
+
+def test_the_default_root_on_windows(tmp_path, monkeypatch, prekchore):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert prekchore.default_root(prek_context(), "win32") == tmp_path / "local" / "prek"
+
+
+def test_a_relative_localappdata_is_an_error(monkeypatch, prekchore):
+    """prek takes it from its working directory, which the chore cannot know."""
+    monkeypatch.setenv("LOCALAPPDATA", "relative")
+    ctx = prek_context()
+    assert prekchore.default_root(ctx, "win32") is None
+    assert len(ctx.errors) == 1 and "LOCALAPPDATA" in ctx.errors[0]
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("value", [None, ""])
+def test_without_localappdata_the_default_root_is_in_the_known_folder(
+    tmp_path, monkeypatch, prekchore, value
+):
+    monkeypatch.setenv("WIN_PD_OVERRIDE_LOCAL_APPDATA", str(tmp_path / "known"))
+    if value is None:
+        monkeypatch.delenv("LOCALAPPDATA")
+    else:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    assert prekchore.default_root(prek_context()) == tmp_path / "known" / "prek"
 
 
 def test_missing_root_is_no_error(home, tmp_path, now):
@@ -590,7 +643,7 @@ def test_prek_uv_subcache_lock_and_archive_rule(home, tmp_path, now):
     rel = archive(root, "a2", now)
     orphan = archive(root, "a3", now)
     young = archive(root, "a4", now, age=9)
-    wheels = put(root, "cache", "uv", "wheels-v7", "url", "h")
+    wheels = put(root, "cache", "uv", "wheels-v7", "url", "h.msgpack")
     stale = put(root, "hooks", "stale", "f")
     venv = venv_in(root)
     link(venv, "lib/abs", absolute / "data")
@@ -621,24 +674,25 @@ def test_prek_archive_goes_when_its_venv_goes(home, tmp_path, now):
     assert not venv.exists() and not held.exists()
 
 
-def pointer(root, kind, held):
-    """`wheels-v7/<kind>/h/foo/p`, a relative symlink to the archive `held`.
+def pointer(root, kind, held, write=write_pointer):
+    """`wheels-v7/<kind>/h/foo/p`, a pointer to the archive `held`.
 
     Return `wheels-v7/<kind>`, the unit that goes by idle time.
     """
     unit = put(uv_dir(root), "wheels-v7", kind, "h", "foo", "p.rev").parent.parent.parent
-    relative(unit / "h" / "foo", "p", held)
+    write(unit / "h" / "foo" / "p", held)
     return unit
 
 
-def test_prek_pointer_keeps_its_archive_until_the_pointer_goes(home, tmp_path, now):
+@pytest.mark.parametrize("write", [write_link, write_pointer_file])
+def test_prek_pointer_keeps_its_archive_until_the_pointer_goes(home, tmp_path, now, write):
     """A pointer that uv used lately needs its archive. An idle pointer goes first, then its archive."""
     root = tmp_path / "prek"
     held = archive(root, "a1", now)
     idle = archive(root, "a2", now)
     orphan = archive(root, "a3", now)
-    used = pointer(root, "url", held)
-    gone = pointer(root, "index", idle)
+    used = pointer(root, "url", held, write)
+    gone = pointer(root, "index", idle, write)
     assert chore(home, now, root=root).returncode == 0
     for path in (used, *used.rglob("*")):
         stamp(path, now + 2 * DAY)
@@ -665,18 +719,95 @@ def test_prek_dry_run_reports_the_archive_of_a_unit_that_would_go(home, tmp_path
         assert path.exists()
 
 
-def test_prek_environments_bucket_links_count_as_references(home, tmp_path, now):
+@pytest.mark.parametrize("text", ["archive-v0/a3", "x", ""])
+def test_prek_reads_no_file_in_hooks(home, tmp_path, now, text):
+    """uv writes a pointer only into its cache. A small file of a hook names nothing."""
+    root = tmp_path / "prek"
+    orphan = archive(root, "a3", now)
+    venv = venv_in(root)
+    (venv / "small").write_text(text)
+    (venv.parent / "loose").write_text(text)
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and REFERENCES not in result.stderr, result.stderr
+    assert venv.exists() and not orphan.exists()
+
+
+def test_prek_environments_bucket_pointers_count_as_references(home, tmp_path, now):
     root = tmp_path / "prek"
     held = archive(root, "a1", now)
     orphan = archive(root, "a3", now)
-    group = put(uv_dir(root), "environments-v2", "g", "f").parent
-    relative(group, "env", held)
+    group = put(uv_dir(root), "environments-v2", "g", ".f").parent
+    write_pointer(group / "env", held)
     assert chore(home, now, root=root).returncode == 0
     for path in (group, *group.rglob("*")):
         stamp(path, now + 2 * DAY)
     result = chore(home, now + 3 * DAY, root=root)
     assert result.returncode == 0, result.stderr
     assert held.exists() and not orphan.exists()
+
+
+both = pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+
+
+@both
+def test_prek_environment_in_its_uv_cache_keeps_only_the_archives_that_it_links_to(
+    home, tmp_path, now, finished
+):
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    environment = make_environment(uv_dir(root), tmp_path, finished=finished)
+    link(environment, "lib/site-packages/foo.py", held / "data")
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and REFERENCES not in result.stderr, result.stderr
+    assert environment.exists() and held.exists() and not orphan.exists()
+    result = nights(home, now, root=root)
+    assert result.returncode == 0 and REFERENCES not in result.stderr, result.stderr
+    assert not environment.exists() and not held.exists()
+
+
+def test_prek_dry_run_counts_no_link_of_an_environment_that_would_go(home, tmp_path, now):
+    root = tmp_path / "prek"
+    held = archive(root, "a1", now)
+    environment = make_environment(uv_dir(root), tmp_path)
+    link(environment, "lib/site-packages/foo.py", held / "data")
+    seed_state(home, "prek", [environment], now - 30 * DAY)
+    result = chore(home, now + 20 * DAY, root=root, env={"HOUSEKEEPING_DRY_RUN": "1"})
+    assert result.returncode == 0, result.stderr
+    for path in (environment, held):
+        assert f"would delete {path}" in result.stderr, result.stderr
+
+
+@both
+def test_prek_environment_in_an_archive_keeps_the_archives_that_it_links_to(
+    home, tmp_path, now, finished
+):
+    """The environment itself stays for its pointer, and not for its links to itself."""
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    pointer, environment = cached_environment(uv_dir(root), tmp_path, finished=finished)
+    link(environment, "lib/site-packages/foo.py", held / "data")
+    stamp(environment, now - 30 * DAY)
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and REFERENCES not in result.stderr, result.stderr
+    assert environment.exists() and held.exists() and not orphan.exists()
+    for night, stays in ((now + 3 * DAY, True), (now + 4 * DAY, False)):
+        result = chore(home, night, root=root)
+        assert result.returncode == 0 and REFERENCES not in result.stderr, result.stderr
+        assert not os.path.lexists(pointer) and not environment.exists()
+        assert held.exists() == stays  # the links were read before the environment went
+
+
+def test_prek_link_to_an_environment_is_a_pointer_and_no_environment(home, tmp_path, now):
+    root = tmp_path / "prek"
+    environment = make_environment(uv_dir(root), tmp_path, "env", bucket="archive-v0")
+    stamp(environment, now - 30 * DAY)
+    orphan = archive(root, "a3", now)
+    bucket = uv_dir(root) / "environments-v2"
+    bucket.mkdir()
+    write_link(bucket / "env", environment)
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    assert environment.exists() and not orphan.exists()
 
 
 def test_prek_venv_links_that_are_no_references_cause_no_doubt(home, tmp_path, now):
@@ -750,6 +881,24 @@ def doubt_pointer_to_elsewhere(root, venv, tmp_path, now):
         stamp(path, now + 2 * DAY)
 
 
+def doubt_half_written_pointer_file(root, venv, tmp_path, now):
+    unit = put(uv_dir(root), "wheels-v7", "url", "h", "p").parent.parent
+    (unit / "h" / "p").write_text("archive-v0/")
+    for path in (unit, *unit.rglob("*")):
+        stamp(path, now + 2 * DAY)
+
+
+def doubt_environment_with_a_link_to_a_directory_outside(root, venv, tmp_path, now):
+    environment = make_environment(uv_dir(root), tmp_path)
+    link(environment, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
+    stamp(environment / "pyvenv.cfg", now + 2 * DAY)
+
+
+def doubt_archived_environment_with_a_link_to_a_directory_outside(root, venv, tmp_path, now):
+    environment = make_environment(uv_dir(root), tmp_path, "env", bucket="archive-v0")
+    link(environment, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
+
+
 def doubt_pointer_bucket_that_is_a_file(root, venv, tmp_path, now):
     put(uv_dir(root), "sdists-v10")
 
@@ -772,6 +921,9 @@ def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
 
 DOUBTS = [
     doubt_pointer_to_elsewhere,
+    doubt_half_written_pointer_file,
+    doubt_environment_with_a_link_to_a_directory_outside,
+    doubt_archived_environment_with_a_link_to_a_directory_outside,
     doubt_pointer_bucket_that_is_a_file,
     doubt_pointer_bucket_that_is_a_symlink,
     doubt_directory_outside_hooks,
@@ -822,6 +974,17 @@ def test_prek_read_error_in_the_walk_is_one_error_and_keeps_every_archive(
     assert result.stderr.count(REFERENCES) == 1, result.stderr
     assert f"ERROR: prek: the {REFERENCES}" in result.stderr
     assert ", 1 errors" in result.stderr, result.stderr
+
+
+@pytest.mark.posix  # mode bits: a directory that can be listed but not searched
+@pytest.mark.parametrize("bucket", ["environments-v2", "archive-v0"])
+def test_prek_entry_that_may_be_an_environment_keeps_every_archive(home, tmp_path, now, bucket):
+    root = tmp_path / "prek"
+    orphan = archive(root, "a3", now)
+    with unlistable(make_environment(uv_dir(root), tmp_path, "env", bucket=bucket), 0o600):
+        result = chore(home, now, root=root)
+    assert result.returncode == 1 and ", 1 errors" in result.stderr, result.stderr
+    assert result.stderr.count(REFERENCES) == 1 and orphan.exists()
 
 
 def prek_context():

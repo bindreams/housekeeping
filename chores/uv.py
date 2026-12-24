@@ -301,16 +301,8 @@ class Cache:
         def scan() -> dict[Path, list[Path]]:
             if self.doubts:
                 raise Doubt(self.doubts[0])
-            refs = self.links.walk(
-                [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]],
-                files=True,
-                gone=set(self.environments),
-            )
-            archived = [archive for archive in self.archives() if is_environment(archive)]
-            for environment in [*self.environments, *archived]:  # no file in it is a pointer
-                self.links.walk([environment], into=refs, other=self.links.outside(environment))
-            self.links.check_names(refs, self.archives())
-            return refs
+            buckets = [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]]
+            return self.links.in_uv_cache(buckets, self.environments, self.archives)
 
         return unless_in_doubt(self.ctx, "uv", scan)
 
