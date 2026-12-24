@@ -131,10 +131,11 @@ def _load(path: Path) -> dict | None:
 def _sets_symlink(path: Path, *, user: bool = False) -> bool:
     """A file that exists but cannot be read or parsed counts as symlink mode (fail safe).
 
-    uv skips a user file that it has no permission to read, so the chore skips it too.
+    uv skips a user file that it has no permission to read, so the chore skips it too. Not on
+    Windows: `os.access` does not check the permissions there, so such a file counts as symlink mode.
     """
     if user and not os.access(path, os.R_OK):
-        return False  # uv skips a user file that it may not read; `read_foreign` would warn
+        return False  # `read_foreign` would warn
     try:
         data = _load(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -344,6 +345,8 @@ class Cache:
                 except OSError as error:
                     if known:
                         self.ctx.fail(f"{link}: {error}", link)
+                    else:
+                        log.debug(f"{link}: {error}")
                     continue
                 if archive is None or not known:
                     continue

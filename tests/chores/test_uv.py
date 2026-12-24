@@ -1276,6 +1276,48 @@ def test_referencing_bucket_that_cannot_be_looked_at_means_references_unknown(
     assert capsys.readouterr().err.count("the archive references are unknown") == 1
 
 
+@pytest.mark.parametrize("stray", ["environments-v2/x", "wheels-v7/x", "sdists-v10/x"])
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_a_stray_entry_outside_every_unit_keeps_the_archives_until_somebody_removes_it(
+    home, cache, tmp_path, now, stray, kind
+):
+    orphan = old_archive(cache, "a1", now)
+    path = cache / stray
+    path.parent.mkdir(parents=True)
+    path.write_text("x") if kind == "file" else path.symlink_to(tmp_path / "missing")
+    exe = uv_with_version(tmp_path).path
+    for night in (now, now + 20 * DAY):
+        result = chore(home, cache, night, uv_exe=exe)
+        assert result.returncode == 0, result.stderr
+        assert any("references are unknown" in w and str(path) in w for w in warnings_of(result))
+        assert os.path.lexists(path) and orphan.exists()
+    path.unlink()
+    result = chore(home, cache, now + 21 * DAY, uv_exe=exe)
+    assert result.returncode == 0 and not orphan.exists()
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_a_pointer_that_cannot_be_read_is_logged_also_when_the_references_are_unknown(
+    home, cache, tmp_path, monkeypatch, uvchore, now, capsys, known
+):
+    """Without references the failure is no new error: `references` reported why it has none."""
+    pointer, _ = link_archive(cache, "g", "h")
+    errors = Errors()
+    c = uvchore.Cache(SimpleNamespace(now=now, errors=errors, fail=errors.add), cache)
+    c.scan_root()
+
+    def fail(path):
+        raise OSError(errno.EIO, "boom", str(path))
+
+    monkeypatch.setattr(platform, "readlink", fail)
+    capsys.readouterr()
+    c.environment_units({} if known else None, False)
+    err = capsys.readouterr().err
+    assert len(errors) == known
+    if not known:
+        assert err.startswith("DEBUG:") and str(pointer) in err and "boom" in err
+
+
 def test_unknown_references_build_no_env_link_units(home, cache, tmp_path, now):
     link, archive = link_archive(cache, "g", "l", "a1")
     (cache / "sdists-v10").write_text("")

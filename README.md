@@ -350,7 +350,7 @@ The release commit and D differ only in the pin lines.
 - The chore needs uv 0.12.23 or newer. It reports an error for an older uv.
 - Without `root`, the chore asks uv for the cache with `uv cache dir`. It gives uv your `UV_CACHE_DIR`, which the runner passes as `HOUSEKEEPING_USER_UV_CACHE_DIR`. It never gives uv the private cache of the runner.
   The chore reports an error when `uv cache dir` prints an empty or relative path.
-- A pointer names an archive that uv still uses. On macOS and Linux, uv makes a symlink to the archive. On Windows, uv writes a small text file such as `archive-v0/<id>`. The chore reads both kinds on every system. Pointers are in `wheels-v*`, `sdists-v*` and `environments-v*`.
+- A pointer names an archive. On macOS and Linux, uv makes a symlink to the archive. On Windows, uv writes a small text file such as `archive-v0/<id>`. The chore reads both kinds on every system. Pointers are in `wheels-v*`, `sdists-v*` and `environments-v*`.
 - The chore follows a symlink at the root. It compares the symlinks that point into archives with the real path of the root.
 - The chore skips a symlink at `builds-v*`, `git-v*`, `interpreter-v*`, `python-v*`, `binaries-v*`, `osv-v*`, `archive-v*`, `simple-v*` or `flat-index-v*` in the root, and logs a warning.
 - The chore skips the night when uv holds the cache lock. A long-running uv process, such as a `uvx` MCP server, blocks the cleanup for as long as it runs.
@@ -362,7 +362,7 @@ The release commit and D differ only in the pin lines.
   On Windows, these files are `%APPDATA%\uv\uv.toml` and `%SYSTEMDRIVE%\ProgramData\uv\uv.toml`. There, uv and the chore ignore `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS`.
 - The chore cannot see a `uv.toml` or a `pyproject.toml` with `[tool.uv]` in the working directory of uv or a parent directory, such as `~/uv.toml`. It also cannot see the `--link-mode` flag.
   Such a setting can break an environment outside the cache after the cleanup.
-- The chore assumes the symlink link mode when it cannot read or parse a `uv.toml` that uv uses. It also does this for a `uv.toml` that is larger than 64 KiB. Like uv, it skips a user `uv.toml` that it has no permission to read.
+- The chore assumes the symlink link mode when it cannot read or parse a `uv.toml` that uv uses. It also does this for a `uv.toml` that is larger than 64 KiB. On macOS and Linux, it skips a user `uv.toml` that it has no permission to read, as uv does. On Windows, such a file also causes this assumption.
   A relative `UV_CONFIG_FILE` also causes this assumption, and so does a relative `APPDATA` on Windows. A relative `XDG_CONFIG_DIRS` entry causes it only before the first entry with a `uv/uv.toml` file. The chore logs a warning for each assumption.
 - Put `UV_LINK_MODE` into the scheduler file. Also put `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `UV_CONFIG_FILE` there, each one that you set.
   The scheduler does not read the shell profile, and the chore reads these variables from its own environment.
@@ -373,6 +373,7 @@ The release commit and D differ only in the pin lines.
   - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
   - A file in a pointer directory should be a pointer and is none, for example a half-written one.
 - Such a file or symlink goes with its unit after 2 days without use, and the chore then deletes archives again.
+  A file or symlink directly in `wheels-v*`, `sdists-v*` or `environments-v*` belongs to no unit. Neither does a directory in `environments-v*/<hash>`, or a symlink there that names no archive. The archives then stay until you remove the entry that the log names.
 - The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
 
 ### npm
