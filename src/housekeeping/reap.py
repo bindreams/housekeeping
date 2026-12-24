@@ -435,6 +435,10 @@ def remove_empty(ctx: Context, directories: Iterable[Path], *, log_units: bool =
             removed = remove_if_empty(directory)
         except Vanished:
             continue
+        except InUse:
+            if log_units:
+                log.info(f"kept {directory}: in use")
+            continue
         except OSError as error:
             ctx.fail(f"{directory}: {error}", directory)
             continue
@@ -443,14 +447,16 @@ def remove_empty(ctx: Context, directories: Iterable[Path], *, log_units: bool =
 
 
 def remove_if_empty(directory: Path) -> bool | str:
-    """True, or why the directory stays. Raises `Vanished` when it is gone."""
+    """True, or why the directory stays. Raises `Vanished` when it is gone, and `InUse`."""
     try:
-        directory.rmdir()
+        with platform.open_dir(directory.parent, grantable=False) as parent:
+            parent.rmdir(directory.name)
     except FileNotFoundError as error:
         raise Vanished(error.errno, error.strerror, error.filename) from error
     except OSError as error:
         if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
             return "not empty"
+        error.filename = str(directory)  # POSIX gives only the name
         raise
     return True
 

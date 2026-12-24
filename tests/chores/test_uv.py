@@ -2015,6 +2015,20 @@ def test_an_unknown_in_use_check_keeps_an_idle_empty_group_dir(
     assert len(ctx.errors) == 1 and "nothing is deleted" in ctx.errors[0]
 
 
+@pytest.mark.windows
+def test_an_empty_group_dir_that_a_process_holds_is_kept_as_in_use(
+    cache, now, empty_group, uvchore, monkeypatch, capsys
+):
+    clean_with(uvchore, monkeypatch, cache, now, frozenset)
+    capsys.readouterr()
+    with platform.open_dir(empty_group, grantable=False):
+        ctx = clean_with(uvchore, monkeypatch, cache, now + 3 * DAY, frozenset)
+    assert empty_group.exists() and ctx.errors == [] and ctx.deleted == 0
+    assert f"kept {empty_group}: in use" in capsys.readouterr().err
+    clean_with(uvchore, monkeypatch, cache, now + 6 * DAY, frozenset)
+    assert not empty_group.exists()
+
+
 @pytest.mark.parametrize("change", ["filled", "removed"])
 def test_an_empty_group_dir_that_changes_before_its_delete_is_no_error(
     home, cache, tmp_path, now, empty_group, uvchore, monkeypatch, change
@@ -2281,6 +2295,16 @@ def test_config_root_wins_over_the_user_uv_cache_dir(home, tmp_path, now):
         assert result.returncode == 0, result.stderr
     assert [call.args for call in fake.calls] == [("--version",)] * 2
     assert not root_unit.exists() and user_unit.exists()
+
+
+@pytest.mark.windows
+def test_an_emptied_directory_that_a_process_holds_is_kept_as_in_use(empty_group, uvchore, capsys):
+    errors = Errors()
+    ctx = SimpleNamespace(errors=errors, fail=errors.add)
+    with platform.open_dir(empty_group, grantable=False):
+        uvchore.remove_empty(ctx, {empty_group})
+    assert empty_group.exists() and errors == []
+    assert f"kept {empty_group}: in use" in capsys.readouterr().err
 
 
 @pytest.mark.posix  # refuses an rmdir by mode bits; `unwritable` on Windows refuses only new entries
