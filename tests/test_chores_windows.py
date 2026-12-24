@@ -4,6 +4,7 @@ import _thread
 import _winapi
 import ctypes
 import functools
+import gc
 import logging
 import msvcrt
 import operator
@@ -338,6 +339,14 @@ def _refuse_by_psutil(self):
     raise psutil.AccessDenied(self.pid)
 
 
+def _handles():
+    """The handles of this process, without those that the garbage of earlier tests holds. A
+    collection during the test would close them.
+    """
+    gc.collect()
+    return psutil.Process().num_handles()
+
+
 @pytest.mark.parametrize(
     ("owner", "name", "refusal"),
     [
@@ -354,7 +363,7 @@ def test_a_start_that_fails_leaves_no_process_and_no_handle(
     started.clear()
     monkeypatch.setattr(owner, name, refusal)
     with open(os.devnull, "wb") as null:
-        before = psutil.Process().num_handles()
+        before = _handles()
         status = run("", out=null.fileno())
         assert all(process.returncode is not None for process in started)
         started.clear()  # each holds its process handle
@@ -365,7 +374,7 @@ def test_a_start_that_fails_leaves_no_process_and_no_handle(
 def test_a_program_that_does_not_exist_cannot_start():
     with open(os.devnull, "wb") as null:
         out, env = null.fileno(), dict(os.environ)
-        before = psutil.Process().num_handles()
+        before = _handles()
         status = chores.run(
             ["no-such-program"], env=env, cwd=None, out=out, timeout=60.0, logger=LOGGER
         )
