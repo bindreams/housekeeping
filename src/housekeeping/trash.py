@@ -88,7 +88,8 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
     paths = members(unit)
     for path in paths:
         check_mounts(path)
-    errors: list[OSError] = []
+    leftover: Leftover | None = None  # the first; it carries the others
+    others: list[OSError] = []
     moved: list[_Moved] = []
     try:
         for index, path in enumerate(paths):
@@ -98,13 +99,14 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
                 if _may_exist(path):
                     raise
     except OSError as error:
-        refusal = _roll_back(moved)
+        leftover = _roll_back(moved)
         kept = isinstance(error, _NoTrashDir)
-        if refusal is None:
+        if leftover is None:
             if kept:
                 return RemoveOutcome((), kept=True)
             raise
-        errors += [refusal] if kept else [refusal, error]
+        if not kept:
+            others.append(error)
     if not moved:
         raise Vanished(errno.ENOENT, os.strerror(errno.ENOENT), str(paths[0]))
     for member in moved:
@@ -113,16 +115,17 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
         except InUse as error:
             log.info(f"{member.entry} is open elsewhere, so a later purge deletes it: {error}")
         except Leftover as error:
-            errors.append(error)
+            if leftover is None:
+                leftover = error
+            else:
+                others.append(error)
         else:
             if not member.in_trash:
                 log.info(f"deleted in place: no trash dir on {_mount_of(member.path)}")
     removed = tuple(member.index for member in moved)
-    if errors:
-        first, *others = errors
-        assert isinstance(first, Leftover)
-        first.removed, first.others = removed, tuple(others)
-        raise first
+    if leftover is not None:
+        leftover.removed, leftover.others = removed, tuple(others)
+        raise leftover
     return RemoveOutcome(removed, kept=False)
 
 
