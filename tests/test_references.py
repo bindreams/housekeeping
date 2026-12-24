@@ -399,8 +399,9 @@ def test_a_root_below_a_src_directory_or_in_a_venv_changes_nothing(tmp_path):
     }
 
 
-def test_a_pointer_file_that_cannot_be_read_is_an_os_error(uv):
-    path = pointer(uv / "wheels-v7" / "x" / "p")
+@pytest.mark.parametrize("place", ["x/p", "p"])
+def test_a_pointer_file_that_cannot_be_read_is_an_os_error(uv, place):
+    path = pointer(uv / "wheels-v7" / place)
     ignored = []
     with unlistable(path):
         with pytest.raises(OSError):

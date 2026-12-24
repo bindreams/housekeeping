@@ -68,8 +68,9 @@ class Archives:
         the kernel does it, and the last name is kept: a link to a symlink names that symlink. A
         link that names no archive or `leads_away` gives None.
 
-        A regular file below `root` must be a pointer file, or it raises `Doubt`. None for a file
-        where no pointer can be: with a name that uv skips or a leading dot, in an unpacked source
+        A regular file below `root` must be a pointer file, or it raises `Doubt`. Directly in a
+        bucket, where uv writes no pointer, a file that is none gives None. So does a file where
+        no pointer can be: with a name that uv skips or a leading dot, in an unpacked source
         distribution, or in a venv. Anything else gives None.
 
         An OSError means that the target is not known, so the path may name any archive.
@@ -105,7 +106,11 @@ class Archives:
         return self.root / parts[0] / parts[1]
 
     def _named_in(self, path: Path) -> Path | None:
-        """The archive that a file names. `Doubt` for a file that should be a pointer and is none."""
+        """The archive that a file names. `Doubt` for a file that should be a pointer and is none.
+
+        uv (0.12.23 and 0.14.0) writes no pointer directly into a bucket. One there still counts,
+        and None for any other file there.
+        """
         if path.name.startswith(".") or path.name.lower().endswith(_NO_POINTER):
             return None
         if not stat.S_ISREG(platform.lstat(path).st_mode):
@@ -114,6 +119,8 @@ class Archives:
             text = read_up_to(fd, _MAX_POINTER_BYTES + 1)
         found = _POINTER.fullmatch(text)
         if found is None or len(text) > _MAX_POINTER_BYTES:
+            if path.parent.parent == self.root:
+                return None
             raise Doubt(f"{path} is a file that names no archive")
         bucket, name = found.groups()
         return self.root / bucket.decode() / name.decode()
@@ -121,14 +128,15 @@ class Archives:
     def _can_hold_pointers(self, directory: Path) -> bool:
         """Whether a file in `directory`, which is below `root`, can be a pointer.
 
-        Not in a venv, and not below the `src` into which uv unpacks a source distribution. uv does
-        so only in `sdists-v*`, and never above `sdists-v*/url/<h>/<revision>/src`. Any other `src`
-        is the name of a package, whose pointers count.
+        Not in a venv, which a bucket itself never is, and not below the `src` into which uv
+        unpacks a source distribution. uv does so only in `sdists-v*`, and never above
+        `sdists-v*/url/<h>/<revision>/src`. Any other `src` is the name of a package, whose
+        pointers count.
         """
         parts = directory.relative_to(self.root).parts
         if parts and fnmatch.fnmatchcase(parts[0], "sdists-v*") and "src" in parts[4:]:
             return False
-        above = (self.root.joinpath(*parts[: n + 1]) for n in range(len(parts)))
+        above = (self.root.joinpath(*parts[: n + 1]) for n in range(1, len(parts)))
         return not any(_exists(each / "pyvenv.cfg") for each in above)
 
     def leads_away(self, link: Path) -> bool:

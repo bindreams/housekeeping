@@ -1454,15 +1454,41 @@ def test_referencing_bucket_that_cannot_be_looked_at_means_references_unknown(
     assert capsys.readouterr().err.count("the archive references are unknown") == 1
 
 
-@pytest.mark.parametrize("stray", ["environments-v2/x", "wheels-v7/x", "sdists-v10/x"])
-@pytest.mark.parametrize("kind", ["file", "link"])
-def test_a_stray_entry_outside_every_unit_keeps_the_archives_until_somebody_removes_it(
-    home, cache, tmp_path, now, stray, kind
+in_each_bucket = pytest.mark.parametrize("bucket", ["environments-v2", "wheels-v7", "sdists-v10"])
+
+
+@in_each_bucket
+@pytest.mark.parametrize("name", ["x", "pyvenv.cfg"])
+def test_a_stray_file_directly_in_a_pointer_bucket_changes_nothing(
+    home, cache, tmp_path, now, bucket, name
+):
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    write_pointer_file(make_dir(cache / bucket / "g") / "h", held)
+    stray = cache / bucket / name
+    stray.write_text("x")
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists() and not orphan.exists() and stray.exists()
+
+
+@in_each_bucket
+def test_a_pointer_file_directly_in_a_pointer_bucket_keeps_its_archive(
+    home, cache, tmp_path, now, bucket
+):
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    write_pointer_file(make_dir(cache / bucket) / "p", held)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists() and not orphan.exists()
+
+
+@in_each_bucket
+def test_a_stray_link_directly_in_a_pointer_bucket_keeps_the_archives_until_somebody_removes_it(
+    home, cache, tmp_path, now, bucket
 ):
     orphan = old_archive(cache, "a1", now)
-    path = cache / stray
-    path.parent.mkdir(parents=True)
-    path.write_text("x") if kind == "file" else path.symlink_to(tmp_path / "missing")
+    path = make_dir(cache / bucket) / "x"
+    path.symlink_to(tmp_path / "missing")
     exe = uv_with_version(tmp_path).path
     for night in (now, now + 20 * DAY):
         result = chore(home, cache, night, uv_exe=exe)

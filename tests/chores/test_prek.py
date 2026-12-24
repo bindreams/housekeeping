@@ -704,6 +704,16 @@ def test_prek_pointer_keeps_its_archive_until_the_pointer_goes(home, tmp_path, n
     assert REFERENCES not in result.stderr
 
 
+def test_prek_stray_file_directly_in_a_pointer_bucket_counts_only_as_a_pointer(home, tmp_path, now):
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    stray = put(uv_dir(root), "wheels-v7", "x")
+    write_pointer_file(stray.with_name("p"), held)
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    assert held.exists() and not orphan.exists() and stray.exists()
+
+
 def test_prek_dry_run_reports_the_archive_of_a_unit_that_would_go(home, tmp_path, now):
     """The unit that would go holds no reference, so its archive would go too."""
     root = tmp_path / "prek"
