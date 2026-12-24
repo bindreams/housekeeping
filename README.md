@@ -436,12 +436,14 @@ The release commit and D differ only in the pin lines.
   Before the chore deletes the directory, it deletes the rows of the directory from `db.db`.
   pre-commit stores real paths. The chore compares the real path of the directory with the real path of each row, so a row that uses another spelling of the path also goes.
   The next pre-commit run clones the repository again.
+  When the directory cannot move, for example because a program on Windows has a file in it open, the chore puts the rows back.
+  When the rows cannot go back, that is an error, and the next pre-commit run clones the repository although the directory is still there.
 - The chore opens `db.db` for writing only. It never creates the file, and it never waits for the database.
   When another process holds the database, the chore keeps the directory for that night.
 - A `db.db` that is missing, is not a database, or has no `repos` table counts as no rows. The chore deletes the directory.
   Any other database error is an error. The chore keeps the directory.
 - A `db.db` that is not a regular file (a symlink, a directory or a FIFO) keeps every `repo*` directory for the night.
-  The chore does not open it, and logs one warning. The rows cannot go, and a directory without its rows breaks pre-commit.
+  The chore does not open it, and logs one warning. The rows cannot go, and a row without its directory breaks pre-commit.
 - A `patch*` file goes 90 days after its creation. It can hold your unstaged changes.
 - pre-commit takes `<root>/.lock` to create `db.db` and to install a repository. It does not take the lock to run a hook.
   The chore skips the night when pre-commit holds the lock. The in-use check protects a running hook.

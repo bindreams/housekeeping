@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import os
 import sqlite3
 import time
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import (
     WINDOWS,
+    deny_unlink,
     dll_in,
     fake_tool,
     hold_lock,
@@ -15,6 +17,7 @@ from conftest import (
     simulate_now,
     stamp,
 )
+from dirfixtures import load_chore
 from hookfixtures import (
     make_hook_repo,
     make_project,
@@ -26,6 +29,9 @@ from hookfixtures import (
     tool_waits_for_lock,
     without,
 )
+from test_trash import refuse
+
+from housekeeping.platform import InUse
 
 DAY = 86400
 SCHEMA = (
@@ -85,6 +91,22 @@ def paths_in(root):
     return repos, configs
 
 
+def rows_in(root):
+    """Every column of the repos table."""
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        return sorted(db.execute("SELECT * FROM repos"))
+
+
+def night_in_process(monkeypatch, root, at):
+    """Run the chore in this process, so that a test can refuse a step. Return the exit code."""
+    monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
+    monkeypatch.setenv("PRE_COMMIT_HOME", str(root))
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(at))
+    with pytest.raises(SystemExit) as stop:
+        load_chore("pre-commit").main()
+    return stop.value.code
+
+
 @pytest.fixture
 def project(home, tmp_path):
     """A project with a hook from a local repository, and the environment that runs pre-commit."""
@@ -119,6 +141,20 @@ def test_pre_commit_repo_reaped_with_db_rows(home, tmp_path, project, now):
     again = pre_commit(env, work, "run", "--all-files")
     assert "Passed" in again.stdout, again.stdout
     assert len(paths_in(root)[0]) == 2
+
+
+@pytest.mark.precommit
+def test_pre_commit_clones_nothing_after_a_refused_move(home, tmp_path, project, now, monkeypatch):
+    env, work = project
+    root = Path(env["PRE_COMMIT_HOME"])
+    pre_commit(env, work, "run", "--all-files")
+    (cloned,) = root.glob("repo*")
+    assert chore(home, now, root=root).returncode == 0
+    refuse(monkeypatch, cloned, PermissionError(errno.EACCES, "denied", str(cloned)))
+    assert night_in_process(monkeypatch, root, now + 3 * DAY) == 1
+    again = pre_commit(env, work, "run", "--all-files")
+    assert "Passed" in again.stdout, again.stdout
+    assert list(root.glob("repo*")) == [cloned]
 
 
 @pytest.mark.precommit
@@ -408,6 +444,75 @@ def test_pre_commit_row_stored_in_another_case_is_deleted(home, tmp_path, now):
     assert result.returncode == 0, result.stderr
     assert not folder.exists()
     assert paths_in(root)[0] == ["/elsewhere/repoabc"]
+
+
+REFUSALS = [PermissionError(errno.EACCES, "denied"), InUse(errno.EBUSY, "in use")]
+
+
+@pytest.mark.parametrize("error", REFUSALS, ids=["denied", "in use"])
+def test_a_refused_move_puts_the_rows_back_whole(home, tmp_path, now, monkeypatch, capsys, error):
+    root, alias = tmp_path / "pre-commit", tmp_path / "alias"
+    folder = unit(root)
+    alias.symlink_to(root)
+    make_db(root, ("a", "1", str(folder)), ("b", "2", str(alias / "repoabc")), ("c", "3", "/other"))
+    with contextlib.closing(sqlite3.connect(root / "db.db")) as db:
+        db.execute("ALTER TABLE repos ADD COLUMN newer")  # a later pre-commit may add one
+        db.execute("UPDATE repos SET newer = 'x' || ref")
+        db.commit()
+    rows = rows_in(root)
+    assert chore(home, now, root=root).returncode == 0
+    at_the_move = []
+    refuse(monkeypatch, folder, error, before=lambda: at_the_move.extend(rows_in(root)))
+    code = night_in_process(monkeypatch, root, now + 3 * DAY)
+    assert at_the_move == [
+        ("c", "3", "/other", "x3")
+    ]  # a crash here leaves no row without a directory
+    assert folder.exists() and rows_in(root) == rows
+    log = capsys.readouterr().err
+    if isinstance(error, InUse):
+        assert code == 0 and f"kept {folder}: in use" in log
+    else:
+        assert code == 1 and f"{folder}: {error}" in log and "1 errors" in log
+
+
+def test_rows_that_cannot_go_back_are_an_error_that_names_the_repository(
+    home, tmp_path, now, monkeypatch, capsys
+):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("a", "1", str(folder)))
+    assert chore(home, now, root=root).returncode == 0
+    with contextlib.closing(sqlite3.connect(root / "db.db", isolation_level=None)) as blocker:
+        busy = lambda: blocker.execute("BEGIN EXCLUSIVE")
+        refuse(monkeypatch, folder, InUse(errno.EBUSY, "in use"), before=busy)
+        assert night_in_process(monkeypatch, root, now + 3 * DAY) == 1
+    assert folder.exists()
+    log = capsys.readouterr().err
+    assert f"{folder}: its rows cannot go back into db.db: database is locked" in log
+
+
+def test_a_repository_that_moved_but_is_not_fully_deleted_gets_no_rows_back(
+    home, tmp_path, now, monkeypatch
+):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("a", "1", str(folder)))
+    assert chore(home, now, root=root).returncode == 0
+    deny_unlink(monkeypatch, root, "file")
+    assert night_in_process(monkeypatch, root, now + 3 * DAY) == 1
+    assert not folder.exists() and rows_in(root) == []
+
+
+@pytest.mark.windows
+def test_an_open_data_file_keeps_the_repository_and_its_rows(home, tmp_path, now):
+    root = tmp_path / "pc"
+    folder = unit(root)
+    make_db(root, ("a", "1", str(folder)))
+    with open(folder / "file"):
+        result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert f"kept {folder}: in use" in result.stderr
+    assert (folder / "file").exists() and rows_in(root) == [("a", "1", str(folder))]
 
 
 @pytest.mark.windows

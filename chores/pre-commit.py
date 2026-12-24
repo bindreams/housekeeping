@@ -81,7 +81,7 @@ def clean(ctx: Context, guard: Guard, root: Path) -> None:
             patches.append(path)
     db = root / "db.db"
     kept = db_problem(guard, db) if repos else None
-    reap(ctx, repos, idle=TRACKED, delete=forgetter(ctx, db), keep=lambda _: kept)
+    reap(ctx, repos, idle=TRACKED, delete=forgetter(ctx, guard, db), keep=lambda _: kept)
     reap(ctx, patches, age=RESCUE)
 
 
@@ -102,38 +102,61 @@ def db_problem(guard: Guard, db: Path) -> str | None:
     return "db is not a regular file"
 
 
-def forgetter(ctx: Context, db: Path) -> Callable[[Unit], bool | str]:
-    """The delete step of a repository: its `db.db` rows first, then the directory."""
+def forgetter(ctx: Context, guard: Guard, db: Path) -> Callable[[Unit], bool | str]:
+    """The delete step of a repository: its `db.db` rows first, then the directory.
+
+    A row without its directory breaks pre-commit, also after a crash between the two steps. When
+    the directory cannot move, its rows go back. The caller holds pre-commit's lock, so
+    pre-commit adds no such row meanwhile.
+    """
 
     def delete(unit: Unit) -> bool | str:
         trash.check_mounts(unit)  # a refused unit keeps its rows
-        reason = drop_rows(ctx, db, unit)
-        if reason:
-            return reason
-        trash.remove(unit, ctx.config)
+        rows = drop_rows(ctx, db, unit)
+        if isinstance(rows, str):
+            return rows
+        try:
+            trash.remove(unit, ctx.config)
+        except BaseException:
+            if rows and guard.mode(unit) is not None:
+                put_back(ctx, db, unit, rows)
+            raise
         return True
 
     return delete
 
 
-def drop_rows(ctx: Context, db: Path, unit: Path) -> str | None:
-    """Delete the rows of `unit`. Return None if the unit may go, else the reason to keep it.
+def connect(db: Path) -> contextlib.closing[sqlite3.Connection]:
+    """`mode=rw` never creates the file, and `timeout=0` never waits for a lock."""
+    return contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=rw", uri=True, timeout=0))
+
+
+def drop_rows(ctx: Context, db: Path, unit: Path) -> list[tuple] | str:
+    """Delete the rows of `unit`. Return them if the unit may go, else the reason to keep it.
 
     A row may hold a spelling of the path that differs from the unit's (the cache was once
     reached through a symlink, or in another case). So both sides compare by canonical real
-    path, the unit's taken before any rename, in one transaction. `mode=rw` never creates the
-    file, and `timeout=0` never waits for a lock.
+    path, the unit's taken before any rename, in one transaction.
     """
     target = canonical(os.path.realpath(unit))
     try:
-        uri = db.as_uri() + "?mode=rw"
-        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
-            rows = conn.execute("SELECT rowid, path FROM repos").fetchall()
-            stale = [(rowid,) for rowid, path in rows if real_form(path) == target]
-            conn.executemany("DELETE FROM repos WHERE rowid = ?", stale)
+        with connect(db) as conn, conn:
+            rows = conn.execute("SELECT rowid, path, * FROM repos").fetchall()
+            stale = [row for row in rows if real_form(row[1]) == target]
+            conn.executemany("DELETE FROM repos WHERE rowid = ?", [row[:1] for row in stale])
     except sqlite3.Error as error:
-        return judge(ctx, db, unit, error)
-    return None
+        return judge(ctx, db, unit, error) or []
+    return [row[2:] for row in stale]
+
+
+def put_back(ctx: Context, db: Path, unit: Path, rows: list[tuple]) -> None:
+    """Insert the rows that `drop_rows` returned. A failure is an error of the run."""
+    values = ", ".join("?" * len(rows[0]))
+    try:
+        with connect(db) as conn, conn:
+            conn.executemany(f"INSERT INTO repos VALUES ({values})", rows)
+    except sqlite3.Error as error:
+        ctx.fail(f"{unit}: its rows cannot go back into {db.name}: {error}")
 
 
 def real_form(path: object) -> str | None:
