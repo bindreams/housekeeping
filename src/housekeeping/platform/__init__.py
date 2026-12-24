@@ -37,7 +37,8 @@ is missing stays as it is spelled. Raises OSError when Windows cannot open what 
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
 woken_by_signals(): a context manager that yields what ChoreProcess.start takes as `signals`, so
-that a signal ends the wait. Leave it after `finish` or `kill_tree`.
+that a signal ends the wait. Leave it after `finish` or `kill_tree`. Raises OSError when the
+system refuses what it needs.
 ChoreProcess: a started chore in a group of its own. After `wait` has returned, `finish` gives the
 exit code. Otherwise kill_tree kills the group. Only one of the two is called, and once. Only during
 `wait` may a signal handler raise. On POSIX, a killed process may still be ending when kill_tree
@@ -64,7 +65,7 @@ raise_file_limit(): raise the open-file limit; returns a list of each `Note` to 
 
 import sys
 
-from housekeeping.platform._common import Dir, InUse, InUseUnknown, Note, woken_by_signals
+from housekeeping.platform._common import Dir, InUse, InUseUnknown, Note
 
 if sys.platform == "darwin":
     from housekeeping.platform._macos import (
@@ -91,6 +92,7 @@ if sys.platform == "darwin":
         sync_file,
         try_lock,
         used_paths,
+        woken_by_signals,
         writable,
     )
 elif sys.platform == "win32":
@@ -118,6 +120,7 @@ elif sys.platform == "win32":
         sync_file,
         try_lock,
         used_paths,
+        woken_by_signals,
         writable,
     )
 else:
@@ -145,6 +148,7 @@ else:
         sync_file,
         try_lock,
         used_paths,
+        woken_by_signals,
         writable,
     )
 

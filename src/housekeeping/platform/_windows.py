@@ -8,6 +8,7 @@ import msvcrt
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -35,6 +36,7 @@ from housekeeping.platform._common import (
     call,
     command,
     ends_within,
+    woken_through,
 )
 
 __all__ = [
@@ -61,6 +63,7 @@ __all__ = [
     "sync_file",
     "try_lock",
     "used_paths",
+    "woken_by_signals",
     "writable",
 ]
 
@@ -862,6 +865,33 @@ def _file_path(path: str) -> str | None:
 
 
 # Chore processes -----
+
+
+def woken_by_signals() -> AbstractContextManager[socket.socket]:
+    return woken_through(_socket_pair)
+
+
+def _socket_pair() -> tuple[socket.socket, socket.socket]:
+    """Two sockets that are connected to each other. Raises OSError.
+
+    Not socket.socketpair: on Windows its `accept` waits for ever when its connection fails.
+    """
+    with ExitStack() as stack:
+        ours = stack.enter_context(socket.socket())
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            ours.connect(listener.getsockname())  # needs no accept, and raises when it fails
+            # The connection can still break. That makes `ours` readable: nobody writes to it yet.
+            select.select([listener, ours], [], [])
+            listener.setblocking(False)  # so with nothing to accept, it raises
+            theirs = stack.enter_context(listener.accept()[0])
+        theirs.setblocking(True)  # Windows gave it the mode of the listener
+        if theirs.getpeername() != ours.getsockname():
+            raise ConnectionError("Another program connected to the socket of the runner.")
+        stack.pop_all()
+        return theirs, ours
+
 
 _CREATE_SUSPENDED = 0x4
 

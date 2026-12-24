@@ -9,8 +9,10 @@ import logging
 import msvcrt
 import operator
 import os
+import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -27,7 +29,7 @@ from conftest import (
 )
 
 from housekeeping import chores, cli
-from housekeeping.platform import ChoreProcess, _win32
+from housekeeping.platform import ChoreProcess, _win32, _windows
 
 pytestmark = pytest.mark.windows
 LOGGER = logging.getLogger(__name__)
@@ -172,14 +174,14 @@ def test_a_kill_that_fails_is_logged_and_leaves_no_wakeup_descriptor_no_socket_a
     monkeypatch, waiting, caplog
 ):
     """The close of its job ends the chore."""
-    real, sockets, chore = socket.socketpair, [], []
+    real, sockets, chore = _windows._socket_pair, [], []
 
-    def socketpair():
+    def socket_pair():
         sockets.extend(pair := real())
         return pair
 
     before_wait(monkeypatch, lambda: chore.append(waiting()))
-    monkeypatch.setattr(socket, "socketpair", socketpair)
+    monkeypatch.setattr(_windows, "_socket_pair", socket_pair)
     monkeypatch.setattr(_win32, "terminate_job", _refuse)
     assert run(HOLD, timeout=0) == "timed out"
     assert "may still run" in _only_error(caplog)
@@ -354,7 +356,7 @@ def _handles_without_garbage():
         (_win32, "create_job", _refuse),
         (_win32, "assign_to_job", _refuse),
         (psutil.Process, "resume", _refuse_by_psutil),
-        (socket, "socketpair", _refuse),
+        (socket.socket, "accept", _refuse),
     ],
 )
 def test_a_start_that_fails_leaves_no_process_and_no_handle(
@@ -370,6 +372,43 @@ def test_a_start_that_fails_leaves_no_process_and_no_handle(
         started.clear()  # each holds its process handle
         assert handles() == before
     assert status.startswith("cannot start (")
+
+
+@pytest.mark.parametrize("failure", ["refused", "reset", "a stranger is first"])
+def test_a_connection_to_itself_that_fails_is_an_error_and_not_a_wait(monkeypatch, failure):
+    """The runner holds its lock meanwhile, so no later run could clean anything."""
+    connect, accept = socket.socket.connect, socket.socket.accept
+
+    def failing_connect(self, address):
+        if failure == "a stranger is first":
+            connect(other, address)
+            connect(self, address)
+            return
+        connect(self, other.getsockname())
+        if failure == "reset":
+            peer, _ = accept(other)
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+            peer.close()
+
+    def accept_without_a_wait(self):
+        ready = self.gettimeout() == 0 or select.select([self], [], [], 0)[0]
+        assert ready, "The accept would wait for ever."
+        return accept(self)
+
+    assert run("") == "ok"  # what the first start of a process keeps is there now
+    with socket.socket() as other, open(os.devnull, "wb") as null:
+        if failure != "a stranger is first":
+            other.bind(("127.0.0.1", 0))
+        if failure == "reset":
+            other.listen()
+        before = _handles_without_garbage()
+        with monkeypatch.context() as patch:
+            patch.setattr(socket.socket, "connect", failing_connect)
+            patch.setattr(socket.socket, "accept", accept_without_a_wait)
+            status = run("", out=null.fileno())
+        assert handles() == before
+    assert status.startswith("cannot start (")
+    assert run("") == "ok"
 
 
 def test_a_program_that_does_not_exist_cannot_start():

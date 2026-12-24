@@ -45,6 +45,7 @@ from housekeeping.platform._posix import (
     realpath,
     scandir,
     try_lock,
+    woken_by_signals,
     writable,
 )
 
@@ -72,6 +73,7 @@ __all__ = [
     "sync_file",
     "try_lock",
     "used_paths",
+    "woken_by_signals",
     "writable",
 ]
 

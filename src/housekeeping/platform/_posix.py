@@ -24,6 +24,7 @@ from housekeeping.platform._common import (
     GrantFailed,
     Note,
     ends_within,
+    woken_through,
 )
 
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -348,6 +349,10 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
         yield held
     finally:
         os.close(fd)
+
+
+def woken_by_signals() -> AbstractContextManager[socket.socket]:
+    return woken_through(socket.socketpair)
 
 
 class ChoreSession:

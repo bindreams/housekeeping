@@ -126,13 +126,17 @@ def ends_within(timeout: float, end: int, signals: socket.socket) -> bool:
 
 
 @contextmanager
-def woken_by_signals() -> Iterator[socket.socket]:
-    """A socket that has data once a signal with a handler arrived.
+def woken_through(
+    socket_pair: Callable[[], tuple[socket.socket, socket.socket]],
+) -> Iterator[socket.socket]:
+    """The `woken_by_signals` of each platform, which hands in its way to make two connected sockets.
+
+    It yields a socket that has data once a signal with a handler arrived.
 
     Enter and leave it only while no handler raises. Otherwise Python can keep the number of the
     closed descriptor, and write to whatever file gets it next.
     """
-    reader, writer = socket.socketpair()
+    reader, writer = socket_pair()
     with reader, writer:
         writer.setblocking(False)
         previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
