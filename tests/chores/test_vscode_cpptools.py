@@ -141,6 +141,13 @@ def test_default_root_on_linux(home, now):
     assert not old.exists()
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    old = make_dir(home / "AppData" / "Local" / "Microsoft" / "vscode-cpptools" / "aa")
+    nights(home, now)
+    assert not old.exists()
+
+
 def test_default_root_unit(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin") == home / "Library" / "Caches" / "vscode-cpptools"
@@ -157,3 +164,20 @@ def test_default_root_rejects_a_relative_xdg_cache_home(monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", "relative")
     with pytest.raises(ValueError, match="must be an absolute path"):
         module.default_root("linux")
+
+
+def test_default_root_on_windows_is_below_local_app_data(monkeypatch, tmp_path):
+    module = load_chore(CHORE)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))  # not read on Windows
+    assert module.default_root("win32") == tmp_path / "Microsoft" / "vscode-cpptools"
+
+
+@pytest.mark.parametrize("value", [None, "", "relative"])
+def test_default_root_on_windows_needs_an_absolute_local_app_data(monkeypatch, value):
+    module = load_chore(CHORE)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    with pytest.raises(ValueError, match="LOCALAPPDATA"):
+        module.default_root("win32")

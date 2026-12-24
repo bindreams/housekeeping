@@ -15,8 +15,10 @@ when it needs them. `ipch` itself is no unit: one active workspace must not keep
 precompiled headers of the others.
 
 Config key: `root`. Default: `<user cache>/vscode-cpptools`. This is `getCacheStoragePath` in
-vscode-cpptools v1.34.4 (`Extension/src/common.ts`): `~/Library/Caches` on macOS, and on Linux a
-non-empty `$XDG_CACHE_HOME` (even a relative one, which is an error here), else `~/.cache`.
+vscode-cpptools v1.36.0 (`Extension/src/common.ts`): `~/Library/Caches` on macOS, and on Linux a
+non-empty `$XDG_CACHE_HOME` (even a relative one, which is an error here), else `~/.cache`. On
+Windows it is `%LOCALAPPDATA%\\Microsoft`. Without that variable the extension names no place, and
+what its language server then uses is not known, so that is an error here.
 The extension has no environment variable for this path. Its setting `C_Cpp.intelliSenseCachePath`
 is in the VS Code settings, which the chore does not read, so set `root` for that setting.
 """
@@ -50,9 +52,14 @@ def main() -> None:
 
 
 def default_root(platform: str = sys.platform) -> Path:
-    """The cache directory of the extension. A relative `XDG_CACHE_HOME` is a ValueError."""
+    """The cache directory of the extension. A ValueError names the variable that gives none."""
     if platform == "darwin":
         return Path.home() / "Library" / "Caches" / "vscode-cpptools"
+    if platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        if not local or not Path(local).is_absolute():
+            raise ValueError(f"LOCALAPPDATA must be an absolute path, not {local!r}.")
+        return Path(local) / "Microsoft" / "vscode-cpptools"
     if xdg := os.environ.get("XDG_CACHE_HOME"):
         if not os.path.isabs(xdg):
             raise ValueError(f"XDG_CACHE_HOME must be an absolute path, not {xdg!r}.")
