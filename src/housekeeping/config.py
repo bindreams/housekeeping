@@ -20,7 +20,7 @@ _DEFAULT_SIZE = 10 * 1024 * 1024
 
 
 class ConfigError(ValueError):
-    """The config file is not valid."""
+    """The config file or the home directory cannot be used."""
 
 
 def _xdg(variable: str, fallback: str) -> Path:
@@ -173,7 +173,19 @@ def _age(value: Any) -> float | None:
     return _positive("age", value, humanfriendly.parse_timespan, float)
 
 
+def _check_home() -> None:
+    """The caches, the state and the trash of a relative home would be below the working directory.
+
+    `expanduser` leaves the `~` when nothing names a home.
+    """
+    home = os.path.expanduser("~")
+    if not Path(home).is_absolute():
+        raise ConfigError(f"the home directory must be an absolute path, not {home!r}.")
+
+
 def load() -> Config:
+    """The config of a run. The runner and each chore call it before anything else."""
+    _check_home()
     data = _read(config_dir() / "config.yaml")
     log = _section(data, "log")
     rotate = _section(log, "rotate")

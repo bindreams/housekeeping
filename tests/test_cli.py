@@ -121,6 +121,22 @@ def test_runs_in_name_order(env, monkeypatch):
     assert (env / "order").read_text().split() == ["a", "b", "c"]
 
 
+@pytest.mark.parametrize("xdg", [False, True], ids=["default", "xdg"])
+def test_a_home_that_is_not_absolute_stops_the_run(env, monkeypatch, capsys, xdg):
+    """The runner would put its state, its trash and its uv cache below the working directory."""
+    work = env / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("USERPROFILE" if WINDOWS else "HOME", "relative")
+    if xdg:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(env / "config"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(env / "state"))
+        chore("a.py", "print('ran')")
+    assert cli.main(["run"]) == 1
+    assert "home directory" in capsys.readouterr().err
+    assert uv_calls(env) == [] and list(work.iterdir()) == []
+
+
 def test_failure_does_not_stop_others(env, monkeypatch):
     monkeypatch.setenv("ORDER", str(env / "order"))
     chore("a.py", "raise SystemExit(3)")

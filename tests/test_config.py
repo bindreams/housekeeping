@@ -7,6 +7,7 @@ from housekeeping import config
 from housekeeping.config import Config, ConfigError, expand
 
 MIB = 1024 * 1024
+RELATIVE = ["relative", ".", pytest.param("/no-drive", marks=pytest.mark.windows)]
 
 
 @pytest.fixture
@@ -333,3 +334,21 @@ def test_relative_xdg_dirs_are_ignored(home, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", "rel/state")
     assert config.config_dir() == home / ".config" / "housekeeping"
     assert config.state_dir() == home / ".local/state" / "housekeeping"
+
+
+@pytest.mark.parametrize("value", RELATIVE)
+def test_a_home_that_is_not_absolute_is_an_error(tmp_path, monkeypatch, value):
+    """Also when nothing of housekeeping is in it: a chore looks for the caches there."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "c"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "s"))
+    monkeypatch.setenv("USERPROFILE" if sys.platform == "win32" else "HOME", value)
+    with pytest.raises(ConfigError, match="home directory"):
+        config.load()
+
+
+@pytest.mark.windows  # POSIX asks the password database, which names a home here
+def test_an_unknown_home_is_an_error(monkeypatch):
+    for name in ("USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ConfigError, match="home directory"):
+        config.load()

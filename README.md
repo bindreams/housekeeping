@@ -209,6 +209,7 @@ The file `config.yaml` in the config directory is optional.
 In every string value except `log.rotate.age` and `log.rotate.size`, the runner expands `${VAR}` and `${VAR:-default}` first.
 Then the runner expands `~`. On Windows, `~` is `%USERPROFILE%`.
 An empty variable counts as unset.
+When the home directory is not an absolute path, the runner and each chore stop with an error and change nothing.
 
 On Windows, a backslash only separates the parts of a path. Only `${` starts a variable, and every other `$` stays, as in `\\server\D$`.
 The `root` of a chore must start with a drive or a share. A root such as `\caches` is an error.

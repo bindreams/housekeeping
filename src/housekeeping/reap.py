@@ -15,7 +15,7 @@ import humanfriendly
 
 from housekeeping import config as config_module
 from housekeeping import log, platform, trash
-from housekeeping.config import Config
+from housekeeping.config import Config, ConfigError
 from housekeeping.errors import Errors
 from housekeeping.evidence import last_used, look
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
@@ -42,9 +42,16 @@ class Context:
 
     @classmethod
     def start(cls, chore: str) -> "Context":
-        """Take the chore lock for the life of the process. Exit 0 if another run holds it."""
+        """Take the chore lock for the life of the process. Exit 0 if another run holds it.
+
+        Exit 1 before any change if the config or the home directory cannot be used.
+        """
         dry = dry_run()
-        config = config_module.load()
+        try:
+            config = config_module.load()
+        except ConfigError as error:
+            log.error(f"{chore}: {error}")
+            raise SystemExit(1) from error
         state_dir = config_module.state_dir()
         if not dry:
             state_dir.mkdir(parents=True, exist_ok=True)
