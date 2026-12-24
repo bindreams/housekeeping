@@ -1,8 +1,10 @@
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from conftest import unlistable
 from dirfixtures import (
     chore,
     dry_run_changes_nothing,
@@ -105,7 +107,10 @@ def test_missing_root_is_no_error(home, root, now):
 
 @pytest.mark.posix
 def test_unsearchable_root_is_an_error(home, root, now):
-    """lstat of `downloads` fails with a permission error: the run reports it and exits 1."""
+    """lstat of `downloads` fails with a permission error: the run reports it and exits 1.
+
+    On Windows, a user passes through a directory without a right to it.
+    """
     (root / "downloads").mkdir(parents=True)
     root.chmod(0o600)  # no search permission
     try:
@@ -146,6 +151,23 @@ def test_default_root_on_linux(home, now, tmp_path):
     assert not xdg_old.exists()
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    local = home / "AppData" / "Local"
+    old = make_dir(local / "bazelisk" / "downloads" / "sha256" / "old")
+    nights(home, now)
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_default_root_on_windows_needs_local_app_data(monkeypatch, value):
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    with pytest.raises(ValueError, match="LocalAppData"):
+        load_chore(CHORE).default_root("win32")
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_default_root_unit(home, monkeypatch, platform):
     module = load_chore(CHORE)
@@ -180,6 +202,29 @@ def test_bazelisk_home_variables(home, monkeypatch):
     assert module.default_root("linux") == Path(os.path.abspath("/any"))
     monkeypatch.setenv("BAZELISK_HOME_LINUX", "")  # empty counts as not set
     assert module.default_root("linux") == Path(os.path.abspath("/any"))
+
+
+def test_bazelisk_home_variables_on_windows(home, monkeypatch):
+    module = load_chore(CHORE)
+    rc(home, f"BAZELISK_HOME_WINDOWS={DRIVE}/file-win\nBAZELISK_HOME_LINUX={DRIVE}/file-lin\n")
+    monkeypatch.setenv("BAZELISK_HOME", os.path.abspath("/any"))
+    monkeypatch.setenv("BAZELISK_HOME_LINUX", os.path.abspath("/lin"))
+    assert module.default_root("win32") == Path(os.path.abspath("/file-win"))
+    monkeypatch.setenv("BAZELISK_HOME_WINDOWS", os.path.abspath("/win"))
+    assert module.default_root("win32") == Path(os.path.abspath("/win"))
+    rc(home, "")
+    monkeypatch.setenv("BAZELISK_HOME_WINDOWS", "")  # empty counts as not set
+    assert module.default_root("win32") == Path(os.path.abspath("/any"))
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize(("value", "folder"), [("given", "given"), ("", "home"), (None, "home")])
+def test_a_tilde_on_windows_is_home_before_userprofile(home, monkeypatch, value, folder):
+    monkeypatch.delenv("HOME")
+    if value is not None:
+        monkeypatch.setenv("HOME", value and str(home.parent / value))
+    monkeypatch.setenv("BAZELISK_HOME", "~/x")
+    assert load_chore(CHORE).default_root() == home.parent / folder / "x"
 
 
 @pytest.mark.parametrize(
@@ -321,24 +366,19 @@ def test_missing_bazeliskrc_gives_no_warning(home, now):
     assert "WARNING" not in result.stderr
 
 
-@pytest.mark.parametrize(
-    "kind", ["oversized", pytest.param("unreadable", marks=pytest.mark.posix), "directory"]
-)
+@pytest.mark.parametrize("kind", ["oversized", "unreadable", "directory"])
 def test_unusable_bazeliskrc_gives_one_warning_and_the_default(home, root, now, kind):
     path = home / ".bazeliskrc"
     if kind == "oversized":
         path.write_text(f"BAZELISK_HOME={root}\n" + "#" * (1 << 20))
     elif kind == "unreadable":
         path.write_text(f"BAZELISK_HOME={root}\n")
-        path.chmod(0)
     else:
         path.mkdir()
     old = make_dir(root / "downloads" / "sha256" / "old")
     default = make_dir(platform_default(home) / "downloads" / "sha256" / "old")
-    try:
+    with unlistable(path) if kind == "unreadable" else nullcontext():
         result = nights(home, now)
-    finally:
-        path.chmod(0o600 if kind != "directory" else 0o700)
     assert old.exists() and not default.exists()
     lines = [line for line in result.stderr.splitlines() if str(path) in line]
     assert len(lines) == 1 and lines[0].startswith("WARNING")
