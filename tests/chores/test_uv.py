@@ -18,6 +18,7 @@ from conftest import (
     answer_lookups,
     fake_tool,
     hold_lock,
+    long_path,
     names_that_say_little,
     run_chore,
     simulate_now,
@@ -1172,6 +1173,28 @@ def test_a_link_from_an_environment_that_reaches_an_archive_through_another_keep
     result = chore(home, cache, now, uv_exe=exe)
     assert result.returncode == 0 and warnings_of(result) == [], result.stderr
     assert not held.exists()
+
+
+@pytest.mark.windows
+def test_a_link_through_another_counts_below_a_name_with_a_final_dot(home, tmp_path, now):
+    """Win32 drops the dot, finds nothing, and the link would look like a dangling one."""
+    root = tmp_path / "dot." / "cache"
+    cache = long_path(root)
+    environment = make_environment(cache, tmp_path)
+    held = old_archive(cache, "a1", now)
+    alias = tmp_path / "alias.py"
+    alias.symlink_to(held / "data.msgpack")
+    link = Path("lib", "site-packages", "foo.py")
+    (environment / link).symlink_to(alias)
+    exe = uv_with_version(tmp_path).path
+    result = chore(home, root, now, uv_exe=exe)
+    assert held.exists() and environment.exists(), result.stderr
+    [warning] = warnings_of(result)
+    assert "the archive references are unknown" in warning and str(link) in warning
+    alias.unlink()  # the link dangles
+    result = chore(home, root, now, uv_exe=exe)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not held.exists() and environment.exists()
 
 
 def test_a_group_beside_an_environment_is_still_read(home, cache, tmp_path, now):

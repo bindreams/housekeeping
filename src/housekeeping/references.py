@@ -148,16 +148,17 @@ class Archives:
         What is below `top` is read by its real path, so a link to it is no doubt, also when `top`
         is itself an archive.
         """
-        real_top = Path(canonical(os.path.realpath(top)))
+        real_top = Path(canonical(platform.realpath(top)))
 
         def check(link: Path) -> None:
             if self.leads_away(link):
                 raise Doubt(f"{link} is a symlink that may lead to an archive by another name")
             try:
-                mode = os.stat(link).st_mode
+                real = platform.realpath(link, strict=True)
+                mode = platform.lstat(real).st_mode
             except (FileNotFoundError, NotADirectoryError):
                 return
-            target = Path(canonical(os.path.realpath(link)))
+            target = Path(canonical(real))
             if target == real_top or real_top in target.parents:
                 return
             if (archive := self._archive_at(target)) is not None:

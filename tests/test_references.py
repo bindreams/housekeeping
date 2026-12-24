@@ -464,6 +464,16 @@ def test_a_link_through_another_link_to_no_archive_is_no_doubt(uv, tmp_path):
     check(link(tmp_path / "hooks" / "dangling", gone))
 
 
+def test_a_loop_of_links_is_an_os_error(uv, tmp_path):
+    """Where such a link leads is not known, so the walk must not go on without it."""
+    one, two = tmp_path / "hooks" / "one", tmp_path / "hooks" / "two"
+    link(one, two)
+    link(two, one)
+    with pytest.raises(OSError) as raised:
+        Archives(uv).outside(tmp_path / "hooks")(one)
+    assert raised.value.errno == errno.ELOOP
+
+
 # is_environment -----
 
 
