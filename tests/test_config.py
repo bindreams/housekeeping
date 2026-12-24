@@ -352,3 +352,16 @@ def test_an_unknown_home_is_an_error(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(ConfigError, match="home directory"):
         config.load()
+
+
+@pytest.mark.windows
+def test_a_path_without_a_drive_is_not_absolute(home, monkeypatch):
+    """`os.path.isabs` allows it on Python 3.12, and Windows takes it from the current drive."""
+    monkeypatch.setenv("XDG_STATE_HOME", "/no-drive")
+    assert config.state_dir() == home / ".local/state" / "housekeeping"
+    write_config(home, "trash-dirs:\n  - /no-drive\n")
+    with pytest.raises(ConfigError, match="trash-dirs"):
+        config.load()
+    write_config(home, "log:\n  path: /no-drive\n")
+    with pytest.raises(ConfigError, match=r"log\.path"):
+        config.load()

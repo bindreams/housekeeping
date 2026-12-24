@@ -87,7 +87,7 @@ def _exists(name: str) -> bool:
     no path, and neither does one with a component over NAME_MAX. Any other lstat error (EACCES,
     EIO, ENAMETOOLONG for short components over PATH_MAX) says nothing about the path.
     """
-    if not os.path.isabs(name):
+    if not Path(name).is_absolute():
         return False
     try:
         platform.lstat(name)

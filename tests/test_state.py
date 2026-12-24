@@ -149,6 +149,18 @@ def test_save_drops_the_time_of_an_unseen_unit_whose_path_is_gone(tmp_path):
     assert State.load(path(tmp_path)).last_used(unit) is None
 
 
+@pytest.mark.windows
+def test_a_key_without_a_drive_is_no_path(tmp_path, monkeypatch):
+    """Windows would look for it on the current drive. `os.path.isabs` allows it on Python 3.12."""
+    monkeypatch.chdir(tmp_path)
+    name = str(tmp_path)[len(tmp_path.drive) :]
+    state = State(path(tmp_path))
+    state.record(name, 5.0)
+    state.save()
+    State.load(path(tmp_path)).save()
+    assert State.load(path(tmp_path)).last_used(name) is None
+
+
 @pytest.mark.posix
 def test_save_keeps_the_time_of_an_unseen_unit_whose_path_cannot_be_checked(tmp_path):
     parent = tmp_path / "cache"

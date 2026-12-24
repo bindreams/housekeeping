@@ -25,7 +25,7 @@ class ConfigError(ValueError):
 
 def _xdg(variable: str, fallback: str) -> Path:
     base = os.environ.get(variable)
-    if not base or not os.path.isabs(base):  # the XDG spec: ignore a relative value
+    if not base or not Path(base).is_absolute():  # the XDG spec: ignore a relative value
         base = str(Path.home() / fallback)
     return Path(base) / _APP
 
@@ -71,7 +71,7 @@ def _expand_deep(value: Any, where: str) -> Any:
 
 def _absolute_path(value: Any, where: str) -> Path:
     path = _expand_at(value, where) if isinstance(value, str) else ""
-    if not path or not os.path.isabs(path):
+    if not Path(path).is_absolute():
         raise ConfigError(f"'{where}' must be an absolute path, not {value!r}.")
     return Path(path)
 
