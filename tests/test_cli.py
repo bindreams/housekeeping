@@ -636,6 +636,7 @@ def installed(tmp_path_factory):
 
 @pytest.mark.windows
 @pytest.mark.uv
+@pytest.mark.network  # for `installed`
 def test_the_end_of_the_installed_launcher_ends_the_runner_the_chore_and_its_child(
     installed, env, waiting
 ):
