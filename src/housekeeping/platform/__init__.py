@@ -11,7 +11,7 @@ open_dir(path, *, grantable, seen=None): the Dir at a path, where a walk enters.
 grantable Dir may have its own mode changed. Without `seen`, links in the path are followed
 and the Dir may be unable to list. With `seen` (from lstat), the path itself is opened as
 Dir.open opens an entry: FileNotFoundError when it vanished, None when another object stands
-there. Without `seen` it never returns None.
+there.
 atime_tracked(path): whether the file system that holds the path records reads.
 rearm_atime(path, info): Dir.rearm_atime for a file reached by its path, not following a link.
 read_quietly(path): a context manager that yields an fd for reading a file this program does

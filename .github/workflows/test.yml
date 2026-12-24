@@ -70,9 +70,9 @@ jobs:
           uvx ruff format --check
 
       # The runner user is not root. The Ubuntu run is the only run of the Linux-only code.
-      # `loadfile` keeps the tests of one file in one worker, as in the runs that the time limit is
-      # based on. macOS runs with no workers, because lsof stops at the very deep paths of some tests,
-      # and then the in-use check of any other test fails.
+      # `loadfile` keeps the tests of one file in one worker; the time limit assumes this. macOS runs
+      # with no workers, because lsof stops at the very deep paths of some tests, and then the in-use
+      # check of any other test fails.
       - name: Test
         shell: bash
         env:

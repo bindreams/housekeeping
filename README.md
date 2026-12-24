@@ -363,7 +363,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
   A file with more hard links counts as freed only when its last hard link goes.
   Where the file system has no hard links, each archive has its own copy. The chore then deletes every file in `files-v*`, and uv makes it again when it needs it.
   The chore skips a symlink at `files-v*` and logs a warning. It keeps an entry in `files-v*` that uv does not make, and names it in the log.
-- A cached environment goes with its build lock `<hash>.lock`. This is safe: the chore holds the uv cache lock `<root>/.lock` exclusively while it deletes.
+- A cached environment goes with its build lock `<hash>.lock`.
 - A build lock `<hash>.lock` with no environment `<hash>` beside it goes after 2 days without use, in every link mode.
 - The chore keeps every archive when it finds the symlink link mode.
   It reads `UV_LINK_MODE`, and `link-mode` or `[pip] link-mode` in each `uv.toml` that uv reads at the user and system level.
@@ -428,11 +428,11 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 - `cache/uv` is the uv cache of prek. The chore cleans it only while uv does not hold `cache/uv/.lock`. Each entry two levels below `cache/uv` is one unit, except the archives and the files in `files-v*`. The chore cleans `files-v*` by the rule of the [uv chore](#uv).
   It goes after 2 days without use.
 - An archive in `cache/uv/archive-v*` goes after 14 days, when no pointer, no hook venv and no cached environment names it.
-- Pointers to archives are in `cache/uv/wheels-v*`, `sdists-v*` and `environments-v*`, in every link mode. They are symlinks or, on Windows, small text files, as in the cache of the [uv chore](#uv). The chore reads both kinds on every system.
+- Pointers to archives are in `cache/uv/wheels-v*`, `sdists-v*` and `environments-v*`, in every link mode. They are symlinks or, on Windows, small text files, as in the cache of the [uv chore](#uv).
   While the archive of a pointer is missing, uv cannot install a wheel from a local path, and cannot install a wheel from an index without the network. So the chore keeps each archive that a pointer names.
   A pointer goes with its unit after 2 days without use. Its archive can go the same night.
 - A virtual environment in `cache/uv`, in `environments-v*` or in an archive, keeps the archives that it links to. The chore reads the files in it by the rules of the [uv chore](#uv).
-  Reads of an archive do not count as a use of its pointer, as they do in the [uv chore](#uv).
+  Unlike the [uv chore](#uv), this chore does not count a read of an archive as a use of its pointer.
 - uv makes more symlinks when its link mode is `symlink`: `UV_LINK_MODE`, or `link-mode` in a `uv.toml`.
   A hook venv in `hooks` then links into its archives. The chore keeps each archive that such a link names.
   The chore does not see symlinks into `cache/uv` from a directory outside it and outside `hooks`, also when a hook or a cached environment uses that directory. A symlink to a directory that contains the cache is not seen as a use of the archives in it.

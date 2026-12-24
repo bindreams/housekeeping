@@ -656,7 +656,7 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
 # Loaded files -----
 
 _IMAGE_START = b"MZ"  # Windows loads no program or DLL that starts otherwise
-_ASKED_AT_ONCE = 8  # 4.5 to 9 times as fast as one; more gain little and load the virus scanner
+_ASKED_AT_ONCE = 8  # more gain little and load the virus scanner
 
 
 def holds_loaded_file(path: Path) -> bool:
