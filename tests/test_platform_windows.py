@@ -27,6 +27,7 @@ from conftest import (
     dir_type,
     dll_in,
     free_letter,
+    handles,
     hold_lock,
     loading,
     long_path,
@@ -98,10 +99,6 @@ def set_reparse_data(path: Path, tag: int, data: bytes) -> None:
             handle, set_reparse_point, buffer, len(buffer), None, 0, ctypes.byref(done), None
         ):
             raise ctypes.WinError(ctypes.get_last_error())
-
-
-def handles() -> int:
-    return psutil.Process().num_handles()
 
 
 def read_only(path: Path) -> bool:
@@ -1171,7 +1168,7 @@ def test_a_deep_walk_holds_few_handles(tmp_path, monkeypatch):
     real = kind.names
     monkeypatch.setattr(kind, "names", lambda self: most.append(handles()) or real(self))
     assert look(unit, now=time.time() + 60, reset=False).size == 3
-    assert len(most) == 201 and max(most) <= count + 5
+    assert len(most) == 201 and max(n.total() for n in most) <= count.total() + 5
     assert handles() == count
 
 

@@ -22,6 +22,7 @@ from conftest import (
     HOLD_WITH_A_CHILD,
     HOLD_WITH_A_CHILD_THAT_DENIES,
     before,
+    handles,
     without_debug_privilege,
 )
 
@@ -339,12 +340,12 @@ def _refuse_by_psutil(self):
     raise psutil.AccessDenied(self.pid)
 
 
-def _handles():
-    """The handles of this process, without those that the garbage of earlier tests holds. A
-    collection during the test would close them.
+def _handles_without_garbage():
+    """Without the handles that the garbage of earlier tests holds. A collection during the test
+    would close them.
     """
     gc.collect()
-    return psutil.Process().num_handles()
+    return handles()
 
 
 @pytest.mark.parametrize(
@@ -363,22 +364,22 @@ def test_a_start_that_fails_leaves_no_process_and_no_handle(
     started.clear()
     monkeypatch.setattr(owner, name, refusal)
     with open(os.devnull, "wb") as null:
-        before = _handles()
+        before = _handles_without_garbage()
         status = run("", out=null.fileno())
         assert all(process.returncode is not None for process in started)
         started.clear()  # each holds its process handle
-        assert psutil.Process().num_handles() == before
+        assert handles() == before
     assert status.startswith("cannot start (")
 
 
 def test_a_program_that_does_not_exist_cannot_start():
     with open(os.devnull, "wb") as null:
         out, env = null.fileno(), dict(os.environ)
-        before = _handles()
+        before = _handles_without_garbage()
         status = chores.run(
             ["no-such-program"], env=env, cwd=None, out=out, timeout=60.0, logger=LOGGER
         )
-        assert psutil.Process().num_handles() == before
+        assert handles() == before
     assert status.startswith("cannot start (")
 
 

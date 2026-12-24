@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import zipfile
+from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import astuple, dataclass, field
 from pathlib import Path
@@ -197,6 +198,36 @@ def _windows_handle(path, access, *, share=0x7, flags=0):
         yield kernel32, handle
     finally:
         kernel32.CloseHandle(handle)
+
+
+# Windows opens and closes these in any process, at any time: connections to its services, and the
+# threads of its own thread pool, each with an event.
+_HANDLES_OF_WINDOWS = {"ALPC Port", "Event", "Thread"}
+
+
+def handles():
+    """How many handles this process has of each type, without the types that Windows itself opens
+    and closes. A leaked one of those is not seen.
+    """
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.ULONG, wintypes.LPVOID,
+    ]  # fmt: skip
+    ntdll.NtQueryObject.argtypes = ntdll.NtQueryInformationProcess.argtypes
+    this_process, process_handle_information, object_type_information = -1, 51, 2
+    word = ctypes.c_size_t
+    table = (word * 100_000)()  # 5 words per handle, after a count and a reserved word
+    assert not ntdll.NtQueryInformationProcess(
+        this_process, process_handle_information, table, ctypes.sizeof(table), None
+    )
+    types = Counter()
+    for handle in table[2 : 2 + 5 * table[0] : 5]:
+        info = (word * 128)()  # starts with a UNICODE_STRING: a length in bytes, then a pointer
+        if ntdll.NtQueryObject(handle, object_type_information, info, ctypes.sizeof(info), None):
+            types["closed since"] += 1
+        else:
+            types[ctypes.wstring_at(info[1], (info[0] & 0xFFFF) // 2)] += 1
+    return Counter({name: n for name, n in types.items() if name not in _HANDLES_OF_WINDOWS})
 
 
 @contextmanager
