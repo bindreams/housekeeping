@@ -3,7 +3,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
-from conftest import answer_lookups, unlistable
+from conftest import answer_lookups, set_times, unlistable
 
 from housekeeping.errors import Errors
 from housekeeping.references import Archives, Doubt, unless_in_doubt
@@ -237,6 +237,142 @@ def test_walk_of_a_deep_tree_does_not_recurse(uv):
     deep.mkdir(parents=True)
     link(deep / "p", uv / "archive-v0" / "a1")
     assert set(Archives(uv).walk([uv / "wheels-v7"])) == {uv / "archive-v0" / "a1"}
+
+
+# Pointer files: what uv writes on Windows. The rule is the same on every platform -----
+
+
+def pointer(path, text="archive-v0/a1"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+    return path
+
+
+@pytest.mark.parametrize("length", [16, 21, 24])
+def test_a_pointer_file_names_its_archive(uv, length):
+    name = "aZ09-_" + "x" * (length - 6)
+    path = pointer(uv / "wheels-v7" / "x" / "p", f"archive-v0/{name}")
+    archives = Archives(uv)
+    assert archives.archive_of(path) == uv / "archive-v0" / name  # also when it is missing
+    assert archives.walk([uv / "wheels-v7"], files=True) == {uv / "archive-v0" / name: [path]}
+
+
+def test_a_link_and_a_pointer_file_to_one_archive_are_both_found(uv):
+    one = link(uv / "wheels-v7" / "x" / "one", uv / "archive-v0" / "a1")
+    two = pointer(uv / "wheels-v7" / "x" / "two")
+    found = Archives(uv).walk([uv / "wheels-v7"], files=True)
+    assert found == {uv / "archive-v0" / "a1": [one, two]}
+
+
+def test_walk_reads_no_file_unless_it_is_told_to(uv):
+    pointer(uv / "wheels-v7" / "x" / "p", "no pointer")
+    assert Archives(uv).walk([uv / "wheels-v7"]) == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "archive-v0/..", "archive-v0/.", "archive-v0/a/b", "archive-v0/", "archive-v0", "",
+        "other", "archive-v0/a1\n", "\ufeffarchive-v0/a1", "archive-v/a1", "archive-v\u0661/a1",
+        "archive-v0/\u00e4", "archive-v0\\a1", "archive-v0/a1 ",
+        "archive-v0/" + "a" * 54,
+    ],
+)  # fmt: skip
+def test_a_file_that_is_no_valid_pointer_is_a_doubt_with_its_name(uv, text):
+    path = pointer(uv / "wheels-v7" / "x" / "half", text)
+    archives = Archives(uv)
+    with pytest.raises(Doubt) as doubt:
+        archives.archive_of(path)
+    assert str(path) in str(doubt.value)
+    with pytest.raises(Doubt) as doubt:
+        archives.walk([uv / "wheels-v7"], files=True)
+    assert str(path) in str(doubt.value)
+    other = []
+    good = pointer(uv / "wheels-v7" / "x" / "z")
+    found = archives.walk([uv / "wheels-v7"], files=True, other=other.append)
+    assert other == [path] and found == {uv / "archive-v0" / "a1": [good]}
+
+
+def test_a_pointer_file_of_64_bytes_is_read(uv):
+    name = "a" * 53
+    path = pointer(uv / "wheels-v7" / "x" / "p", f"archive-v0/{name}")
+    assert path.stat().st_size == 64
+    assert Archives(uv).archive_of(path) == uv / "archive-v0" / name
+
+
+SKIPPED = [
+    ".DS_Store", ".git", ".lock", ".gitignore", "a.lock", "a.whl", "x.HTTP", "a.rev",
+    "a.msgpack",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("name", SKIPPED)
+def test_a_file_with_a_name_that_no_pointer_has_is_not_read(uv, name):
+    path = pointer(uv / "wheels-v7" / "x" / name, "no pointer")
+    with unlistable(path):
+        assert Archives(uv).archive_of(path) is None
+        assert Archives(uv).walk([uv / "wheels-v7"], files=True) == {}
+
+
+@pytest.mark.parametrize("name", ["a.lock", ".hidden", "a.whl"])
+def test_a_directory_with_a_name_that_no_pointer_has_is_entered(uv, name):
+    path = pointer(uv / "wheels-v7" / "x" / name / "p")
+    assert Archives(uv).archive_of(path) == uv / "archive-v0" / "a1"
+    assert set(Archives(uv).walk([uv / "wheels-v7"], files=True)) == {uv / "archive-v0" / "a1"}
+
+
+@pytest.mark.parametrize("directory", ["src", "venv"])
+def test_below_src_or_in_a_venv_only_links_count(uv, directory):
+    top = uv / "sdists-v9" / "x" / directory
+    text = pointer(top / "deep" / "text", "no pointer")
+    beside = pointer(top / "text", "no pointer")
+    if directory == "venv":
+        pointer(top / "pyvenv.cfg", "home = x")
+    held = link(top / "deep" / "link", uv / "archive-v0" / "a1")
+    archives = Archives(uv)
+    with unlistable(text), unlistable(beside):
+        assert archives.archive_of(text) is None and archives.archive_of(beside) is None
+        found = archives.walk([uv / "sdists-v9"], files=True)
+    assert found == {uv / "archive-v0" / "a1": [held]}
+
+
+def test_a_root_below_a_src_directory_or_in_a_venv_changes_nothing(tmp_path):
+    root = tmp_path / "src" / "uv"
+    pointer(tmp_path / "src" / "pyvenv.cfg", "home = x")
+    path = pointer(root / "wheels-v7" / "x" / "p")
+    assert Archives(root).archive_of(path) == root / "archive-v0" / "a1"
+    assert set(Archives(root).walk([root / "wheels-v7"], files=True)) == {
+        root / "archive-v0" / "a1"
+    }
+
+
+def test_a_pointer_file_that_cannot_be_read_is_an_os_error(uv):
+    path = pointer(uv / "wheels-v7" / "x" / "p")
+    ignored = []
+    with unlistable(path):
+        with pytest.raises(OSError):
+            Archives(uv).archive_of(path)
+        with pytest.raises(OSError):
+            Archives(uv).walk([uv / "wheels-v7"], files=True, other=ignored.append)
+    assert ignored == []
+
+
+def test_reading_a_pointer_file_is_no_use_of_it(uv):
+    path = pointer(uv / "wheels-v7" / "x" / "p")
+    set_times(path, (1_000_000_000, 1_500_000_000))  # any read moves an atime behind the mtime
+    before = os.lstat(path).st_atime_ns
+    archives = Archives(uv)
+    assert archives.archive_of(path) == uv / "archive-v0" / "a1"
+    archives.walk([uv / "wheels-v7"], files=True)
+    assert os.lstat(path).st_atime_ns == before
+
+
+@pytest.mark.posix  # FIFO
+def test_a_fifo_is_neither_read_nor_a_doubt(uv):
+    path = uv / "wheels-v7" / "x" / "p"
+    os.mkfifo(path)
+    assert Archives(uv).archive_of(path) is None
+    assert Archives(uv).walk([uv / "wheels-v7"], files=True) == {}
 
 
 # check_names -----

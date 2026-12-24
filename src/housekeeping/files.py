@@ -30,7 +30,7 @@ def read_foreign(path: Path, limit: int) -> str | None:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 log.warning(f"{path} is not a regular file, so it is not read")
                 return None
-            data = _read(fd, limit + 1)
+            data = read_up_to(fd, limit + 1)
         except OSError as error:
             log.warning(f"{path} cannot be read: {error}")
             return None
@@ -40,7 +40,7 @@ def read_foreign(path: Path, limit: int) -> str | None:
     return data.decode("utf-8", errors="replace")
 
 
-def _read(fd: int, count: int) -> bytes:
+def read_up_to(fd: int, count: int) -> bytes:
     """Read up to `count` bytes, fewer only at the end of the file."""
     chunks = []
     while count > 0:

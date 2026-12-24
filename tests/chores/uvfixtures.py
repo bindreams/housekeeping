@@ -1,10 +1,13 @@
 """Offline uv fixtures: a wheel, an sdist with an in-tree PEP 517 backend, and a git package."""
 
 import io
+import os
 import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
+
+from conftest import WINDOWS
 
 # A line of `uv --version` that the chores accept, for the fake uv of a test.
 UV_VERSION = "uv 0.13.1 (abc123 2026-10-14 aarch64-apple-darwin)"
@@ -94,3 +97,29 @@ def make_git_package(directory: Path, name: str, value: int = 1) -> str:
     for command in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "init"]):
         subprocess.run([*git, *command], check=True, capture_output=True)
     return f"{name} @ git+{directory.as_uri()}"
+
+
+# Archive pointers -----
+
+
+def write_pointer_file(path: Path, archive: Path) -> None:
+    """Point from `path` to the archive as uv does on Windows."""
+    path.write_bytes(f"{archive.parent.name}/{archive.name}".encode())
+
+
+def write_link(path: Path, archive: Path) -> None:
+    """Point from `path` to the archive as uv does on macOS and Linux."""
+    path.symlink_to(os.path.relpath(archive, path.parent))
+
+
+write_pointer = write_pointer_file if WINDOWS else write_link  # what uv does on this system
+
+
+def pointers_below(top: Path, cache: Path) -> dict[Path, Path]:
+    """Each pointer that the real uv made below `top`, with the archive that it names."""
+    if not WINDOWS:
+        return {path: path.resolve(strict=True) for path in top.rglob("*") if path.is_symlink()}
+    texts = {path: path.read_bytes() for path in top.rglob("*") if path.is_file()}
+    return {
+        path: cache / text.decode() for path, text in texts.items() if text.startswith(b"archive-v")
+    }

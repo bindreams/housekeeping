@@ -18,10 +18,13 @@ import fnmatch
 import os
 import re
 import stat
+import sys
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Collection
+from pathlib import Path, PureWindowsPath
+
+import platformdirs  # a dependency of housekeeping
 
 from housekeeping import TRACKED, UNTRACKED, log, platform
 from housekeeping.errors import Errors
@@ -50,9 +53,9 @@ MIN_UV = (0, 12, 23)
 _VERSION = re.compile(r"uv (\d+)\.(\d+)\.(\d+)(?: \(.*\))?")
 _FILES = {".lock", ".gitignore", "CACHEDIR.TAG"}
 _ENTRY_BUCKETS = ("builds-v*", "interpreter-v*", "python-v*", "binaries-v*", "osv-v*")
-_POINTER_BUCKETS = ("wheels-v*", "sdists-v*")  # their entries hold symlinks to archives
+_POINTER_BUCKETS = ("wheels-v*", "sdists-v*")  # their entries hold pointers to archives
 _DEPTH_BUCKETS = ("simple-v*", "flat-index-v*")
-_REFERENCING = ("environments-v*", *_POINTER_BUCKETS)  # buckets that hold archive symlinks
+_REFERENCING = ("environments-v*", *_POINTER_BUCKETS)  # buckets that hold pointers to archives
 
 
 def main() -> None:
@@ -146,55 +149,81 @@ def _sets_symlink(path: Path, *, user: bool = False) -> bool:
     )
 
 
-def _system_sets_symlink() -> bool:
-    """uv reads the first regular `<XDG_CONFIG_DIRS entry>/uv/uv.toml`, else `/etc/uv/uv.toml`.
+def user_config(platform: str = sys.platform) -> Path:
+    """The user's `uv.toml`, as `user_config_dir` in uv's `crates/uv-dirs/src/lib.rs` finds it.
 
-    `os.path.isfile` tests an entry file as uv does: it follows a symlink, and a stat error means
-    no file. At `/etc/uv`, a file that is not regular gives no symlink mode in uv either.
-
-    A relative entry before that file counts as symlink mode: uv resolves it against its
-    working directory, which the chore cannot know. An empty entry is skipped, as uv skips it.
+    A ValueError is a relative place: uv resolves it against its working directory, which the
+    chore cannot know. uv ignores a relative `XDG_CONFIG_HOME`.
     """
+    if platform == "win32":
+        base = os.environ.get("APPDATA") or platformdirs.user_data_dir(roaming=True)
+        return _on_a_drive("APPDATA", base) / "uv" / "uv.toml"
+    home = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(home) if home and os.path.isabs(home) else Path.home() / ".config"  # XDG spec
+    return base / "uv" / "uv.toml"
+
+
+def system_config(platform: str = sys.platform) -> Path | None:
+    """The system `uv.toml` that uv reads, or None: `system_config_file` in the same file of uv.
+
+    Windows: `%SYSTEMDRIVE%\\ProgramData\\uv\\uv.toml`, none without the variable. Otherwise the first
+    `<XDG_CONFIG_DIRS entry>/uv/uv.toml`, else `/etc/uv/uv.toml`.
+
+    `os.path.isfile` tests a file as uv does: it follows a symlink, and a stat error means no file.
+    At `/etc/uv`, a file that is not regular gives no symlink mode in uv either.
+
+    A ValueError is a relative place, as in `user_config`. An entry counts only when uv gets to it.
+    An empty entry is skipped, as uv skips it.
+    """
+    if platform == "win32":
+        if (drive := os.environ.get("SYSTEMDRIVE")) is None:
+            return None
+        base = _on_a_drive("SYSTEMDRIVE", f"{drive}\\")  # it holds `C:`, without a separator
+        path = base / "ProgramData" / "uv" / "uv.toml"
+        return path if os.path.isfile(path) else None
     for entry in (os.environ.get("XDG_CONFIG_DIRS") or DEFAULT_XDG_CONFIG_DIRS).split(":"):
         if not entry:
             continue
         if not os.path.isabs(entry):
-            log.warning(
-                f"XDG_CONFIG_DIRS has the relative entry {entry!r}, so the chore assumes"
-                " the symlink link mode"
-            )
-            return True
+            raise ValueError(f"XDG_CONFIG_DIRS has the relative entry {entry!r}")
         path = Path(entry) / "uv" / "uv.toml"
         if os.path.isfile(path):
-            return _sets_symlink(path)
+            return path
     path = SYSTEM_CONFIG_DIR / "uv" / "uv.toml"
-    return os.path.isfile(path) and _sets_symlink(path)
+    return path if os.path.isfile(path) else None
+
+
+def _on_a_drive(variable: str, value: str) -> Path:
+    if not PureWindowsPath(value).is_absolute():
+        raise ValueError(f"{variable} gives the relative path {value!r}")
+    return Path(value)
 
 
 def symlink_link_mode() -> bool:
     """True when venvs outside the cache can link into the archives.
 
     The chore reads the files in the order that uv reads them: `UV_CONFIG_FILE` alone, or the
-    user file and then the system file. A file that uv reads but the chore cannot read counts
-    as symlink mode. A project file and `--link-mode` are not seen.
+    user file and then the system file. A file that uv reads but the chore cannot read or find
+    counts as symlink mode. A project file and `--link-mode` are not seen.
     """
     if os.environ.get("UV_LINK_MODE") == "symlink":
         return True
-    if explicit := os.environ.get("UV_CONFIG_FILE"):
-        if os.path.isabs(explicit):
+    try:
+        if explicit := os.environ.get("UV_CONFIG_FILE"):
+            if not os.path.isabs(explicit):
+                raise ValueError(f"UV_CONFIG_FILE is the relative path {explicit!r}")
             return _sets_symlink(Path(explicit))
-        log.warning(
-            f"UV_CONFIG_FILE is the relative path {explicit!r}, so the chore assumes"
-            " the symlink link mode"
-        )
+        if _sets_symlink(user_config(), user=True):
+            return True
+        system = system_config()
+    except ValueError as error:
+        log.warning(f"{error}, so the chore assumes the symlink link mode")
         return True
-    home = os.environ.get("XDG_CONFIG_HOME")
-    user = Path(home) if home and os.path.isabs(home) else Path.home() / ".config"  # XDG spec
-    return _sets_symlink(user / "uv" / "uv.toml", user=True) or _system_sets_symlink()
+    return system is not None and _sets_symlink(system)
 
 
 class Cache:
-    """The layout of one uv cache and the symlinks that point into its archives."""
+    """The layout of one uv cache and the pointers to its archives."""
 
     def __init__(self, ctx: Context, root: Path) -> None:
         self.ctx = ctx
@@ -204,7 +233,7 @@ class Cache:
         self.dirs: dict[str, list[Path]] = defaultdict(list)  # bucket pattern -> directories
         self.tmp: list[Path] = []
         self.doubts: list[str] = []
-        self.build_locks: set[Path] = set()  # the locks that environment_units paired with a link
+        self.build_locks: set[Path] = set()  # those that environment_units paired by name
         self._archives: list[Path] | None = None
 
     def scan_root(self) -> None:
@@ -254,13 +283,13 @@ class Cache:
         return self._archives
 
     def references(self) -> dict[Path, list[Path]] | None:
-        """Archive -> the symlinks that point to it. None if any doubt remains."""
+        """Archive -> the pointers that name it. None if any doubt remains."""
 
         def scan() -> dict[Path, list[Path]]:
             if self.doubts:
                 raise Doubt(self.doubts[0])
             refs = self.links.walk(
-                [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]]
+                [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]], files=True
             )
             self.links.check_names(refs, self.archives())
             return refs
@@ -286,18 +315,23 @@ class Cache:
                 # uv builds `<h>` under the lock `<h>.lock` and never removes it.
                 # A lock without its `<h>` is left from a failed build.
                 plain += [p for p in listed if p.name.endswith(".lock") and p.stem not in names]
-                if symlinks or refs is None:
-                    continue  # an archive may have a user that the walk cannot see
+                # Not known: an archive may have a user that the walk cannot see.
+                known = refs is not None and not symlinks
                 for link in links:
-                    try:
-                        archive = self.links.archive_of(link)
-                    except OSError as error:
-                        self.ctx.fail(f"{link}: {error}", link)
-                        continue
-                    if archive is None:
-                        continue
                     lock = entry / f"{link.name}.lock"
                     beside = (lock,) if lock.name in names else ()
+                    try:
+                        archive = self.links.archive_of(link)
+                    except Doubt:  # a half-written file: it names no archive that could have a user
+                        self.build_locks.update(beside)
+                        plain.append(Group((link, *beside)))
+                        continue
+                    except OSError as error:
+                        if known:
+                            self.ctx.fail(f"{link}: {error}", link)
+                        continue
+                    if archive is None or not known:
+                        continue
                     self.build_locks.update(beside)
                     if refs.get(archive) == [link]:
                         plain.append(Group((link, archive, *beside)))
@@ -341,8 +375,9 @@ class Cache:
     def linked_evidence(self) -> Callable[[Unit], float | None]:
         """Evidence for a unit that points into archives: its own times and the archives' times.
 
-        A use of the unit shows as a read of its archive, not of the symlink. The archive is
-        looked at once per run, because a look re-arms the atime.
+        A use of the unit shows as a read of its archive, not of a symlink. The archive is looked
+        at once per run, because a look re-arms the atime. What names no archive adds nothing:
+        that it is a doubt is for `references` to say.
         """
         seen: dict[Path, Seen] = {}
 
@@ -351,13 +386,18 @@ class Cache:
                 seen[archive] = look(archive, now=self.ctx.now, reset=not dry_run())
             return seen[archive]
 
+        def named_by(path: Path) -> Collection[Path]:
+            if stat.S_ISDIR(platform.lstat(path).st_mode):
+                return self.links.walk([path], other=lambda _: None, files=True)
+            try:
+                archive = self.links.archive_of(path)
+            except Doubt:
+                return ()
+            return () if archive is None else (archive,)
+
         def evidence(unit: Unit) -> float | None:
             paths = self.shows_use(unit)
-            links, trees = [], []
-            for path in paths:
-                (links if platform.is_link(path) else trees).append(path)
-            archives = dict.fromkeys(self.links.walk(trees, other=lambda _: None))
-            archives |= dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
+            archives = dict.fromkeys(archive for path in paths for archive in named_by(path))
             looks = [look(path, now=self.ctx.now, reset=not dry_run()) for path in paths]
             looks += [archive_look(archive) for archive in archives]
             found, tracked = last_used(looks, now=self.ctx.now)

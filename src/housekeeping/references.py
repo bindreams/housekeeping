@@ -1,13 +1,18 @@
-"""Find the archives that symlinks point to, for a chore that must keep what a link still uses.
+"""Find the archives that pointers name, for a chore that must keep what a pointer still uses.
 
-A cache can hold archive directories (`archive-v*/<id>`) that symlinks in other directories
-point to. Deleting an archive that a link names breaks the tool. So a walk lists the links, and
-any doubt that the walk saw all of them means "references unknown": the chore keeps every archive.
+A cache can hold archive directories (`archive-v*/<id>`) that pointers in other directories name.
+A pointer is a symlink, or a pointer file: uv on Windows writes a small file with the text
+`archive-v0/<id>` instead (`Cache::create_link` in uv's `crates/uv-cache/src/lib.rs`, the same in
+0.12.23, 0.13.4 and 0.14.0). Deleting an archive that a pointer names breaks the tool. So a walk
+lists the pointers, and any doubt that the walk saw all of them means "references unknown": the
+chore keeps every archive.
 """
 
 import errno
 import fnmatch
 import os
+import re
+import stat
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from functools import cached_property
@@ -15,11 +20,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from housekeeping import log, platform
+from housekeeping.files import read_up_to
 from housekeeping.names import is_own
 from housekeeping.platform import canonical
 
 if TYPE_CHECKING:
     from housekeeping.reap import Context
+
+
+_POINTER = re.compile(rb"(archive-v[0-9]+)/([A-Za-z0-9_-]+)")
+_MAX_POINTER_BYTES = 64  # bounds the read: a longer file is a doubt
+# uv never looks for a pointer in a file with such an extension.
+_NO_POINTER = (".lock", ".whl", ".http", ".rev", ".msgpack")
 
 
 class Doubt(Exception):
@@ -42,20 +54,29 @@ class Archives:
         """Not in `__init__`: an OSError belongs to the walk, where the caller expects one."""
         return Path(canonical(platform.realpath(self.root)))
 
-    def archive_of(self, link: Path) -> Path | None:
-        """The archive that the symlink points into, as `root/<bucket>/<id>`. None if it names none.
+    def archive_of(self, path: Path) -> Path | None:
+        """The archive that a symlink or a pointer file names, as `root/<bucket>/<id>`, or None.
 
-        The link itself is never followed. The directory part of the target resolves by real
-        paths, as the kernel does it, and the last name is kept: a link to a symlink names that
-        symlink. A path that is no symlink gives None, and so does one that `leads_away`. An
-        OSError means that the target is not known, so the link may name any archive.
+        A symlink is never followed. The directory part of its target resolves by real paths, as
+        the kernel does it, and the last name is kept: a link to a symlink names that symlink. A
+        link that names no archive or `leads_away` gives None.
+
+        A regular file below `root` must be a pointer file, or it raises `Doubt`. None for a file
+        where no pointer can be: with a name that uv skips or a leading dot, below a directory
+        `src`, or in a venv. Anything else gives None.
+
+        An OSError means that the target is not known, so the path may name any archive.
         """
         try:
-            target = platform.readlink(link)
+            target = platform.readlink(path)
         except OSError as error:
             if error.errno == errno.EINVAL:  # not a symlink
-                return None
+                return self._named_in(path) if self._can_hold_pointers(path.parent) else None
             raise
+        return self._named_by(path, target)
+
+    def _named_by(self, link: Path, target: str) -> Path | None:
+        """The archive that the symlink `link` with the given target points into."""
         if self.leads_away(link):
             return None
         full = os.path.join(link.parent, target.rstrip("/") or "/")
@@ -72,6 +93,31 @@ class Archives:
             return None
         return self.root / parts[0] / parts[1]
 
+    def _named_in(self, path: Path) -> Path | None:
+        """The archive that a file names. `Doubt` for a file that should be a pointer and is none."""
+        if path.name.startswith(".") or path.name.lower().endswith(_NO_POINTER):
+            return None
+        if not stat.S_ISREG(platform.lstat(path).st_mode):
+            return None
+        with platform.read_quietly(path) as fd:
+            text = read_up_to(fd, _MAX_POINTER_BYTES + 1)
+        found = _POINTER.fullmatch(text)
+        if found is None or len(text) > _MAX_POINTER_BYTES:
+            raise Doubt(f"{path} is a file that names no archive")
+        bucket, name = found.groups()
+        return self.root / bucket.decode() / name.decode()
+
+    def _can_hold_pointers(self, directory: Path) -> bool:
+        """Whether a file in `directory`, which is below `root`, can be a pointer.
+
+        Not below `src`, where uv unpacks a source distribution, and not in a venv.
+        """
+        parts = directory.relative_to(self.root).parts
+        if "src" in parts:
+            return False
+        above = (self.root.joinpath(*parts[: n + 1]) for n in range(len(parts)))
+        return not any(_exists(each / "pyvenv.cfg") for each in above)
+
     def leads_away(self, link: Path) -> bool:
         """Whether the link may name an archive though `archive_of` gives None, by a name that
         cannot be compared. It opens nothing there, and neither may the caller."""
@@ -84,20 +130,25 @@ class Archives:
         into: dict[Path, list[Path]] | None = None,
         gone: Collection[Path] = (),
         other: Callable[[Path], None] | None = None,
+        files: bool = False,
     ) -> dict[Path, list[Path]]:
-        """Add to `into` each archive that a symlink below a top names, with its links. Return `into`.
+        """Add to `into` each archive that a pointer below a top names, with its pointers. Return `into`.
 
+        With `files`, pointer files count too, as `archive_of` reads them, and each top is below
+        `root`. Otherwise only symlinks do.
         The walk uses lstat and never enters a symlink. A top must be a real directory. A path in
         `gone`, with everything below it, is skipped: it went, or in a dry run would go. So is an
         entry that `is_own` names: no tool uses it again.
-        A symlink that names no archive goes to `other`, which may raise `Doubt`, or ignore the
-        link when the caller only collects archives. Without `other` it is a doubt. An OSError
-        is raised as it is.
+        A symlink that names no archive, and a file that should be a pointer and is none, go to
+        `other`, which may raise `Doubt`, or ignore the path when the caller only collects
+        archives. Without `other` it is a doubt. An OSError is raised as it is.
         """
         found = defaultdict(list) if into is None else into
-        stack = list(tops)
+        stack = [(top, files) for top in tops]
         while stack:
-            with platform.scandir(stack.pop()) as scan:
+            directory, reads = stack.pop()
+            reads = reads and self._can_hold_pointers(directory)
+            with platform.scandir(directory) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
             for entry in entries:
                 path = Path(entry.path)
@@ -111,24 +162,38 @@ class Archives:
                     else:
                         other(path)
                 elif entry.is_dir(follow_symlinks=False):
-                    stack.append(path)
+                    stack.append((path, reads))
+                elif reads:
+                    try:
+                        archive = self._named_in(path)
+                    except Doubt:
+                        if other is None:
+                            raise
+                        other(path)
+                        continue
+                    if archive is not None:
+                        found.setdefault(archive, []).append(path)
         return found
 
     def check_names(self, found: Iterable[Path], listed: Iterable[Path]) -> None:
         """Raise `Doubt` for a found archive that exists but is not in `listed`.
 
-        A file system can find a link target under another name than the directory has, so an
-        archive that `listed` lacks might be in use. A dangling link is no doubt.
+        A file system can find a target under another name than the directory has, so an archive
+        that `listed` lacks might be in use. A dangling pointer is no doubt.
         """
         known = set(listed)
         for archive in found:
-            if archive in known:
-                continue
-            try:
-                platform.lstat(archive)
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            raise Doubt(f"{archive} exists, but no archive directory has exactly that name")
+            if archive not in known and _exists(archive):
+                raise Doubt(f"{archive} exists, but no archive directory has exactly that name")
+
+
+def _exists(path: Path) -> bool:
+    """Whether anything stands at `path`. Raises OSError when that is not known."""
+    try:
+        platform.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
 
 
 def _resolve(path: str) -> str:

@@ -58,7 +58,7 @@ def test_everything_beside_a_stuck_sibling_is_cleaned(name, home, now, tmp_path)
     root, outside = tmp_path / "root", make_dir(tmp_path / "outside")
     units = [root / unit for unit in case.units]
     for unit in units:
-        make_file(unit) if unit.suffix == ".patch" else make_dir(unit)
+        make_file(unit) if unit.suffix == ".patch" else make_dir(unit, "data.msgpack")
         if unit.parent.name == "environments-v2":
             make_file(unit / "pyvenv.cfg")
     parents = sorted({unit.parent for unit in units})
