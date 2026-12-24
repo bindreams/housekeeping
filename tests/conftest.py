@@ -224,9 +224,8 @@ def handles():
     for handle in table[2 : 2 + 5 * table[0] : 5]:
         info = (word * 128)()  # starts with a UNICODE_STRING: a length in bytes, then a pointer
         if ntdll.NtQueryObject(handle, object_type_information, info, ctypes.sizeof(info), None):
-            types["closed since"] += 1
-        else:
-            types[ctypes.wstring_at(info[1], (info[0] & 0xFFFF) // 2)] += 1
+            continue  # closed since the list was made, so it is not a leaked one
+        types[ctypes.wstring_at(info[1], (info[0] & 0xFFFF) // 2)] += 1
     return Counter({name: n for name, n in types.items() if name not in _HANDLES_OF_WINDOWS})
 
 
