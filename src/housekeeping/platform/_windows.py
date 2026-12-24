@@ -468,7 +468,7 @@ class HandleDir:
             try:
                 _win32.delete(entry, shown)
             # Every hard link of a file shares the attribute, also one outside. No guarantee:
-            # a kill or a lost connection skips this, a limit that the README states.
+            # a kill or a lost connection skips this.
             finally:
                 _win32.set_attributes(same, attributes, shown)
 
@@ -647,7 +647,7 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
 # Loaded files -----
 
 _IMAGE_START = b"MZ"  # Windows loads no program or DLL that starts otherwise
-_ASKED_AT_ONCE = 8  # 4.5 to 9 times as fast as one; 16 gain little and load the virus scanner more
+_ASKED_AT_ONCE = 8  # 4.5 to 9 times as fast as one; more gain little and load the virus scanner
 
 
 def holds_loaded_file(path: Path) -> bool:
@@ -695,7 +695,7 @@ def _files_below(directory: str) -> Iterator[str]:
 def _any_has_users(files: Iterator[str]) -> bool:
     """Whether `_users_of` names a process for one of the files. It asks several at once.
 
-    The first of True and an error that comes in ends it. Either one keeps the unit.
+    The first True or error ends it.
 
     A question about one name of a file counts the handle that another thread holds on another
     name. So where it names only this process, the file is asked again while no other is open.
@@ -723,8 +723,8 @@ def _any_has_users(files: Iterator[str]) -> bool:
 
 
 def _users_of(file: str | os.PathLike) -> tuple[int, ...]:
-    """The processes that use the file, if Windows can load it, or if it cannot be read with its
-    atime kept.
+    """The processes that use the file. Empty, without asking, for a file that was read and that
+    Windows cannot load.
     """
     try:
         with _reading(file, only_quietly=True) as fd:

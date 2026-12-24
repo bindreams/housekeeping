@@ -270,7 +270,9 @@ class _Reap:
         return any(in_use(path, snapshot) for path in paths)
 
     def loaded(self, paths: tuple[Path, ...]) -> bool:
-        """Ask here, not in `trash.remove`: an own `delete` changes more before it calls that."""
+        """Ask before any change: a chore's own `delete` changes things before it calls
+        `trash.remove`.
+        """
         try:
             return any(platform.holds_loaded_file(path) for path in paths)
         except InUse:

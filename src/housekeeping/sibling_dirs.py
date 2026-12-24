@@ -30,7 +30,10 @@ _durable: dict[Path, _Identity] = {}
 
 
 def remember(parent: Path) -> None:
-    """Record the directory, given by its real path. On return the record survives a power loss."""
+    """Record the directory, given by its real path. On return the record survives a power loss.
+
+    The exception is a new state directory: its name in its parent is not synced.
+    """
     path = os.fsencode(parent)
     record = _directory() / _name(path)
     try:

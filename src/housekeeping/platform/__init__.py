@@ -1,4 +1,4 @@
-"""Everything that differs by platform. The rest of the runtime never asks which one it is on.
+"""Everything that differs by platform.
 
 Every "is this a link?" goes through lstat, scandir or is_link. A link is a symlink, and on
 Windows any name-surrogate reparse point, such as a junction.
@@ -43,8 +43,8 @@ exit code. Otherwise kill_tree kills the group. Only one of the two is called, a
 `wait` may a signal handler raise. On POSIX, a killed process may still be ending when kill_tree
 returns, and what an ended chore leaves running goes on after `finish`. On Windows, both return when
 the tree has ended, and it also ends with the runner, however that ends.
-`notes`, which `start` takes: a list that gets what to log about its end, also after a start that
-fails, in the form `raise_file_limit` returns.
+`notes`, a list that `start` takes: it gets a `Note` for what to log about the end, also when `start`
+raises.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
 EINVAL for what is no link, and another OSError for a link whose target cannot be known.

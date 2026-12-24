@@ -383,7 +383,8 @@ class ChoreProcess(ChoreSession):
             self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _kill_until_ended(self) -> None:
-        """Kill until a list of the group has only processes that had ended before it was made.
+        """Kill until a list of the group has only processes that had ended before it was made, as
+        `_watch` sees it: one of them may still be exiting and hold its files for a moment.
 
         One killpg can miss a child that is forked meanwhile. And one that finds nobody proves
         nothing: a process of its list can fork and end before its turn.
@@ -433,7 +434,9 @@ class ChoreProcess(ChoreSession):
 
 
 def _watch(queue: "select.kqueue", pid: int) -> bool:
-    """Let the queue report the end of the process. False when it has ended already."""
+    """Let the queue report the end of the process. False when it has ended already, or is still
+    exiting: such a process can hold its files for a moment.
+    """
     end = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
     try:
         queue.control([end], 0)

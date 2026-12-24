@@ -66,7 +66,7 @@ def run(
 
     The time limit is a failure bound on a process that might never exit.
     On expiry, on a termination signal, or on any exception while waiting, the chore is killed with
-    its child processes, and reaped. `logger` gets what there is to say about that.
+    its child processes, and reaped. `logger` gets the errors and warnings of the kill.
     """
     global _held, _first
     _first = None
