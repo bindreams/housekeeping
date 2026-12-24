@@ -484,7 +484,7 @@ The release commit and D differ only in the pin lines.
 - The chore removes an idle directory from `<root>/toolchains`. A toolchain goes after 2 days without use.
   First it moves the hash file, which has the same name in `update-hashes`, to a trash directory, and then the toolchain. rustup installs the toolchain again when you need it.
   When the toolchain cannot move, for example because a program on Windows has a file in it open, the hash file goes back.
-  When the hash file cannot go back, the chore logs that, and rustup downloads its manifest again. The toolchain still works.
+  When the hash file cannot go back, the chore logs that. The toolchain still works, but each `rustup update` reads the manifest of its channel again until the channel changes.
 - A toolchain without a hash file is no error. A hash file that is not a regular file is an error, and the chore keeps the toolchain.
 - The chore removes a toolchain only when rustup installed it. Three things show this:
   - The name is a dist name: `<channel>[-YYYY-MM-DD]-<target>`.

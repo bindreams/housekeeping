@@ -31,6 +31,7 @@ from hookfixtures import (
 )
 from test_trash import refuse
 
+from housekeeping import platform
 from housekeeping.platform import InUse
 
 DAY = 86400
@@ -501,6 +502,45 @@ def test_a_repository_that_moved_but_is_not_fully_deleted_gets_no_rows_back(
     deny_unlink(monkeypatch, root, "file")
     assert night_in_process(monkeypatch, root, now + 3 * DAY) == 1
     assert not folder.exists() and rows_in(root) == []
+
+
+def test_a_directory_that_cannot_be_looked_at_gets_its_rows_back(
+    home, tmp_path, now, monkeypatch, capsys
+):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    row = ("a", "1", str(folder))
+    make_db(root, row)
+    assert chore(home, now, root=root).returncode == 0
+    real = platform.lstat
+
+    def lstat(path, **kwargs):
+        if Path(path) == folder:
+            raise OSError(errno.EIO, "unreadable", str(path))
+        return real(path, **kwargs)
+
+    now_unreadable = lambda: monkeypatch.setattr(platform, "lstat", lstat)
+    refuse(monkeypatch, folder, PermissionError(errno.EACCES, "denied"), before=now_unreadable)
+    assert night_in_process(monkeypatch, root, now + 3 * DAY) == 1
+    assert folder.exists() and rows_in(root) == [row]
+    assert "unreadable" in capsys.readouterr().err
+
+
+@pytest.mark.posix  # no search permission
+def test_rows_that_cannot_go_back_into_an_unsearchable_cache_are_an_error(
+    home, tmp_path, now, monkeypatch, capsys
+):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("a", "1", str(folder)))
+    assert chore(home, now, root=root).returncode == 0
+    unsearchable = lambda: root.chmod(0o600)
+    refuse(monkeypatch, folder, PermissionError(errno.EACCES, "denied"), before=unsearchable)
+    try:
+        assert night_in_process(monkeypatch, root, now + 3 * DAY) == 1
+    finally:
+        root.chmod(0o700)
+    assert f"{folder}: its rows cannot go back into db.db" in capsys.readouterr().err
 
 
 @pytest.mark.windows

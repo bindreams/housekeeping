@@ -27,7 +27,6 @@ import tomllib
 from pathlib import Path
 
 from housekeeping import TRACKED, log, trash
-from housekeeping.config import Config
 from housekeeping.files import read_foreign
 from housekeeping.platform import InUse, lstat
 from housekeeping.reap import Context, finish, reap
@@ -72,7 +71,7 @@ def main() -> None:
         ctx.fail(f"rustup: {error}")
         finish(ctx)
     units = [unit for unit in units if unit.name != default]
-    reap(ctx, units, idle=TRACKED, delete=lambda unit: remove_toolchain(ctx.config, root, unit))
+    reap(ctx, units, idle=TRACKED, delete=lambda unit: remove_toolchain(ctx, root, unit))
     finish(ctx)
 
 
@@ -174,13 +173,14 @@ def default_toolchain(exe: Path, root: Path, toolchains: Path) -> str | None:
     return name
 
 
-def remove_toolchain(config: Config, root: Path, unit: Path) -> bool | str:
+def remove_toolchain(ctx: Context, root: Path, unit: Path) -> bool | str:
     """Remove the update hash and the toolchain. Both go or both stay.
 
     The hash goes first: a toolchain without its hash is whole, and rustup handles it. A hash
     without its toolchain would make rustup think that the toolchain is up to date. When the
     toolchain cannot move and the hash cannot go back, the hash is lost and the toolchain stays.
-    That is InUse if a use refused the move, else an OSError.
+    That is InUse if a use refused the move, else an OSError. With InUse, a trash entry that cannot
+    be deleted is an error in `ctx`.
 
     Without a trash directory on their file system both stay: a delete in place that fails leaves
     a sibling in `toolchains`, which rustup lists as a toolchain until the next purge.
@@ -189,16 +189,21 @@ def remove_toolchain(config: Config, root: Path, unit: Path) -> bool | str:
     paths = (hash_file, unit) if has_hash(hash_file) else (unit,)
     toolchain = len(paths) - 1
     try:
-        outcome = trash.remove(Group(paths), config, in_place=False)
+        outcome = trash.remove(Group(paths), ctx.config, in_place=False)
     except trash.Leftover as error:
         if toolchain in error.removed:
             raise
-        message = f"only the update hash of {unit} was removed: "
-        message += "; ".join(map(str, (error, *error.others)))
-        for each in error.others:
-            if isinstance(each, InUse):
-                log.warning(message)
-                raise each from error
+        undeleted = [each for each in error.others if isinstance(each, trash.Leftover)]
+        refusal = next((each for each in error.others if each not in undeleted), None)
+        reasons = [str(each) for each in (error, *error.others)]
+        if refusal is None and Guard(ctx).mode(unit) is not None:  # `trash.remove` names no reason
+            reasons.append("no trash dir on the file system of the toolchain")
+        message = f"only the update hash of {unit} was removed: {'; '.join(reasons)}"
+        if isinstance(refusal, InUse):
+            log.warning(message)
+            for each in undeleted:
+                ctx.fail(f"{unit}: {each}", each.filename)
+            raise refusal from error
         raise OSError(message) from error
     if outcome.kept:
         return "no trash dir on its file system"

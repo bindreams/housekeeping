@@ -13,6 +13,7 @@ from conftest import (
     CHORES,
     SYSTEM_PATH,
     Answer,
+    deny_unlink,
     fake_tool,
     home_env,
     run_chore,
@@ -25,6 +26,7 @@ from test_trash import refuse
 from housekeeping import config as housekeeping_config
 from housekeeping import platform
 from housekeeping.errors import Errors
+from housekeeping.names import TRASH_NAME
 from housekeeping.platform import InUse
 from housekeeping.state import VERSION
 from housekeeping.trash import Vanished
@@ -449,7 +451,7 @@ def test_rustup_hash_moves_before_the_toolchain(root, monkeypatch):
     unit = toolchain(root, OLD)
     moved, real = [], platform.move
     monkeypatch.setattr(platform, "move", lambda src, dst: (moved.append(src), real(src, dst)))
-    assert load_chore().remove_toolchain(housekeeping_config.load(), root, unit) is True
+    assert load_chore().remove_toolchain(_Ctx(), root, unit) is True
     assert moved == [root / "update-hashes" / OLD, unit]
     assert names(root) == [] and hashes(root) == []
 
@@ -463,7 +465,7 @@ def test_rustup_toolchain_that_cannot_move_keeps_its_hash(root, monkeypatch, err
     (root / "update-hashes" / OLD).write_text("the hash")
     refuse(monkeypatch, unit, error)
     with pytest.raises(type(error)):
-        load_chore().remove_toolchain(housekeeping_config.load(), root, unit)
+        load_chore().remove_toolchain(_Ctx(), root, unit)
     assert (unit / "bin" / "rustc").exists()
     assert (root / "update-hashes" / OLD).read_text() == "the hash"
 
@@ -503,8 +505,50 @@ def test_rustup_toolchain_that_stays_without_its_hash_is_not_logged_as_deleted(
     assert f"{hash_file} cannot move back" in log
     if isinstance(error, InUse):
         assert f"kept {unit}: in use" in log
-    elif error.errno != errno.EXDEV:
-        assert "denied" in log
+    else:
+        assert ("no trash dir" if error.errno == errno.EXDEV else "denied") in log
+
+
+def test_rustup_trash_entry_that_stays_is_an_error_also_when_the_toolchain_is_in_use(
+    home, tmp_path, root, now, monkeypatch, capsys
+):
+    unit = toolchain(root, OLD)
+    hash_file = root / "update-hashes" / OLD
+    first = chore(home, now, without_default(tmp_path).path, root)  # also writes the config
+    assert first.returncode == 0, first.stderr
+
+    def undeletable():
+        [entry] = (housekeeping_config.state_dir() / "trash" / TRASH_NAME).iterdir()
+        deny_unlink(monkeypatch, root, entry.name)
+        hash_file.write_text("new")
+
+    refuse(monkeypatch, unit, InUse(errno.EBUSY, "in use"), before=undeletable)
+    monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * DAY))
+    with pytest.raises(SystemExit) as stop:
+        load_chore().main()
+    log = capsys.readouterr().err
+    assert stop.value.code == 1, log
+    assert "1 errors" in log and "ERROR" in log and f"kept {unit}: in use" in log
+    [error] = [line for line in log.splitlines() if line.startswith("ERROR")]
+    assert str(housekeeping_config.state_dir() / "trash") in error and "denied" in error
+
+
+def test_rustup_toolchain_that_vanished_is_not_said_to_lack_a_trash_directory(root, monkeypatch):
+    """Its hash moved, but cannot be deleted in the trash."""
+    unit = toolchain(root, OLD)
+    trash_dir = housekeeping_config.state_dir() / "trash" / TRASH_NAME
+
+    def vanish():
+        [entry] = trash_dir.iterdir()
+        deny_unlink(monkeypatch, root, entry.name)
+        shutil.rmtree(unit)
+
+    gone = FileNotFoundError(errno.ENOENT, "gone", str(unit))
+    refuse(monkeypatch, unit, gone, before=vanish)
+    with pytest.raises(OSError, match="only the update hash") as caught:
+        load_chore().remove_toolchain(_Ctx(), root, unit)
+    assert "no trash dir" not in str(caught.value) and "denied" in str(caught.value)
 
 
 def test_rustup_toolchain_that_vanishes_is_not_a_deleted_one(root, monkeypatch):
@@ -512,20 +556,21 @@ def test_rustup_toolchain_that_vanishes_is_not_a_deleted_one(root, monkeypatch):
     gone = FileNotFoundError(errno.ENOENT, "gone", str(unit))
     refuse(monkeypatch, unit, gone, before=lambda: shutil.rmtree(unit))
     with pytest.raises(Vanished):
-        load_chore().remove_toolchain(housekeeping_config.load(), root, unit)
+        load_chore().remove_toolchain(_Ctx(), root, unit)
 
 
 def test_rustup_missing_hash_is_no_error(root):
     unit = toolchain(root, OLD, hash=False)
     chore_module = load_chore()
-    assert chore_module.remove_toolchain(housekeeping_config.load(), root, unit) is True
+    assert chore_module.remove_toolchain(_Ctx(), root, unit) is True
 
 
 def test_rustup_no_trash_dir_keeps_the_toolchain_and_its_hash(root):
     unit = toolchain(root, OLD)
     chore_module = load_chore()
-    config = replace(housekeeping_config.load(), trash_dirs=())
-    result = chore_module.remove_toolchain(config, root, unit)
+    ctx = _Ctx()
+    ctx.config = replace(ctx.config, trash_dirs=())
+    result = chore_module.remove_toolchain(ctx, root, unit)
     assert isinstance(result, str) and result
     assert (unit / "bin" / "rustc").exists()
     assert hashes(root) == [OLD]
@@ -541,7 +586,7 @@ def test_rustup_hash_that_is_no_regular_file_keeps_the_toolchain(root, tmp_path,
     else:
         hash_file.symlink_to(put(tmp_path, "elsewhere"))
     with pytest.raises(OSError, match="not a regular file"):
-        load_chore().remove_toolchain(housekeeping_config.load(), root, unit)
+        load_chore().remove_toolchain(_Ctx(), root, unit)
     assert unit.exists() and os.path.lexists(hash_file)
 
 
@@ -634,6 +679,7 @@ def test_rustup_dry_run_changes_nothing(home, tmp_path, root, now):
 
 class _Ctx:
     def __init__(self):
+        self.config = housekeeping_config.load()
         self.errors = Errors()
 
     def fail(self, message, path=None):

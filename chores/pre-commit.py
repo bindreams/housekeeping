@@ -118,12 +118,20 @@ def forgetter(ctx: Context, guard: Guard, db: Path) -> Callable[[Unit], bool | s
         try:
             trash.remove(unit, ctx.config)
         except BaseException:
-            if rows and guard.mode(unit) is not None:
+            if rows and not is_missing(guard, unit):
                 put_back(ctx, db, unit, rows)
             raise
         return True
 
     return delete
+
+
+def is_missing(guard: Guard, path: Path) -> bool:
+    """Whether `path` is known to be missing. The guard reports one that cannot be looked at."""
+    try:
+        return guard.mode(path, raises=True) is None
+    except Unreadable:
+        return False
 
 
 def connect(db: Path) -> contextlib.closing[sqlite3.Connection]:
