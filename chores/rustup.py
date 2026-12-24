@@ -196,17 +196,15 @@ def remove_toolchain(ctx: Context, root: Path, unit: Path) -> bool | str:
     except trash.Leftover as error:
         if toolchain in error.removed:
             raise
-        undeleted = [each for each in error.others if isinstance(each, trash.Leftover)]
-        refusal = next((each for each in error.others if each not in undeleted), None)
-        reasons = [str(each) for each in (error, *error.others)]
-        if refusal is None and Guard(ctx).mode(unit) is not None:  # `trash.remove` names no reason
-            reasons.append("no trash dir on the file system of the toolchain")
-        message = f"only the update hash of {unit} was removed: {'; '.join(reasons)}"
-        if isinstance(refusal, InUse):
+        reasons = "; ".join(
+            str(each) for each in (error, error.refusal, *error.others) if each is not None
+        )
+        message = f"only the update hash of {unit} was removed: {reasons}"
+        if isinstance(error.refusal, InUse):
             log.warning(message)
-            for each in undeleted:
+            for each in error.others:
                 ctx.fail(f"{unit}: {each}", each.filename)
-            raise refusal from error
+            raise error.refusal from error
         raise OSError(message) from error
     if outcome.kept:
         return "no trash dir on its file system"

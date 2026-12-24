@@ -946,12 +946,26 @@ def test_rollback_never_replaces_what_the_tool_recreated(tmp_path, base, monkeyp
     refuse(monkeypatch, second, refused, before=lambda: make("new"))
     with pytest.raises(Leftover) as raised:
         remove(Group((first, second)), make_config(base) if via == "trash" else make_config())
-    assert raised.value.removed == (0,) and raised.value.others == (refused,)
+    assert raised.value.removed == (0,)
+    assert raised.value.refusal is refused and raised.value.others == ()
     assert (first.read_text() if kind == "file" else os.readlink(first)) == "new"
     assert is_whole(second)
     assert siblings(first.parent) == []
     if via == "trash":
         assert entries(base) == []
+
+
+def test_a_missing_trash_dir_is_the_refusal_when_another_member_cannot_go_back(
+    three, base, monkeypatch
+):
+    first, second, _ = three
+    cross_device = OSError(errno.EXDEV, "cross-device")
+    refuse(monkeypatch, second, cross_device, before=lambda: make_tree(first))
+    with pytest.raises(Leftover) as raised:
+        remove(Group(three), make_config(base), in_place=False)
+    assert raised.value.removed == (0,) and raised.value.others == ()
+    assert str(raised.value.refusal) == f"no trash dir on the file system of {second}"
+    assert is_whole(second)
 
 
 def test_rollback_ends_at_the_first_member_that_cannot_go_back(tmp_path, base, monkeypatch):

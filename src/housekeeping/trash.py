@@ -42,12 +42,14 @@ class Vanished(FileNotFoundError):
 class Leftover(OSError):
     """Members left their paths, but a moved entry is not fully deleted or could not go back.
 
-    As `remove` raises it, `removed` holds the indices of the members that left their paths, and
-    `others` the further errors. The next purge deletes what is left.
+    As `remove` raises it, `removed` holds the indices of the members that left their paths,
+    `refusal` the error that kept a member from moving, and `others` the further leftovers. The
+    next purge deletes what is left.
     """
 
     removed: tuple[int, ...] = ()
-    others: tuple[OSError, ...] = ()
+    refusal: OSError | None = None
+    others: tuple["Leftover", ...] = ()
 
 
 class MountInTrash(Leftover):
@@ -89,7 +91,8 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
     for path in paths:
         check_mounts(path)
     leftover: Leftover | None = None  # the first; it carries the others
-    others: list[OSError] = []
+    others: list[Leftover] = []
+    refusal: OSError | None = None
     moved: list[_Moved] = []
     try:
         for index, path in enumerate(paths):
@@ -100,13 +103,11 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
                     raise
     except OSError as error:
         leftover = _roll_back(moved)
-        kept = isinstance(error, _NoTrashDir)
         if leftover is None:
-            if kept:
+            if isinstance(error, _NoTrashDir):
                 return RemoveOutcome((), kept=True)
             raise
-        if not kept:
-            others.append(error)
+        refusal = error
     if not moved:
         raise Vanished(errno.ENOENT, os.strerror(errno.ENOENT), str(paths[0]))
     for member in moved:
@@ -124,7 +125,7 @@ def remove(unit: Path | Group, config: Config, *, in_place: bool = True) -> Remo
                 log.info(f"deleted in place: no trash dir on {_mount_of(member.path)}")
     removed = tuple(member.index for member in moved)
     if leftover is not None:
-        leftover.removed, leftover.others = removed, tuple(others)
+        leftover.removed, leftover.refusal, leftover.others = removed, refusal, tuple(others)
         raise leftover
     return RemoveOutcome(removed, kept=False)
 
@@ -162,7 +163,7 @@ def _move_away(index: int, unit: tuple[Path, ...], config: Config, *, in_place: 
             continue
         return _Moved(index, path, entry, in_trash=True)
     if not in_place:
-        raise _NoTrashDir
+        raise _NoTrashDir(f"no trash dir on the file system of {member}")
     sibling_dirs.remember(parent)
     entry = parent / f"{SIBLING_PREFIX}{secrets.token_hex(8)}"
     platform.move(path, entry)

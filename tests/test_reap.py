@@ -857,7 +857,7 @@ def test_group_with_a_refused_member_is_kept_whole(tmp_path, cycle, monkeypatch)
     assert ctx.deleted == 0 and len(ctx.errors) == 1 and str(first) in ctx.errors[0]
 
 
-def test_group_that_cannot_go_back_reports_both_errors(tmp_path, cycle, monkeypatch):
+def test_group_that_cannot_go_back_reports_both_errors(tmp_path, cycle, monkeypatch, capsys):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))
     recreate = lambda: make_unit(tmp_path, "a")
@@ -865,7 +865,11 @@ def test_group_that_cannot_go_back_reports_both_errors(tmp_path, cycle, monkeypa
     cycle(NOW, [group])
     ctx, result = cycle(NOW + 3 * DAY, [group])
     assert result == [group] and first.exists() and second.exists()
-    assert ctx.deleted == 1 and len(ctx.errors) == 2
+    assert ctx.deleted == 1
+    back, refusal = ctx.errors
+    assert "cannot move back" in back and "denied" in refusal
+    logged = capsys.readouterr().err
+    assert back in logged and refusal in logged
 
 
 def test_mount_in_a_later_member_deletes_no_member(tmp_path, cycle, monkeypatch):

@@ -366,8 +366,9 @@ class _Reap:
             log.debug(f"{name} vanished, so it is skipped")
             return False, None
         except Leftover as error:  # members left their paths; purge finishes the rest
-            for each in (error, *error.others):
-                self.fail(unit, each)
+            for each in (error, error.refusal, *error.others):
+                if each is not None:
+                    self.fail(unit, each)
             removed, result = error.removed, True
         except OSError as error:
             self.fail(unit, error)
