@@ -99,6 +99,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - A chore does not delete a unit inside a directory tree deeper than the open-file limit. The chore reports an error for that unit.
 - A chore cannot read some subdirectories. For such a subdirectory, the chore uses the times of the subdirectory itself. The chore skips its contents.
   On a local disk on Windows, a subdirectory that the chore cannot list keeps its unit. The chore reports an error each time the unit is due.
+- On Linux, a chore does not recognise a cache under a second name that a bind mount gives it.
 - On Windows, a volume can be mounted to a folder in a unit. When a chore deletes the unit, the volume loses this mount, and its files stay. A use of those files does not count as a use of the unit.
 - On Windows, a cache, a trash directory or the state directory can be on a volume that has no drive letter. A chore deletes nothing there and reports an error. The `cargo` chore is an exception, because cargo itself deletes.
   When the state directory is on such a volume, a chore also deletes nothing in place, on any drive. Give the volume a drive letter to end the errors. The paths in the config file can stay as they are. The log then shows the drive letter.
@@ -374,9 +375,10 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 - A cached environment keeps the archives that it links to. uv makes such links in the symlink link mode.
   A symlink keeps an archive when it points directly into it. A symlink whose target is itself a symlink keeps every archive when its final target is in an archive.
   A symlink from an archive into the same archive keeps nothing.
+  The chore does not see symlinks into the cache from a directory outside it, also when a cached environment uses that directory. A symlink to a directory that contains the cache is not seen as a use of the archives in it.
 - The chore deletes no archive that night when it cannot find every pointer, and logs the reason. This is so in these cases:
   - The chore cannot read an entry of a pointer directory or of a virtual environment, or cannot look up the target of a symlink there.
-  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, for one whose target is itself a symlink and whose final target is in an archive, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
+  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory of the cache outside that environment, for one whose target is itself a symlink and whose final target is in an archive, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
   - A file in a pointer directory should be a pointer and is none, for example a half-written one. The chore ignores such a file directly in `wheels-v*`, `sdists-v*` or `environments-v*`.
 - A symlink that names no archive, and a file that is no pointer, go with their unit after 2 days without use. The chore then deletes archives again.
   An entry that the chore cannot read keeps the archives until you make it readable or remove it. On macOS and Linux, such an entry in a virtual environment in `environments-v*` goes with the environment after 2 days without use. On Windows, a directory that cannot be listed also keeps its environment.
@@ -425,15 +427,16 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
   Reads of an archive do not count as a use of its pointer, as they do in the [uv chore](#uv).
 - uv makes more symlinks when its link mode is `symlink`: `UV_LINK_MODE`, or `link-mode` in a `uv.toml`.
   A hook venv in `hooks` then links into its archives. The chore keeps each archive that such a link names.
+  The chore does not see symlinks into `cache/uv` from a directory outside it and outside `hooks`, also when a hook or a cached environment uses that directory. A symlink to a directory that contains the cache is not seen as a use of the archives in it.
 - The chore keeps every archive for the night, and logs one warning, when it is in doubt which archives are named.
 - It is in doubt when it cannot read an entry.
 - It is in doubt when `hooks` is a symlink.
-- It is in doubt when a symlink in `hooks` points to a directory outside `hooks` that is in no archive.
+- It is in doubt when a symlink in `hooks` points to `cache/uv` or to a directory in it that is in no archive.
 - It is in doubt when the target of a symlink in `hooks` is itself a symlink, and its final target is in an archive.
 - It is in doubt when a pointer bucket is not a real directory.
 - It is in doubt when a symlink in a pointer bucket, outside a virtual environment, points to no archive, or when a file there, except directly in the bucket, should be a pointer and is none, for example a half-written one.
   The archives then stay until the unit with that entry goes, 2 days after its last use, or until you remove the entry that the log names.
-- It is in doubt when a symlink in a virtual environment in `cache/uv` points to a directory that is outside that environment and in no archive, or when its target is itself a symlink and its final target is in an archive.
+- It is in doubt when a symlink in a virtual environment in `cache/uv` points to `cache/uv` or to a directory in it that is outside that environment and in no archive, or when its target is itself a symlink and its final target is in an archive.
   A virtual environment in an archive does not go while such a symlink is in it. The archives then stay until you remove the symlink that the log names.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.

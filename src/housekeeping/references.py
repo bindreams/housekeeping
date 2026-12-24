@@ -148,10 +148,12 @@ class Archives:
         """The check to pass as `other` to a walk of `top` alone, when `top` holds a virtual
         environment, or several. Such links lead to many places, so not each one is a doubt.
 
-        A link to a directory that the walk does not read is a doubt, because a reference could
-        hide in it. So is a link that leads away, and one that reaches an archive through another
-        link. A dangling link is no doubt, and neither is a link to a file elsewhere. A link that
-        loops raises an OSError (ELOOP), so every archive stays until the link goes.
+        A link to a directory of this cache, or to its root, is a doubt, because it can reach an
+        archive. So is a link that leads away, and one that reaches an archive through another
+        link. A link to a directory outside the cache is no doubt, though it can lead back into
+        the cache: a doubt would stop the cleaning for as long as the link is there. A dangling
+        link is no doubt, and neither is a link to a file elsewhere. A link that loops raises an
+        OSError (ELOOP), so every archive stays until the link goes.
 
         What is below `top` is read by its real path, so a link to it is no doubt, also when `top`
         is itself an archive.
@@ -171,8 +173,9 @@ class Archives:
                 return
             if (archive := self._archive_at(target)) is not None:
                 raise Doubt(f"{link} is a symlink that reaches {archive} through another symlink")
-            if stat.S_ISDIR(mode):
-                raise Doubt(f"{link} is a symlink to a directory outside {top}")
+            in_cache = target == self._real_root or self._real_root in target.parents
+            if in_cache and stat.S_ISDIR(mode):
+                raise Doubt(f"{link} is a symlink to {target}, a directory of the cache")
 
         return check
 

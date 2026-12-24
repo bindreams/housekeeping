@@ -1103,21 +1103,37 @@ def test_an_idle_environment_goes_as_one_unit(home, cache, tmp_path, now, finish
 
 
 @both
-@pytest.mark.parametrize("place", ["outside", "bucket", "other environment", "archives"])
-def test_a_link_from_an_environment_to_a_directory_outside_keeps_every_archive_until_it_goes(
+@pytest.mark.parametrize("place", ["beside the cache", "above the cache"])
+def test_a_link_from_an_environment_to_a_directory_outside_the_cache_keeps_no_archive(
+    home, cache, tmp_path, now, finished, place
+):
+    environment = make_environment(cache, tmp_path, finished=finished)
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    packages = environment / "lib" / "site-packages"
+    (packages / "held").symlink_to(held, target_is_directory=True)
+    target = cache.parent if place == "above the cache" else make_dir(tmp_path / "elsewhere")
+    (packages / "foo").symlink_to(target, target_is_directory=True)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert environment.exists() and held.exists() and not orphan.exists()
+
+
+@both
+@pytest.mark.parametrize("place", ["root", "bucket", "other environment", "archives"])
+def test_a_link_from_an_environment_to_a_directory_of_the_cache_keeps_every_archive_until_it_goes(
     home, cache, tmp_path, now, finished, place
 ):
     environment = make_environment(cache, tmp_path, finished=finished)
     orphan = old_archive(cache, "a1", now)
     target = {
-        "outside": tmp_path / "elsewhere",
+        "root": cache,
         "bucket": cache / "wheels-v7" / "index" / "h",
         "other environment": cache / "environments-v2" / "other-3c4d",
         "archives": cache / "archive-v0",
     }[place]
     if place == "other environment":
         make_environment(cache, tmp_path, target.name)
-    elif place != "archives":
+    elif place == "bucket":
         make_dir(target)
     link = environment / "lib" / "site-packages" / "foo"
     link.symlink_to(target, target_is_directory=True)
@@ -1300,14 +1316,26 @@ def test_an_archive_without_a_mark_is_not_walked(home, cache, tmp_path, now):
     assert wheel.exists() and not named.exists()
 
 
-def test_a_link_from_an_environment_in_an_archive_to_a_directory_outside_keeps_every_archive(
+def test_a_link_from_an_environment_in_an_archive_to_a_directory_outside_the_cache_keeps_no_archive(
+    home, cache, tmp_path, now
+):
+    pointer, environment = cached_environment(cache, tmp_path)
+    orphan = old_archive(cache, "a1", now)
+    link = environment / "lib" / "site-packages" / "foo"
+    link.symlink_to(make_dir(tmp_path / "elsewhere"), target_is_directory=True)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not orphan.exists() and environment.exists() and os.path.lexists(pointer)
+
+
+def test_a_link_from_an_environment_in_an_archive_to_a_directory_of_the_cache_keeps_every_archive(
     home, cache, tmp_path, now
 ):
     """Also its own archive: without references the chore cannot tell who uses it."""
     pointer, environment = cached_environment(cache, tmp_path)
     orphan = old_archive(cache, "a1", now)
     link = environment / "lib" / "site-packages" / "foo"
-    link.symlink_to(make_dir(tmp_path / "elsewhere"), target_is_directory=True)
+    link.symlink_to(make_dir(cache / "wheels-v7"), target_is_directory=True)
     exe = uv_with_version(tmp_path).path
     for night in (now, now + 20 * DAY):
         result = chore(home, cache, night, uv_exe=exe)

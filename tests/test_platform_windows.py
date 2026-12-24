@@ -2398,6 +2398,23 @@ def test_a_link_from_a_cache_on_a_share(cache, network_drive, root):
         (cache / "links" / "link").unlink()
 
 
+def test_a_link_by_a_second_drive_letter_is_compared_with_the_cache(cache, second_letter):
+    assert cache.drive == "C:"
+    other = Path(f"{second_letter}{str(cache)[2:]}")
+    environment = cache / "environments-v2" / "env"
+    environment.mkdir(parents=True)
+    archives, link = Archives(cache), environment / "link"
+    for target in (other / "archive-v0" / "Name1", other / "archive-v0" / "Name1" / "inner"):
+        link.symlink_to(target, target_is_directory=True)
+        assert archives.archive_of(link) == cache / "archive-v0" / "Name1"
+        link.unlink()
+    for target in (other, other / "links", other / "archive-v0"):
+        link.symlink_to(target, target_is_directory=True)
+        with pytest.raises(Doubt, match="link"):
+            archives.walk([environment], other=archives.outside(environment))
+        link.unlink()
+
+
 def relative_symlink(link: Path, target: str) -> Path:
     """A symlink whose target Windows stores as it is. CreateSymbolicLink would complete it."""
     link.mkdir()

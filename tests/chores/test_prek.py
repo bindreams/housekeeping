@@ -863,10 +863,6 @@ def doubt_unreadable_directory(root, venv, tmp_path, now):
     return hidden
 
 
-def doubt_directory_outside_hooks(root, venv, tmp_path, now):
-    link(venv, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
-
-
 def doubt_file_in_an_archive_through_another_link(root, venv, tmp_path, now):
     alias = link(tmp_path, "alias", uv_dir(root) / "archive-v0" / "a3" / "data")
     link(venv, "lib/through", alias)
@@ -874,10 +870,6 @@ def doubt_file_in_an_archive_through_another_link(root, venv, tmp_path, now):
 
 def doubt_link_to_the_archive_bucket(root, venv, tmp_path, now):
     link(venv, "lib/all", uv_dir(root) / "archive-v0")
-
-
-def doubt_venv_that_is_a_symlink(root, venv, tmp_path, now):
-    stamp(link(venv.parent, "python-y", put(tmp_path, "elsewhere", "f").parent), now + 2 * DAY)
 
 
 def doubt_symlinked_hooks(root, venv, tmp_path, now):
@@ -898,17 +890,6 @@ def doubt_half_written_pointer_file(root, venv, tmp_path, now):
     (unit / "h" / "p").write_text("archive-v0/")
     for path in (unit, *unit.rglob("*")):
         stamp(path, now + 2 * DAY)
-
-
-def doubt_environment_with_a_link_to_a_directory_outside(root, venv, tmp_path, now):
-    environment = make_environment(uv_dir(root), tmp_path)
-    link(environment, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
-    stamp(environment / "pyvenv.cfg", now + 2 * DAY)
-
-
-def doubt_archived_environment_with_a_link_to_a_directory_outside(root, venv, tmp_path, now):
-    environment = make_environment(uv_dir(root), tmp_path, "env", bucket="archive-v0")
-    link(environment, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
 
 
 def doubt_pointer_bucket_that_is_a_file(root, venv, tmp_path, now):
@@ -934,14 +915,10 @@ def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
 DOUBTS = [
     doubt_pointer_to_elsewhere,
     doubt_half_written_pointer_file,
-    doubt_environment_with_a_link_to_a_directory_outside,
-    doubt_archived_environment_with_a_link_to_a_directory_outside,
     doubt_pointer_bucket_that_is_a_file,
     doubt_pointer_bucket_that_is_a_symlink,
-    doubt_directory_outside_hooks,
     doubt_file_in_an_archive_through_another_link,
     doubt_link_to_the_archive_bucket,
-    doubt_venv_that_is_a_symlink,
     doubt_symlinked_hooks,
 ]
 
@@ -959,6 +936,45 @@ def test_prek_doubt_keeps_every_archive_and_warns_once(home, tmp_path, now, doub
     assert result.returncode == 0, result.stderr
     assert held.exists() and orphan.exists()
     assert result.stderr.count(REFERENCES) == 1, result.stderr
+
+
+def outside_directory_outside_hooks(root, venv, tmp_path, now):
+    link(venv, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
+
+
+def outside_venv_that_is_a_symlink(root, venv, tmp_path, now):
+    stamp(link(venv.parent, "python-y", put(tmp_path, "elsewhere", "f").parent), now + 2 * DAY)
+
+
+def outside_environment_with_a_link_to_a_directory_outside(root, venv, tmp_path, now):
+    environment = make_environment(uv_dir(root), tmp_path)
+    link(environment, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
+    stamp(environment / "pyvenv.cfg", now + 2 * DAY)
+
+
+def outside_archived_environment_with_a_link_to_a_directory_outside(root, venv, tmp_path, now):
+    environment = make_environment(uv_dir(root), tmp_path, "env", bucket="archive-v0")
+    link(environment, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
+
+
+OUTSIDE = [
+    outside_directory_outside_hooks,
+    outside_venv_that_is_a_symlink,
+    outside_environment_with_a_link_to_a_directory_outside,
+    outside_archived_environment_with_a_link_to_a_directory_outside,
+]
+
+
+@pytest.mark.parametrize("outside", OUTSIDE, ids=lambda f: f.__name__.removeprefix("outside_"))
+def test_prek_link_to_a_directory_outside_its_uv_cache_is_no_doubt(home, tmp_path, now, outside):
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    venv = venv_in(root)
+    link(venv, "lib/abs", held / "data")
+    outside(root, venv, tmp_path, now)
+    result = chore(home, now, root=root)
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    assert held.exists() and not orphan.exists()
 
 
 READ_ERRORS = [
