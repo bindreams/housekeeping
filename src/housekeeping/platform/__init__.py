@@ -35,9 +35,11 @@ path is not seen.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
-ChoreProcess: a started chore whose whole tree kill_tree kills. On POSIX, what an ended chore leaves
-running goes on once `wait` has begun to reap the chore, whatever comes later. A kill_tree before
-that kills it. On Windows the tree also ends with the chore, and with the runner, however that ends.
+ChoreProcess: a started chore in a group of its own. After `wait` has returned, `finish` gives the
+exit code. Otherwise kill_tree kills the group. Only one of the two is called, and once. Only during
+`wait` may a signal handler raise. On POSIX, a killed process may still be ending when kill_tree
+returns, and what an ended chore leaves running goes on after `finish`. On Windows, both return when
+the tree has ended, and it also ends with the runner, however that ends.
 `notes`: what the runner has to log about its end, as raise_file_limit gives it.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.

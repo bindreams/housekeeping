@@ -28,12 +28,12 @@ from housekeeping.platform._common import (
     SKIP,
     InUse,
     InUseUnknown,
-    SocketPair,
     call,
     command,
     ends_within,
     log_blind,
     log_unknown_owners,
+    woken_by_signals,
 )
 
 __all__ = [
@@ -864,11 +864,11 @@ class ChoreProcess:
     """
 
     def __init__(
-        self, process: subprocess.Popen, job: int, wakeup: SocketPair, resources: ExitStack
+        self, process: subprocess.Popen, job: int, signals: socket.socket, resources: ExitStack
     ) -> None:
         self._process = process
-        self._job: int | None = job
-        self._wakeup = wakeup
+        self._job = job
+        self._signals = signals
         self._resources = resources
         self._refused: dict[int, str] = {}
 
@@ -886,7 +886,7 @@ class ChoreProcess:
         if not _win32.has_console():
             flags |= subprocess.CREATE_NO_WINDOW
         with ExitStack() as stack:
-            reader, writer = map(stack.enter_context, socket.socketpair())
+            signals = stack.enter_context(woken_by_signals())
             job = _win32.create_job()
             stack.callback(_win32.close, job)
             process = subprocess.Popen(
@@ -900,15 +900,18 @@ class ChoreProcess:
                 process.kill()
                 process.wait()
                 raise
-            return cls(process, job, (reader, writer), stack.pop_all())
+            return cls(process, job, signals, stack.pop_all())
 
-    def wait(self, timeout: float) -> int:
-        """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
+    def wait(self, timeout: float) -> None:
+        """Return once the chore has ended. Raises subprocess.TimeoutExpired when it runs longer.
 
-        What the chore left running is killed. A signal ends the wait when its handler raises.
+        A signal ends the wait when its handler raises.
         """
-        if not ends_within(timeout, int(self._process._handle), self._wakeup):
+        if not ends_within(timeout, int(self._process._handle), self._signals):
             raise subprocess.TimeoutExpired(self._process.args, timeout)
+
+    def finish(self) -> int:
+        """The exit code of the chore, which has ended. What it left running is killed."""
         self.kill_tree()
         return self._process.returncode
 
@@ -919,9 +922,7 @@ class ChoreProcess:
         `notes` names the others. A process that cannot end, for example one that a driver holds,
         keeps this from returning, and a signal does not change that.
         """
-        if self._job is not None:
-            self._end_all(self._job)
-            self._job = None
+        self._end_all(self._job)
         self._resources.close()
 
     def _end_all(self, job: int) -> None:

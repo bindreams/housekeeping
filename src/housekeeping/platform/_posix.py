@@ -20,8 +20,8 @@ from housekeeping.platform._common import (
     OWNER,
     SKIP,
     GrantFailed,
-    SocketPair,
     ends_within,
+    woken_by_signals,
 )
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -371,24 +371,23 @@ def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
 
 
 class ChoreSession:
-    """A chore in a session of its own, so that one killpg reaches its whole tree.
+    """A chore in a session of its own, so that killpg reaches its tree.
 
     The group ID is safe to signal only until the chore is reaped: then a foreign group can get it.
-    Each platform's subclass adds two methods. `_end_of(pid)` is a context manager that yields a
-    descriptor that is ready once the process has ended, or None when it has ended already. It
-    raises OSError. `_end_group` kills the group, and returns when no process of it is left that
-    this user may signal.
+    Each platform's subclass adds `_end_of(pid)`, a context manager that yields a descriptor that is
+    ready once the process has ended, or None when it has ended already. It raises OSError.
     """
 
     _end_of: Callable[[int], AbstractContextManager[int | None]]
-    _end_group: Callable[[Self], None]
 
-    def __init__(self, process: subprocess.Popen, wakeup: SocketPair, resources: ExitStack) -> None:
+    def __init__(
+        self, process: subprocess.Popen, signals: socket.socket, resources: ExitStack
+    ) -> None:
+        self.notes: list[tuple[str, str]] = []
         self._process = process
         self._end: int | None = None  # what `_end_of` yields for the chore
-        self._wakeup = wakeup
+        self._signals = signals
         self._resources = resources
-        self._reaping = False
 
     @classmethod
     def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
@@ -397,12 +396,12 @@ class ChoreSession:
             # The system would reap the chore by itself, and its exit code would be lost.
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         with ExitStack() as stack:
-            reader, writer = map(stack.enter_context, socket.socketpair())
+            signals = stack.enter_context(woken_by_signals())
             process = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
                 start_new_session=True,
             )  # fmt: skip
-            session = cls(process, (reader, writer), stack)
+            session = cls(process, signals, stack)
             try:
                 session._end = stack.enter_context(cls._end_of(process.pid))
             except BaseException:
@@ -411,32 +410,29 @@ class ChoreSession:
             session._resources = stack.pop_all()
             return session
 
-    def wait(self, timeout: float) -> int:
-        """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
+    def wait(self, timeout: float) -> None:
+        """Return once the chore has ended. Raises subprocess.TimeoutExpired when it runs longer.
 
-        A signal ends the wait when its handler raises. Not Popen.wait: a signal can interrupt it
-        after the system has reaped the chore and before Popen knows.
+        A signal ends the wait when its handler raises.
         """
-        if self._end is not None and not ends_within(timeout, self._end, self._wakeup):
+        if self._end is not None and not ends_within(timeout, self._end, self._signals):
             raise subprocess.TimeoutExpired(self._process.args, timeout)
-        return self._reap()
+
+    def finish(self) -> int:
+        """The exit code of the chore, which has ended. What it left running goes on."""
+        self._resources.close()  # before the reap, because `_end_of` can still use the ID
+        return self._process.wait()
 
     def kill_tree(self) -> None:
-        """Kill the whole session. Returns when no process of it is left that this user may signal.
+        """Kill every process of the group and reap the chore. The others may still be ending.
 
-        When `wait` has begun to reap the chore, it ended by itself, and what it left goes on. A
-        process that cannot end, for example one that a dead network drive holds, keeps this from
-        returning, and a signal does not change that.
+        Not killed: a process that this user may not signal, and what it starts. A process that
+        changes its group during the kill may be missed. A chore whose first process cannot end, for
+        example because a dead network drive holds it, keeps this from returning, and a signal does
+        not change that.
         """
-        self._resources.close()  # first, so that `_end_group` has free descriptors
-        if not self._reaping:
-            try:
-                self._end_group()
-            except OSError:  # without a descriptor it cannot wait, but it can kill
-                self._kill_group()
-                self._reap()
-                raise
-        self._reap()
+        self._kill_group()  # one is enough on Linux, where a fork fails that a signal interrupts
+        self.finish()
 
     def _kill_group(self) -> None:
         try:
@@ -446,31 +442,6 @@ class ChoreSession:
             # ended or is about to. Signal 0 raises again when the chore is another user's.
             with suppress(ProcessLookupError):
                 os.kill(self._process.pid, 0)
-
-    def _spared(self, pid: int) -> bool:
-        """Whether _kill_group does not reach this process: it lives, and has left the group or is
-        another user's. False when it has ended.
-        """
-        try:
-            if os.getpgid(pid) != self._process.pid:
-                return True
-            os.kill(pid, 0)
-        except PermissionError:
-            return True
-        except ProcessLookupError:
-            pass
-        return False
-
-    def _reap(self) -> int:
-        self._reaping = True  # first, because a signal can end this method at any point
-        code = self._process.wait()
-        self._resources.close()
-        return code
-
-    @property
-    def notes(self) -> list[tuple[str, str]]:
-        """Nothing to log."""
-        return []
 
 
 def raise_file_limit() -> list[tuple[str, str]]:

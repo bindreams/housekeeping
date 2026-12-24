@@ -82,6 +82,7 @@ MNT_NOATIME = 0x10000000
 _NS = 1_000_000_000
 _UNRESETTABLE = (errno.EPERM, errno.EACCES, errno.EROFS)
 _PATH_BUFFER = 4096
+_END_LIMIT = 60.0  # seconds: the failure bound on killed processes that may never end
 _NO_FULL_SYNC = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL)
 
 
@@ -343,13 +344,25 @@ class ChoreProcess(ChoreSession):
         with closing(select.kqueue()) as queue:
             yield queue.fileno() if _watch(queue, pid) else None
 
-    def _end_group(self) -> None:
+    def kill_tree(self) -> None:
+        """As in ChoreSession. `notes` names the processes that did not end within the limit."""
+        self._resources.close()  # first, so that the kill has free descriptors
+        try:
+            self._kill_until_ended()
+        except OSError as error:
+            self._kill_group()
+            problem = "The runner killed the chore, but cannot see whether a child process is left"
+            self.notes.append(("error", f"{problem}: {error}"))
+        self.finish()
+
+    def _kill_until_ended(self) -> None:
         """Kill until a list of the group has only processes that had ended before it was made.
 
         One killpg can miss a child that is forked meanwhile. And one that finds nobody proves
         nothing: a process of its list can fork and end before its turn.
         """
-        ended: set[int] = set()
+        deadline = time.monotonic() + _END_LIMIT
+        ended: set[int] = set()  # those whose end was seen in the last round
         with closing(select.kqueue()) as queue:
             while True:
                 listed = _pids_in_group(self._process.pid)
@@ -359,9 +372,31 @@ class ChoreProcess(ChoreSession):
                 if not reached and listed - watched <= ended:
                     return
                 left = {pid for pid in reached if not self._spared(pid)}
+                ended = listed - watched
                 while left:
-                    left -= {event.ident for event in queue.control(None, len(left))}
-                ended = (listed - watched) | reached
+                    seconds = max(deadline - time.monotonic(), 0)
+                    seen = {event.ident for event in queue.control(None, len(left), seconds)}
+                    if not seen:
+                        pids = ", ".join(map(str, sorted(left)))
+                        problem = "These processes of the chore did not end after the kill"
+                        self.notes.append(("error", f"{problem}: {pids}"))
+                        return
+                    ended |= seen
+                    left -= seen
+
+    def _spared(self, pid: int) -> bool:
+        """Whether _kill_group does not reach this process: it lives, and has left the group or is
+        another user's. False when it has ended.
+        """
+        try:
+            if os.getpgid(pid) != self._process.pid:
+                return True
+            os.kill(pid, 0)
+        except PermissionError:
+            return True
+        except ProcessLookupError:
+            pass
+        return False
 
 
 def _watch(queue: "select.kqueue", pid: int) -> bool:

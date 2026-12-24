@@ -99,6 +99,27 @@ def test_a_signal_wakes_the_runner_while_it_waits(monkeypatch, waiting):
         signal.signal(signal.SIGBREAK, saved)
 
 
+@pytest.mark.usefixtures("default_signals")
+@pytest.mark.parametrize("change", ["set", "restored"])
+def test_a_signal_during_a_change_of_the_wakeup_descriptor_leaves_none_set(monkeypatch, change):
+    """One left behind gets the number of the next signal, whatever file it stands for by then."""
+    real, todo = signal.set_wakeup_fd, ["set", "restored"]
+
+    def set_wakeup_fd(*args, **kwargs):
+        previous = real(*args, **kwargs)
+        if todo.pop(0) == change:
+            signal.raise_signal(signal.SIGTERM)
+        return previous
+
+    with monkeypatch.context() as patch:
+        patch.setattr(signal, "set_wakeup_fd", set_wakeup_fd)
+        with cli._exit_on_termination(), pytest.raises(SystemExit) as raised:
+            run("")
+    assert raised.value.code == 128 + signal.SIGTERM
+    assert todo == []
+    assert signal.set_wakeup_fd(-1) == -1
+
+
 @pytest.mark.parametrize("timeout", [1e7, 1e300])  # 0xFFFFFFFF ms are 4.3e6 s
 def test_a_time_limit_can_be_longer_than_one_wait_of_windows(timeout):
     assert run("raise SystemExit(7)", timeout=timeout) == "exit 7"

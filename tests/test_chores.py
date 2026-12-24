@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from contextlib import closing, suppress
 
 import psutil
@@ -215,6 +216,12 @@ import os, subprocess, sys
 os.write(1, b"%d\\n" % os.getpid())
 subprocess.Popen([sys.executable, "-c", "import os; os.write(1, os.read(1, 1))"])
 """
+STAYS_WITH_A_CHILD = """
+import os, signal, subprocess, sys
+subprocess.Popen([sys.executable, "-c", "import os; os.write(1, os.read(1, 1))"])
+os.write(1, b"%d\\n" % os.getpid())
+signal.pause()
+"""
 LEAVES_NOTHING = "import os; os.write(1, b'%d\\n' % os.getpid())"
 
 
@@ -269,19 +276,19 @@ def _signal_inside_waitpid(monkeypatch):
     monkeypatch.setattr(os, "waitpid", waitpid)
 
 
-def _signal_after_wait(monkeypatch):
-    real = ChoreProcess.wait
+def _signal_after_finish(monkeypatch):
+    real = ChoreProcess.finish
 
-    def wait(self, timeout):
-        code = real(self, timeout)
+    def finish(self):
+        code = real(self)
         signal.raise_signal(signal.SIGTERM)
         return code
 
-    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    monkeypatch.setattr(ChoreProcess, "finish", finish)
 
 
 @pytest.mark.usefixtures("default_signals")
-@pytest.mark.parametrize("point", [_signal_inside_waitpid, _signal_after_wait])
+@pytest.mark.parametrize("point", [_signal_inside_waitpid, _signal_after_finish])
 def test_a_signal_after_the_chore_is_reaped_reaches_no_group(monkeypatch, line, point):
     """The child stands for a foreign group: it has the group ID that the reaped chore had."""
     point(monkeypatch)
@@ -361,6 +368,23 @@ def test_a_chore_that_stops_itself_reaches_the_time_limit(monkeypatch, line):
     assert line[0].recv(1) == b""  # EOF: the chore is gone
 
 
+@pytest.mark.linux
+def test_a_stop_is_no_end_for_the_thread_that_waits(monkeypatch, line):
+    """What its call says of a stopped chore, asked before the chore goes on."""
+    real, seen = os.waitid, []
+
+    def waitid(kind, pid, options):
+        _until(pid, psutil.STATUS_STOPPED)
+        seen.append(real(kind, pid, options | os.WNOHANG))
+        os.kill(pid, signal.SIGCONT)
+        return real(kind, pid, options)
+
+    monkeypatch.setattr(os, "waitid", waitid)
+    code = "import os, signal; os.kill(os.getpid(), signal.SIGSTOP); os._exit(5)"
+    assert _run(code, line) == "exit 5"
+    assert seen == [None]
+
+
 def _until(pid, status):
     process = psutil.Process(pid)
     while process.status() != status:
@@ -394,6 +418,27 @@ def test_a_signal_wakes_the_wait_that_it_precedes(monkeypatch, line):
     assert woken == [True]
 
 
+@pytest.mark.usefixtures("default_signals")
+@pytest.mark.parametrize("change", ["set", "restored"])
+def test_a_signal_during_a_change_of_the_wakeup_descriptor_leaves_none_set(
+    monkeypatch, line, change
+):
+    """One left behind gets the number of the next signal, whatever file it stands for by then."""
+    real, todo = signal.set_wakeup_fd, ["set", "restored"]
+
+    def set_wakeup_fd(*args, **kwargs):
+        previous = real(*args, **kwargs)
+        if todo.pop(0) == change:
+            signal.raise_signal(signal.SIGTERM)
+        return previous
+
+    with monkeypatch.context() as patch:
+        patch.setattr(signal, "set_wakeup_fd", set_wakeup_fd)
+        _run_until_signalled("pass", line)
+    assert todo == []
+    assert signal.set_wakeup_fd(-1) == -1
+
+
 @pytest.mark.parametrize("timeout", [1e7, 1e300])  # poll takes at most 2**31 ms, 2.1e6 s
 def test_a_time_limit_can_be_longer_than_one_poll(line, timeout):
     assert _run("raise SystemExit(7)", line, timeout=timeout) == "exit 7"
@@ -406,10 +451,13 @@ def test_a_time_limit_can_be_longer_than_one_poll(line, timeout):
     ("code", "timeout", "status"),
     [("pass", 60, "ok"), ("import signal; signal.pause()", 0, "timed out")],
 )
-def test_a_run_leaves_no_descriptor_open(line, code, timeout, status):
-    before = psutil.Process().num_fds()
+def test_a_run_leaves_no_descriptor_and_no_thread(monkeypatch, line, code, timeout, status):
+    """At the reap, a thread that still waits could wait for the next process with this ID."""
+    descriptors, threads, at_reap = psutil.Process().num_fds(), threading.active_count(), []
+    before(monkeypatch, os, "waitpid", lambda: at_reap.append(threading.active_count()))
     assert _run(code, line, timeout=timeout) == status
-    assert psutil.Process().num_fds() == before
+    assert psutil.Process().num_fds() == descriptors
+    assert at_reap == [threads] and threading.active_count() == threads
 
 
 @pytest.mark.parametrize(
@@ -417,7 +465,7 @@ def test_a_run_leaves_no_descriptor_open(line, code, timeout, status):
     [
         (socket, "socketpair"),
         pytest.param(select, "kqueue", marks=pytest.mark.macos),
-        pytest.param(os, "pidfd_open", marks=pytest.mark.linux),
+        pytest.param(os, "eventfd", marks=pytest.mark.linux),
     ],
 )
 def test_a_chore_without_its_descriptors_cannot_start(monkeypatch, line, owner, name):
@@ -435,6 +483,30 @@ def test_a_chore_without_its_descriptors_cannot_start(monkeypatch, line, owner, 
     assert chore is None or chore.returncode is not None  # reaped
 
 
+@pytest.mark.linux
+def test_a_chore_without_its_thread_cannot_start(monkeypatch, line):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    descriptors = psutil.Process().num_fds()
+    _RecordedPopen.instance = None
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    status = _run("import signal; signal.pause()", line, timeout=0)
+    assert status == "cannot start (can't start new thread)"
+    assert psutil.Process().num_fds() == descriptors
+    assert _RecordedPopen.instance.returncode is not None  # reaped
+
+
+@pytest.mark.linux
+def test_a_chore_runs_on_a_kernel_without_pidfd_open(monkeypatch, line):
+    def pidfd_open(*args):
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+
+    monkeypatch.setattr(os, "pidfd_open", pidfd_open)
+    assert _run("raise SystemExit(3)", line) == "exit 3"
+
+
 def test_a_chore_inherits_no_descriptor_but_its_output(line):
     code = """
 import os, sys
@@ -448,19 +520,20 @@ for fd in range(3, 256):
     assert _run(code, line) == "ok"
 
 
-# A child that starts during the kill ===================================================
+# Processes that one killpg of macOS misses =============================================
 
 FORKS_WHEN_TOLD = """
 import os, signal, subprocess, sys
 os.write(1, b"%d\\n" % os.getpid())
 os.read(1, 1)
-subprocess.Popen([sys.executable, "-c", "import os; os.write(1, b'c'); os.read(1, 1)"])
+subprocess.Popen([sys.executable, "-c", "import os; os.write(1, b'c'); os.write(1, os.read(1, 1))"])
 signal.pause()
 """
 
 
+@pytest.mark.macos
 def test_a_child_that_the_kill_missed_is_gone_when_run_returns(monkeypatch, line):
-    """The first killpg does what the one of macOS does when the chore forks meanwhile."""
+    """The first killpg does what the real one does when the chore forks meanwhile."""
     real, missed = os.killpg, []
 
     def killpg(group, signum):
@@ -477,3 +550,82 @@ def test_a_child_that_the_kill_missed_is_gone_when_run_returns(monkeypatch, line
     line[1].close()
     line[0].setblocking(False)
     assert line[0].recv(1) == b""  # EOF. BlockingIOError: the child still has the socket
+
+
+FORKS_AND_ENDS_WHEN_TOLD = FORKS_WHEN_TOLD.replace("signal.pause()", "os._exit(0)")
+
+
+@pytest.mark.macos
+def test_a_child_of_a_process_that_ended_after_the_list_is_killed(monkeypatch, line):
+    """The chore is on the list, forks and ends. The killpg after it then finds nobody."""
+    module = sys.modules[ChoreProcess.__module__]
+    list_group, killpg = module._pids_in_group, os.killpg
+    chore, missed = [], []
+
+    def pids_in_group(group):
+        listed = list_group(group)
+        if not chore:
+            chore.append(_pid_of_chore(line[0]))
+            line[0].sendall(b"y")
+            assert line[0].recv(1) == b"c"
+            _until(chore[0], psutil.STATUS_ZOMBIE)
+        return listed
+
+    def miss(group, signum):
+        if missed:
+            return killpg(group, signum)
+        missed.append(group)
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(module, "_pids_in_group", pids_in_group)
+    monkeypatch.setattr(os, "killpg", miss)
+    assert _run(FORKS_AND_ENDS_WHEN_TOLD, line, timeout=0) == "timed out"
+    assert chore == missed
+    line[1].close()
+    assert not _child_answers(line[0])
+
+
+@pytest.mark.macos
+def test_a_process_that_does_not_end_is_named_and_not_awaited(monkeypatch, line, caplog):
+    """The kill does not reach the child, as when it leaves the group and comes back."""
+    child, chore = [], []
+
+    def killpg(group, signum):
+        os.kill(chore[0], signum)
+
+    def wait(self, timeout):
+        chore.append(_pid_of_chore(line[0]))
+        child.extend(process.pid for process in psutil.Process(chore[0]).children())
+        raise subprocess.TimeoutExpired("chore", timeout)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(sys.modules[ChoreProcess.__module__], "_END_LIMIT", 0.0)
+    assert _run(STAYS_WITH_A_CHILD, line) == "timed out"
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    assert str(child[0]) in record.getMessage()
+    assert _child_answers(line[0])  # it lives, and this ends it
+
+
+@pytest.mark.macos
+def test_a_kill_without_a_descriptor_is_logged_and_the_next_chore_runs(monkeypatch, line, caplog):
+    def refuse():
+        raise OSError(errno.ENFILE, os.strerror(errno.ENFILE))
+
+    real = ChoreProcess.wait
+
+    def wait(self, timeout):
+        _pid_of_chore(line[0])
+        patch.setattr(select, "kqueue", refuse)
+        return real(self, timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ChoreProcess, "wait", wait)
+        assert _run(STAYS_WITH_A_CHILD, line, timeout=0) == "timed out"
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    assert os.strerror(errno.ENFILE) in record.getMessage()
+    assert _run("pass", line) == "ok"
+    line[1].close()
+    assert not _child_answers(line[0])
