@@ -10,8 +10,9 @@ from types import SimpleNamespace
 import conftest
 import psutil
 import pytest
-from conftest import WINDOWS
+from conftest import WINDOWS, on_data_volume
 
+from housekeeping import platform
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
 
 if not WINDOWS:
@@ -954,6 +955,37 @@ def test_other_spelling_of_a_path_matches(tmp_path, held, on_disk, spelled):
     paths = used_paths()
     assert in_use(unit, paths)
     assert in_use(tmp_path / spelled, paths)
+
+
+@pytest.mark.macos
+def test_a_unit_spelled_by_the_data_volume_is_in_use(tmp_path, held):
+    unit = tmp_path / "unit"
+    unit.mkdir()
+    (unit / "f").write_text("x")
+    held(f"{OPEN}; {WAIT}", path=unit / "f")
+    paths = used_paths()
+    assert in_use(on_data_volume(unit), paths) and in_use(on_data_volume(unit / "f"), paths)
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("name", ["", "Dir", "Dir/one", "Dir/two", "Dir/Sub/one", "link"])
+def test_canonical_of_a_path_spelled_by_the_data_volume_is_the_plain_path(tmp_path, name):
+    (tmp_path / "Dir" / "Sub").mkdir(parents=True)
+    one = tmp_path / "Dir" / "one"
+    one.write_text("x")
+    os.link(one, tmp_path / "Dir" / "two")
+    os.link(one, tmp_path / "Dir" / "Sub" / "one")
+    (tmp_path / "link").symlink_to(on_data_volume(one))
+    plain = os.path.join(os.path.realpath(tmp_path), name).rstrip("/")
+    for spelled in (on_data_volume(tmp_path) / name, on_data_volume(tmp_path) / name.lower()):
+        assert platform.canonical(str(spelled)) == platform.canonical(plain) == plain
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("name", ["missing", "d/" * 600])
+def test_canonical_of_what_has_no_real_path_stays_as_it_is_spelled(tmp_path, name):
+    spelled = os.path.normpath(on_data_volume(tmp_path) / name)
+    assert platform.canonical(spelled) == spelled
 
 
 @pytest.mark.macos

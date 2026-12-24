@@ -3,7 +3,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
-from conftest import answer_lookups, set_times, unlistable
+from conftest import answer_lookups, on_data_volume, set_times, unlistable
 
 from housekeeping.errors import Errors
 from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
@@ -117,6 +117,22 @@ def test_archive_of_resolves_the_real_path_of_the_target_and_of_the_root(tmp_pat
     through_alias = link(real / "wheels-v7" / "x" / "p", alias / "uv" / "archive-v0" / "a1")
     assert Archives(real).archive_of(through_alias) == real / "archive-v0" / "a1"
     assert Archives(alias / "uv").archive_of(through_alias) == alias / "uv" / "archive-v0" / "a1"
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("spelled", ["root", "target"])
+def test_references_spelled_by_the_data_volume_count(uv, tmp_path, spelled):
+    held = uv / "archive-v0" / "a1"
+    (held / "file").write_text("x")
+    root, named = (on_data_volume(uv), held) if spelled == "root" else (uv, on_data_volume(held))
+    environment = root / "environments-v2" / "env"
+    link(environment / "directory", named)
+    link(environment / "file", named / "file")
+    link(uv / "wheels-v7" / "x" / "link", named)
+    pointer(uv / "wheels-v7" / "x" / "text", "archive-v0/a2")
+    archives = [root / "archive-v0" / name for name in ("a1", "a2")]
+    found = Archives(root).in_uv_cache([root / "wheels-v7"], [environment], lambda: archives)
+    assert {path.name: len(links) for path, links in found.items()} == {"a1": 3, "a2": 1}
 
 
 # walk -----

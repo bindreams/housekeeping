@@ -364,6 +364,11 @@ def refuse(monkeypatch, member: Path, error: OSError, before=lambda: None) -> No
     monkeypatch.setattr(platform, "move", move)
 
 
+def on_data_volume(path) -> Path:
+    """The path as macOS also accepts it: below the mount point of the volume that holds it."""
+    return Path(f"/System/Volumes/Data{os.path.realpath(path)}")
+
+
 def answer_lookups(monkeypatch, name, *, exists):
     """State whether a lookup of any path with the last name `name` finds an entry."""
     real = platform.lstat

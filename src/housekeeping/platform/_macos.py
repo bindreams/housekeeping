@@ -283,17 +283,24 @@ def used_paths() -> frozenset[str]:
 def canonical(path: str) -> str:
     """The real path in the form that lsof prints. A symlink keeps its own name.
 
-    lsof prints the on-disk case and Unicode normalization. A path that is spelled in
-    another way must get the same form, or a used unit looks unused. A symlink's own name
-    gets that form from getattrlist, because realpath resolves it.
+    lsof prints the on-disk case and Unicode normalization, and `/Users` for
+    `/System/Volumes/Data/Users`. A path that is spelled in another way must get the same form,
+    or a used unit looks unused. A symlink's own name gets that form from getattrlist, because
+    realpath resolves it.
     """
     return canonical_with(
-        path, _realpath, lambda link: _on_disk_name(link) or os.path.basename(link)
+        path, _realpath, lambda link: _attribute(link, _ATTR_CMN_NAME) or os.path.basename(link)
     )
 
 
 def _realpath(path: str) -> str:
-    return _libc_realpath(path) or os.path.realpath(path)
+    real = _libc_realpath(path)
+    if real is None:
+        return os.path.realpath(path)
+    # Not asked for a file: the kernel can answer with another of its hard links.
+    directory, name = (real, "") if os.path.isdir(real) else os.path.split(real)
+    plain = _attribute(directory, _ATTR_CMN_FULLPATH)
+    return os.path.join(plain, name) if plain and name else plain or real
 
 
 def _lsof_omitted(proc: psutil.Process, since: float) -> bool:
@@ -333,6 +340,7 @@ class _AttrList(ctypes.Structure):
 
 _ATTR_BIT_MAP_COUNT = 5
 _ATTR_CMN_NAME = 0x1
+_ATTR_CMN_FULLPATH = 0x08000000
 _FSOPT_NOFOLLOW = 0x1
 
 
@@ -351,12 +359,12 @@ def _path_libc() -> ctypes.CDLL:
     return libc
 
 
-def _on_disk_name(path: str) -> str | None:
-    """The on-disk name of the entry from getattrlist. A symlink is not followed.
+def _attribute(path: str, attribute: int) -> str | None:
+    """The on-disk name or full path of the entry from getattrlist. A symlink is not followed.
 
     It needs search permission on the parents and opens nothing.
     """
-    wanted = _AttrList(_ATTR_BIT_MAP_COUNT, 0, _ATTR_CMN_NAME, 0, 0, 0, 0)
+    wanted = _AttrList(_ATTR_BIT_MAP_COUNT, 0, attribute, 0, 0, 0, 0)
     buffer = ctypes.create_string_buffer(_PATH_BUFFER)
     args = (os.fsencode(path), ctypes.byref(wanted), buffer, len(buffer), _FSOPT_NOFOLLOW)
     if _path_libc().getattrlist(*args):
