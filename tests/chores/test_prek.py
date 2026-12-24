@@ -314,14 +314,15 @@ def test_prek_dry_run_changes_nothing(home, tmp_path, now):
     units = [*root.glob("*/*"), *root.glob("cache/*/*"), *root.glob("cache/uv/*/*")]
     seed_state(home, "prek", units, now - 30 * DAY)
     watched = (home, root, tmp_path / "xdg-cache", tmp_path / "xdg-data", tmp_path / "xdg-config")
-    before = without(home, snapshot(*watched), ".config", ".local")
+    ran = tuple(hook_venv(root).glob("Scripts/python.exe"))  # by the hook, on Windows
+    before = without(home, snapshot(*watched, ran=ran), ".config", ".local")
     result = chore(home, now + 20 * DAY, root=root, env={"HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr
     for part in ("hooks/python-", "cache/uv/archive-v0/", "cache/go/mod", "patches/p"):
         assert f"would delete {root}{os.sep}{part.replace('/', os.sep)}" in result.stderr, (
             result.stderr
         )
-    assert without(home, snapshot(*watched), ".config", ".local") == before
+    assert without(home, snapshot(*watched, ran=ran), ".config", ".local") == before
 
 
 # Fake trees: no prek needed -----

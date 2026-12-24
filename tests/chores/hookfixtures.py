@@ -295,10 +295,11 @@ def put(root: Path, *parts: str) -> Path:
     return path
 
 
-def snapshot(*roots: Path) -> dict[str, tuple]:
+def snapshot(*roots: Path, ran: tuple[Path, ...] = ()) -> dict[str, tuple]:
     """Every path below the roots with its mode, size and mtime, and the atime of each file.
 
-    The runner reads its own state file, so that atime is left out.
+    The runner reads its own state file, so that atime is left out. So is the atime of each program
+    in `ran`: a monitor such as Sysmon can read a program that ran after it has ended.
     """
     found = {}
     for root in roots:
@@ -306,8 +307,8 @@ def snapshot(*roots: Path) -> dict[str, tuple]:
             for name in [*dirs, *files]:
                 path = os.path.join(top, name)
                 info = os.lstat(path)
-                own = "housekeeping" in Path(path).relative_to(root).parts
-                atime = None if own or stat.S_ISDIR(info.st_mode) else info.st_atime_ns
+                moves = "housekeeping" in Path(path).relative_to(root).parts or Path(path) in ran
+                atime = None if moves or stat.S_ISDIR(info.st_mode) else info.st_atime_ns
                 found[path] = (info.st_mode, info.st_size, info.st_mtime_ns, atime)
     return found
 
