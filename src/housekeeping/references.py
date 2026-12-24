@@ -6,6 +6,9 @@ A pointer is a symlink, or a pointer file: uv on Windows writes a small file wit
 0.12.23, 0.13.4 and 0.14.0). Deleting an archive that a pointer names breaks the tool. So a walk
 lists the pointers, and any doubt that the walk saw all of them means "references unknown": the
 chore keeps every archive.
+
+An archive can itself hold a virtual environment (`uv run --with`, `uvx`), whose links name other
+archives.
 """
 
 import errno
@@ -32,6 +35,8 @@ _POINTER = re.compile(rb"(archive-v[0-9]+)/([A-Za-z0-9_-]+)")
 _MAX_POINTER_BYTES = 64  # bounds the read: a longer file is a doubt
 # uv never looks for a pointer in a file with such an extension.
 _NO_POINTER = (".lock", ".whl", ".http", ".rev", ".msgpack")
+# uv writes the first one into an environment before anything else and removes the second one last.
+_ENVIRONMENT_MARKS = ("CACHEDIR.TAG", "pyvenv.cfg")
 
 
 class Doubt(Exception):
@@ -167,6 +172,8 @@ class Archives:
         The walk uses lstat and never enters a symlink. A top must be a real directory. A path in
         `gone`, with everything below it, is skipped: it went, or in a dry run would go, or the
         caller walks it apart. So is an entry that `is_own` names: no tool uses it again.
+        A symlink from an archive into the same archive counts for nothing: uv writes
+        `bin/python3 -> python` into each environment, which would then name itself for ever.
         A symlink that names no archive, and a file that should be a pointer and is none, go to
         `other`, which may raise `Doubt`, or ignore the path when the caller only collects
         archives. Without `other` it is a doubt. An OSError is raised as it is.
@@ -184,7 +191,8 @@ class Archives:
                     continue
                 if entry.is_symlink():
                     if (archive := self.archive_of(path)) is not None:
-                        found.setdefault(archive, []).append(path)
+                        if archive not in path.parents:
+                            found.setdefault(archive, []).append(path)
                     elif other is None:
                         raise Doubt(f"{path} is a symlink that points outside the archives")
                     else:
@@ -213,6 +221,15 @@ class Archives:
         for archive in found:
             if archive not in known and _exists(archive):
                 raise Doubt(f"{archive} exists, but no archive directory has exactly that name")
+
+
+def is_environment(directory: Path) -> bool:
+    """Whether an entry of `environments-v*` or `archive-v*` is a virtual environment, finished or
+    not. Not for another directory: the root of a uv cache holds a CACHEDIR.TAG too.
+
+    Raises OSError when a mark cannot be looked up.
+    """
+    return any(_exists(directory / mark) for mark in _ENVIRONMENT_MARKS)
 
 
 def _exists(path: Path) -> bool:

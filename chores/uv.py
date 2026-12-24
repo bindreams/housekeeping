@@ -33,7 +33,7 @@ from housekeeping.files import read_foreign
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
-from housekeeping.references import Archives, Doubt, unless_in_doubt
+from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
 from housekeeping.trash import Vanished
 from housekeeping.units import (
@@ -56,9 +56,6 @@ _ENTRY_BUCKETS = ("builds-v*", "interpreter-v*", "python-v*", "binaries-v*", "os
 _POINTER_BUCKETS = ("wheels-v*", "sdists-v*")  # their entries hold pointers to archives
 _DEPTH_BUCKETS = ("simple-v*", "flat-index-v*")
 _REFERENCING = ("environments-v*", *_POINTER_BUCKETS)  # buckets that hold pointers to archives
-# An entry of `environments-v*` that holds one of these is a virtual environment, finished or not: uv
-# writes the first one before anything else and removes the second one last.
-_ENVIRONMENT_MARKS = ("CACHEDIR.TAG", "pyvenv.cfg")
 
 
 def main() -> None:
@@ -283,12 +280,10 @@ class Cache:
         for bucket in self.dirs["environments-v*"]:
             for entry in children(bucket, dirs_only=True, errors=self.ctx.errors):
                 try:
-                    marks = [self.guard.mode(entry / name) for name in _ENVIRONMENT_MARKS]
-                except Unreadable:
+                    (self.environments if is_environment(entry) else self.groups).append(entry)
+                except OSError as error:
+                    self.ctx.fail(f"{entry}: {error}", error.filename)
                     self.doubts.append(f"{entry} cannot be read")
-                    continue
-                is_environment = any(mark is not None for mark in marks)
-                (self.environments if is_environment else self.groups).append(entry)
 
     def archives(self) -> list[Path]:
         """The real directories in the `archive-v*` buckets. The buckets are listed once per run."""
@@ -311,7 +306,8 @@ class Cache:
                 files=True,
                 gone=set(self.environments),
             )
-            for environment in self.environments:  # no file in it is a pointer
+            archived = [archive for archive in self.archives() if is_environment(archive)]
+            for environment in [*self.environments, *archived]:  # no file in it is a pointer
                 self.links.walk([environment], into=refs, other=self.links.outside(environment))
             self.links.check_names(refs, self.archives())
             return refs

@@ -6,7 +6,7 @@ import pytest
 from conftest import answer_lookups, set_times, unlistable
 
 from housekeeping.errors import Errors
-from housekeeping.references import Archives, Doubt, unless_in_doubt
+from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
 
 
 def make_ctx():
@@ -218,6 +218,21 @@ def test_walk_does_not_follow_a_link_to_an_archive_into_it(uv):
     assert set(Archives(uv).walk([uv / "wheels-v7"])) == {uv / "archive-v0" / "a1"}
 
 
+def test_a_link_from_an_archive_into_the_same_archive_does_not_count(uv):
+    top = uv / "archive-v0" / "a1"
+    link(top / "inner" / "relative", "../data")
+    link(top / "inner" / "absolute", top)
+    link(top / "dangling", "nothing")
+    held = link(top / "inner" / "other", uv / "archive-v0" / "a2")
+    same_id = link(top / "inner" / "bucket", uv / "archive-v1" / "a1")
+    others = []
+    assert Archives(uv).walk([top], other=others.append) == {
+        uv / "archive-v0" / "a2": [held],
+        uv / "archive-v1" / "a1": [same_id],
+    }
+    assert others == []
+
+
 def test_walk_raises_the_os_error_of_a_directory_it_cannot_read(uv):
     hidden = uv / "wheels-v7" / "x" / "hidden"
     hidden.mkdir()
@@ -411,6 +426,25 @@ def test_a_fifo_is_neither_read_nor_a_doubt(uv):
     os.mkfifo(path)
     assert Archives(uv).archive_of(path) is None
     assert Archives(uv).walk([uv / "wheels-v7"], files=True) == {}
+
+
+# is_environment -----
+
+
+@pytest.mark.parametrize("mark", ["CACHEDIR.TAG", "pyvenv.cfg"])
+def test_a_directory_with_one_mark_is_an_environment(tmp_path, mark):
+    (tmp_path / "file").write_text("x")
+    (tmp_path / "below").mkdir()
+    (tmp_path / "below" / mark).write_text("x")
+    assert not is_environment(tmp_path)
+    (tmp_path / mark).write_text("x")
+    assert is_environment(tmp_path)
+
+
+@pytest.mark.posix  # mode bits: a directory that can be listed but not searched
+def test_marks_that_cannot_be_looked_up_are_an_os_error(tmp_path):
+    with unlistable(tmp_path, 0o600), pytest.raises(PermissionError):
+        is_environment(tmp_path)
 
 
 # check_names -----
