@@ -369,7 +369,7 @@ The release commit and D differ only in the pin lines.
 - The chore deletes no archive that night when it cannot find every pointer, and logs the reason.
   This is so when it cannot read an entry of a pointer directory, when a symlink there points to no archive, or when a file there should be a pointer and is none, for example a half-written one.
   Such a file goes with its unit after 2 days without use, and the chore then deletes archives again.
-- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a directory `src` or in a virtual environment.
+- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
 
 ### npm
 

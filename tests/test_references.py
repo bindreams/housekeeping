@@ -321,19 +321,56 @@ def test_a_directory_with_a_name_that_no_pointer_has_is_entered(uv, name):
     assert set(Archives(uv).walk([uv / "wheels-v7"], files=True)) == {uv / "archive-v0" / "a1"}
 
 
-@pytest.mark.parametrize("directory", ["src", "venv"])
-def test_below_src_or_in_a_venv_only_links_count(uv, directory):
-    top = uv / "sdists-v9" / "x" / directory
+def check_that_only_links_count(uv, top):
     text = pointer(top / "deep" / "text", "no pointer")
     beside = pointer(top / "text", "no pointer")
-    if directory == "venv":
-        pointer(top / "pyvenv.cfg", "home = x")
     held = link(top / "deep" / "link", uv / "archive-v0" / "a1")
     archives = Archives(uv)
     with unlistable(text), unlistable(beside):
         assert archives.archive_of(text) is None and archives.archive_of(beside) is None
-        found = archives.walk([uv / "sdists-v9"], files=True)
+        found = archives.walk([uv / top.relative_to(uv).parts[0]], files=True)
     assert found == {uv / "archive-v0" / "a1": [held]}
+
+
+# `<rev>` is a revision: uv unpacks a source distribution into `src` there.
+SOURCES = [
+    "pypi/foo/1.0/rev/src",
+    "pypi/src/1.0/rev/src",
+    "index/h/foo/1.0/rev/src",
+    "index/h/src/1.0/rev/src",
+    "url/h/rev/src",
+    "path/h/rev/src",
+    "editable/h/rev/src",
+    "git/h/sha/src",
+]
+
+
+@pytest.mark.parametrize("place", SOURCES)
+def test_in_an_unpacked_source_distribution_only_links_count(uv, place):
+    check_that_only_links_count(uv, uv / "sdists-v9" / place)
+
+
+def test_in_a_venv_only_links_count(uv):
+    pointer(uv / "sdists-v9" / "x" / "venv" / "pyvenv.cfg", "home = x")
+    check_that_only_links_count(uv, uv / "sdists-v9" / "x" / "venv")
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "wheels-v7/pypi/src",
+        "wheels-v7/index/h/src",
+        "sdists-v9/pypi/src/1.0/rev",
+        "sdists-v9/index/h/src/1.0/rev",
+    ],
+)
+def test_a_pointer_of_a_package_with_the_name_src_is_found(uv, place):
+    path = pointer(uv / place / "p")
+    archives = Archives(uv)
+    assert archives.archive_of(path) == uv / "archive-v0" / "a1"
+    assert archives.walk([uv / path.relative_to(uv).parts[0]], files=True) == {
+        uv / "archive-v0" / "a1": [path]
+    }
 
 
 def test_a_root_below_a_src_directory_or_in_a_venv_changes_nothing(tmp_path):

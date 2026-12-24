@@ -62,8 +62,8 @@ class Archives:
         link that names no archive or `leads_away` gives None.
 
         A regular file below `root` must be a pointer file, or it raises `Doubt`. None for a file
-        where no pointer can be: with a name that uv skips or a leading dot, below a directory
-        `src`, or in a venv. Anything else gives None.
+        where no pointer can be: with a name that uv skips or a leading dot, in an unpacked source
+        distribution, or in a venv. Anything else gives None.
 
         An OSError means that the target is not known, so the path may name any archive.
         """
@@ -110,10 +110,12 @@ class Archives:
     def _can_hold_pointers(self, directory: Path) -> bool:
         """Whether a file in `directory`, which is below `root`, can be a pointer.
 
-        Not below `src`, where uv unpacks a source distribution, and not in a venv.
+        Not in a venv, and not below the `src` into which uv unpacks a source distribution. uv does
+        so only in `sdists-v*`, and never above `sdists-v*/url/<h>/<revision>/src`. Any other `src`
+        is the name of a package, whose pointers count.
         """
         parts = directory.relative_to(self.root).parts
-        if "src" in parts:
+        if parts and fnmatch.fnmatchcase(parts[0], "sdists-v*") and "src" in parts[4:]:
             return False
         above = (self.root.joinpath(*parts[: n + 1]) for n in range(len(parts)))
         return not any(_exists(each / "pyvenv.cfg") for each in above)

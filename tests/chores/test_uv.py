@@ -1265,6 +1265,33 @@ def test_pointer_kept_only_by_recent_archive_read(home, cache, tmp_path, now, wr
     assert pointer.exists()
 
 
+@pytest.mark.parametrize("write", [write_link, write_pointer_file])
+@pytest.mark.parametrize(
+    "unit, below",
+    [
+        ("wheels-v7/pypi/src", ""),
+        ("wheels-v7/index/h", "src"),
+        ("sdists-v9/pypi/src", "1.0/rev"),
+        ("sdists-v9/index/h", "src/1.0/rev"),
+    ],
+)
+def test_a_pointer_of_a_package_with_the_name_src_keeps_its_archive(
+    home, cache, tmp_path, now, write, unit, below
+):
+    """The archive is old, and a read of it is a use of the unit."""
+    archive = make_dir(cache / "archive-v0" / "a1")
+    pointer = make_dir(cache / unit / below) / "p"
+    write(pointer, archive)
+    exe = uv_with_version(tmp_path).path
+    stamp(archive, now - 30 * DAY)
+    assert chore(home, cache, now, uv_exe=exe).returncode == 0
+    assert archive.exists()
+    stamp(archive / "data.msgpack", now + 2 * DAY)
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    assert os.path.lexists(pointer) and archive.exists()
+
+
 def test_link_outside_the_archives_does_not_hide_the_archive_evidence(home, cache, tmp_path, now):
     archive = make_dir(cache / "archive-v0" / "a1")
     pointer = make_dir(cache / "wheels-v7" / "index" / "h")
