@@ -90,8 +90,12 @@ class Archives:
             resolved = Path(canonical(_resolve(full)))
         else:
             resolved = Path(canonical(os.path.join(_resolve(directory), name)))
+        return self._archive_at(resolved)
+
+    def _archive_at(self, real: Path) -> Path | None:
+        """The archive that is or holds the real path `real`, as `root/<bucket>/<id>`."""
         try:
-            parts = resolved.relative_to(self._real_root).parts
+            parts = real.relative_to(self._real_root).parts
         except ValueError:
             return None
         if len(parts) < 2 or not fnmatch.fnmatchcase(parts[0], "archive-v*"):
@@ -135,10 +139,12 @@ class Archives:
         environment, or several. Such links lead to many places, so not each one is a doubt.
 
         A link to a directory that the walk does not read is a doubt, because a reference could
-        hide in it. So is a link that leads away. A dangling link is no doubt, and neither is a
-        link to a file.
+        hide in it. So is a link that leads away, and one that reaches an archive through another
+        link. A dangling link is no doubt, and neither is a link to a file elsewhere. A link that
+        loops raises an OSError (ELOOP), so every archive stays until the link goes.
 
-        A directory below `top` is read through its real path, so a link to it is no doubt.
+        What is below `top` is read by its real path, so a link to it is no doubt, also when `top`
+        is itself an archive.
         """
         real_top = Path(canonical(os.path.realpath(top)))
 
@@ -146,12 +152,15 @@ class Archives:
             if self.leads_away(link):
                 raise Doubt(f"{link} is a symlink that may lead to an archive by another name")
             try:
-                if not stat.S_ISDIR(os.stat(link).st_mode):
-                    return
+                mode = os.stat(link).st_mode
             except (FileNotFoundError, NotADirectoryError):
                 return
             target = Path(canonical(os.path.realpath(link)))
-            if target != real_top and real_top not in target.parents:
+            if target == real_top or real_top in target.parents:
+                return
+            if (archive := self._archive_at(target)) is not None:
+                raise Doubt(f"{link} is a symlink that reaches {archive} through another symlink")
+            if stat.S_ISDIR(mode):
                 raise Doubt(f"{link} is a symlink to a directory outside {top}")
 
         return check

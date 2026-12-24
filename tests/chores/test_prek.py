@@ -726,6 +726,11 @@ def doubt_directory_outside_hooks(root, venv, tmp_path, now):
     link(venv, "lib/ext", put(tmp_path, "elsewhere", "f").parent)
 
 
+def doubt_file_in_an_archive_through_another_link(root, venv, tmp_path, now):
+    alias = link(tmp_path, "alias", uv_dir(root) / "archive-v0" / "a3" / "data")
+    link(venv, "lib/through", alias)
+
+
 def doubt_link_to_the_archive_bucket(root, venv, tmp_path, now):
     link(venv, "lib/all", uv_dir(root) / "archive-v0")
 
@@ -772,6 +777,7 @@ DOUBTS = [
     doubt_pointer_bucket_that_is_a_file,
     doubt_pointer_bucket_that_is_a_symlink,
     doubt_directory_outside_hooks,
+    doubt_file_in_an_archive_through_another_link,
     doubt_link_to_the_archive_bucket,
     doubt_venv_that_is_a_symlink,
     doubt_symlinked_hooks,

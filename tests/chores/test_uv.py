@@ -1149,6 +1149,28 @@ def test_a_link_from_an_environment_to_a_directory_outside_keeps_every_archive_u
     assert not orphan.exists()
 
 
+@pytest.mark.parametrize("bucket", ["environments-v2", "archive-v0"])
+def test_a_link_from_an_environment_that_reaches_an_archive_through_another_keeps_every_archive(
+    home, cache, tmp_path, now, bucket
+):
+    environment = make_environment(cache, tmp_path, "env", bucket=bucket)
+    held = old_archive(cache, "a1", now)
+    alias = tmp_path / "alias.py"
+    alias.symlink_to(held / "data.msgpack")
+    link = environment / "lib" / "site-packages" / "foo.py"
+    link.symlink_to(alias)
+    exe = uv_with_version(tmp_path).path
+    result = chore(home, cache, now, uv_exe=exe)
+    assert result.returncode == 0, result.stderr
+    [warning] = warnings_of(result)
+    assert "the archive references are unknown" in warning and str(link) in warning
+    assert held.exists()
+    alias.unlink()  # the link dangles
+    result = chore(home, cache, now, uv_exe=exe)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not held.exists()
+
+
 def test_a_group_beside_an_environment_is_still_read(home, cache, tmp_path, now):
     make_environment(cache, tmp_path)
     pointer, held = link_archive(cache, "g", "h", write=write_pointer_file)

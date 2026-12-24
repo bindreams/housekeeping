@@ -428,6 +428,42 @@ def test_a_fifo_is_neither_read_nor_a_doubt(uv):
     assert Archives(uv).walk([uv / "wheels-v7"], files=True) == {}
 
 
+# outside -----
+
+
+@pytest.mark.parametrize("target", ["", "inner", "file"])
+@pytest.mark.parametrize("top", ["hooks", "uv/archive-v0/a2"])
+def test_a_link_that_reaches_an_archive_through_another_link_is_a_doubt(uv, tmp_path, target, top):
+    (uv / "archive-v0" / "a1" / "file").write_text("x")
+    named = uv / "archive-v0" / "a1" / target
+    alias = tmp_path / "alias"
+    alias.symlink_to(named, target_is_directory=target != "file")
+    path = link(tmp_path / top / "lib" / "p", alias)
+    archives = Archives(uv)
+    assert archives.archive_of(path) is None
+    with pytest.raises(Doubt) as doubt:
+        archives.outside(tmp_path / top)(path)
+    assert str(path) in str(doubt.value) and str(uv / "archive-v0" / "a1") in str(doubt.value)
+
+
+def test_a_link_that_comes_back_into_its_own_archive_through_another_link_is_no_doubt(uv, tmp_path):
+    top = uv / "archive-v0" / "a1"
+    (top / "file").write_text("x")
+    alias = link(tmp_path / "alias", top)
+    check = Archives(uv).outside(top)
+    check(link(top / "directory", alias))
+    check(link(tmp_path / "to-file", top / "file"))
+
+
+def test_a_link_through_another_link_to_no_archive_is_no_doubt(uv, tmp_path):
+    outside = tmp_path / "interpreter"
+    outside.write_text("x")
+    check = Archives(uv).outside(tmp_path / "hooks")
+    check(link(tmp_path / "hooks" / "python", link(tmp_path / "alias", outside)))
+    gone = link(tmp_path / "gone", uv / "archive-v0" / "a1" / "missing")
+    check(link(tmp_path / "hooks" / "dangling", gone))
+
+
 # is_environment -----
 
 
