@@ -507,6 +507,20 @@ def test_a_refused_move_puts_the_rows_back_whole(home, tmp_path, now, monkeypatc
         assert code == 1 and f"{folder}: {error}" in log and "1 errors" in log
 
 
+def test_an_interrupt_during_the_move_puts_the_rows_back(home, tmp_path, now, monkeypatch):
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    row = ("a", "1", str(folder))
+    make_db(root, row)
+    assert chore(home, now, root=root).returncode == 0
+    at_the_move = []
+    look = lambda: at_the_move.append(rows_in(root))
+    refuse(monkeypatch, folder, KeyboardInterrupt(), before=look)
+    with pytest.raises(KeyboardInterrupt):
+        night_in_process(monkeypatch, root, now + 3 * DAY)
+    assert at_the_move == [[]] and folder.exists() and rows_in(root) == [row]
+
+
 def test_rows_that_cannot_go_back_are_an_error_that_names_the_repository(
     home, tmp_path, now, monkeypatch, capsys
 ):
