@@ -360,6 +360,7 @@ def test_in_a_venv_only_links_count(uv):
     [
         "wheels-v7/pypi/src",
         "wheels-v7/index/h/src",
+        "wheels-v7/git/h/sha/src",
         "sdists-v9/pypi/src/1.0/rev",
         "sdists-v9/index/h/src/1.0/rev",
     ],

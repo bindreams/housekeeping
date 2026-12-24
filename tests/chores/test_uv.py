@@ -996,7 +996,7 @@ def make_environment(cache, tmp_path, name="tool-1a2b", *, finished=True, versio
     (environment / "bin").mkdir()
     (environment / "bin" / "python").symlink_to(interpreter)
     (environment / "bin" / "python3").symlink_to("python")
-    (environment / "bin" / "activate").write_text("no pointer")
+    (environment / "bin" / "file").write_text("archive-v0/a1")  # no file here is a pointer
     make_dir(environment / "lib" / "site-packages", "module.py")
     (environment / "lib64").symlink_to("lib", target_is_directory=True)
     if finished:
@@ -1507,6 +1507,7 @@ def test_pointer_kept_only_by_recent_archive_read(home, cache, tmp_path, now, wr
     [
         ("wheels-v7/pypi/src", ""),
         ("wheels-v7/index/h", "src"),
+        ("wheels-v7/git/h", "sha/src"),
         ("sdists-v9/pypi/src", "1.0/rev"),
         ("sdists-v9/index/h", "src/1.0/rev"),
     ],
