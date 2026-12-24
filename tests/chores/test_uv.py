@@ -258,6 +258,30 @@ def test_uv_installs_offline_from_the_archive_that_the_chore_kept(
 
 
 @pytest.mark.uv
+def test_a_script_environment_of_uv_lets_an_unused_archive_go(home, cache, work, find_links, now):
+    script = work / "tool.py"
+    script.write_text(
+        "# /// script\n# dependencies = ['foo']\n# ///\nimport foo\nprint(foo.VALUE)\n"
+    )
+    args = ["run", "--python", sys.executable, "--no-index", "--find-links", str(find_links)]
+    assert uv(cache, *args, str(script), cwd=work).stdout == "1\n"
+    [environment] = bucket(cache, "environments").glob("tool-*")
+    assert (environment / "pyvenv.cfg").exists() and (environment / "CACHEDIR.TAG").exists()
+    [held] = pointers_below(bucket(cache, "wheels"), cache).values()
+    orphan = make_dir(bucket(cache, "archive") / "orphan")
+    for archive in (held, orphan):
+        stamp(archive, now - 30 * DAY)
+    result = chore(home, cache, now)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert environment.exists() and held.exists() and not orphan.exists()
+    assert uv(cache, *args, str(script), cwd=work).stdout == "1\n"
+    result = chore(home, cache, now + 3 * DAY)
+    assert result.returncode == 0, result.stderr
+    assert not environment.exists()
+    assert uv(cache, *args, str(script), cwd=work).stdout == "1\n"
+
+
+@pytest.mark.uv
 def test_git_and_sdist_caches_reaped_and_uv_recovers(home, cache, work, find_links, now):
     requirement = make_git_package(work / "git", "baz")
     uv(cache, "venv", "--python", sys.executable, str(work / "v"), cwd=work)
@@ -959,6 +983,176 @@ def test_a_pointer_file_that_cannot_be_read_keeps_every_archive(home, cache, tmp
     assert archive.exists() and orphan.exists()
 
 
+# Virtual environments in the environments bucket -----
+
+
+def make_environment(cache, tmp_path, name="tool-1a2b", *, finished=True, version=2):
+    """What `uv_virtualenv::create_venv` leaves. uv writes CACHEDIR.TAG first and pyvenv.cfg late."""
+    interpreter = tmp_path / "interpreters" / "python3"
+    interpreter.parent.mkdir(exist_ok=True)
+    interpreter.write_text("an interpreter outside the cache")
+    environment = make_dir(cache / f"environments-v{version}" / name, "CACHEDIR.TAG")
+    (environment / ".gitignore").write_text("*")
+    (environment / "bin").mkdir()
+    (environment / "bin" / "python").symlink_to(interpreter)
+    (environment / "bin" / "python3").symlink_to("python")
+    (environment / "bin" / "activate").write_text("no pointer")
+    make_dir(environment / "lib" / "site-packages", "module.py")
+    (environment / "lib64").symlink_to("lib", target_is_directory=True)
+    if finished:
+        (environment / "pyvenv.cfg").write_text("home = x\n")
+    return environment
+
+
+def old_archive(cache, name, now):
+    archive = make_dir(cache / "archive-v0" / name)
+    stamp(archive, now - 30 * DAY)
+    return archive
+
+
+both = pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+
+
+@both
+def test_an_environment_does_not_keep_an_archive_that_nothing_names(
+    home, cache, tmp_path, now, finished
+):
+    environment = make_environment(cache, tmp_path, finished=finished)
+    orphan = old_archive(cache, "a1", now)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not orphan.exists() and environment.exists()
+
+
+def test_an_environment_without_its_tag_is_one_too(home, cache, tmp_path, now):
+    """uv removes pyvenv.cfg last, so a removal that was cut short leaves it alone or with links."""
+    environment = make_environment(cache, tmp_path)
+    (environment / "CACHEDIR.TAG").unlink()
+    orphan = old_archive(cache, "a1", now)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not orphan.exists() and environment.exists()
+
+
+@both
+@pytest.mark.parametrize("target", ["", "data.msgpack"], ids=["archive", "file"])
+def test_a_link_from_an_environment_into_an_archive_keeps_the_archive(
+    home, cache, tmp_path, now, finished, target
+):
+    environment = make_environment(cache, tmp_path, finished=finished)
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    (environment / "lib" / "site-packages" / "foo").symlink_to(
+        held / target, target_is_directory=not target
+    )
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists() and not orphan.exists()
+
+
+@both
+def test_an_archive_stays_for_an_environment_when_its_idle_pointer_goes(
+    home, cache, tmp_path, now, finished
+):
+    """The pointer and the archive are one unit only while nothing else names the archive."""
+    environment = make_environment(cache, tmp_path, finished=finished)
+    pointer, archive = link_archive(cache, "g", "h")
+    (environment / "lib" / "site-packages" / "foo").symlink_to(archive, target_is_directory=True)
+    exe = uv_with_version(tmp_path).path
+    assert chore(home, cache, now, uv_exe=exe).returncode == 0
+    stamp(environment / "CACHEDIR.TAG", now + 3 * DAY)  # a use of the environment only
+    stamp(archive, now - 30 * DAY)
+    result = chore(home, cache, now + 3 * DAY + 1, uv_exe=exe)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not os.path.lexists(pointer)
+    assert environment.exists() and archive.exists()
+
+
+@both
+@pytest.mark.parametrize("env", [{}, {"UV_LINK_MODE": "symlink"}], ids=["copy", "symlink"])
+def test_an_idle_environment_goes_as_one_unit(home, cache, tmp_path, now, finished, env):
+    environment = make_environment(cache, tmp_path, finished=finished)
+    exe = uv_with_version(tmp_path).path
+    for night in (now, now + DAY):
+        assert chore(home, cache, night, uv_exe=exe, env=env).returncode == 0
+        assert environment.exists()
+    result = chore(home, cache, now + 3 * DAY, uv_exe=exe, env=env)
+    assert result.returncode == 0, result.stderr
+    assert names(environment.parent) == [] and "in 1 units, 0 errors" in result.stderr
+
+
+@both
+@pytest.mark.parametrize("place", ["outside", "bucket", "other environment", "archives"])
+def test_a_link_from_an_environment_to_a_directory_outside_keeps_every_archive_until_it_goes(
+    home, cache, tmp_path, now, finished, place
+):
+    environment = make_environment(cache, tmp_path, finished=finished)
+    orphan = old_archive(cache, "a1", now)
+    target = {
+        "outside": tmp_path / "elsewhere",
+        "bucket": cache / "wheels-v7" / "index" / "h",
+        "other environment": cache / "environments-v2" / "other-3c4d",
+        "archives": cache / "archive-v0",
+    }[place]
+    if place == "other environment":
+        make_environment(cache, tmp_path, target.name)
+    elif place != "archives":
+        make_dir(target)
+    link = environment / "lib" / "site-packages" / "foo"
+    link.symlink_to(target, target_is_directory=True)
+    exe = uv_with_version(tmp_path).path
+    for night in (now, now + 3 * DAY):
+        assert environment.exists()
+        result = chore(home, cache, night, uv_exe=exe)
+        assert result.returncode == 0, result.stderr
+        [warning] = warnings_of(result)
+        assert "the archive references are unknown" in warning and str(link) in warning
+        assert orphan.exists()
+    assert not environment.exists()
+    result = chore(home, cache, now + 4 * DAY, uv_exe=exe)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert not orphan.exists()
+
+
+def test_a_group_beside_an_environment_is_still_read(home, cache, tmp_path, now):
+    make_environment(cache, tmp_path)
+    pointer, held = link_archive(cache, "g", "h", write=write_pointer_file)
+    stamp(held, now - 30 * DAY)
+    orphan = old_archive(cache, "a2", now)
+    half = pointer.with_name("half")
+    half.write_bytes(b"")
+    exe = uv_with_version(tmp_path).path
+    result = chore(home, cache, now, uv_exe=exe)
+    [warning] = warnings_of(result)
+    assert str(half) in warning and orphan.exists()
+    half.unlink()
+    result = chore(home, cache, now, uv_exe=exe)
+    assert result.returncode == 0 and warnings_of(result) == []
+    assert held.exists() and not orphan.exists()
+
+
+@pytest.mark.posix  # mode bits: a directory that can be listed but not searched
+def test_an_entry_that_may_be_an_environment_keeps_every_archive(home, cache, tmp_path, now):
+    environment = make_environment(cache, tmp_path)
+    orphan = old_archive(cache, "a1", now)
+    with unlistable(environment, 0o600):
+        result = run_twice(home, cache, tmp_path, now)
+    assert result.returncode == 1 and ", 1 errors" in result.stderr, result.stderr
+    assert environment.exists() and orphan.exists()
+
+
+@pytest.mark.parametrize("bucket", ["wheels-v7", "sdists-v10"])
+def test_a_tag_makes_no_environment_in_another_bucket(home, cache, tmp_path, now, bucket):
+    """The cache root holds a CACHEDIR.TAG as well."""
+    held = old_archive(cache, "a1", now)
+    (cache / "CACHEDIR.TAG").write_text("")
+    unit = make_dir(cache / bucket / "index" / "h")
+    (unit / "CACHEDIR.TAG").write_text("")
+    write_pointer_file(unit / "p", held)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    [warning] = warnings_of(result)
+    assert str(unit / "CACHEDIR.TAG") in warning and held.exists()
+
+
 # Unknown references -----
 
 
@@ -1354,13 +1548,17 @@ def test_a_dry_run_only_names_an_idle_empty_group_dir(home, cache, tmp_path, now
 
 @pytest.mark.windows
 @pytest.mark.parametrize("name", ["missing letter", "share", "missing share"])
+@pytest.mark.parametrize("place", ["wheels-v7/index/h", "environments-v2/tool-1a2b"])
 def test_a_link_by_a_name_that_says_little_keeps_every_archive(
-    cache, now, uvchore, monkeypatch, capsys, name
+    cache, now, uvchore, monkeypatch, capsys, name, place
 ):
     monkeypatch.setattr(uvchore, "symlink_link_mode", lambda: False)  # else every archive stays
     held = make_dir(cache / "archive-v0" / "a1")
     stamp(held, now - 30 * DAY)
-    link = make_dir(cache / "wheels-v7" / "index" / "h") / "p"
+    unit = make_dir(cache / place)
+    if place.startswith("environments"):
+        (unit / "CACHEDIR.TAG").write_text("")
+    link = unit / "p"
     link.symlink_to(names_that_say_little(held)[name], target_is_directory=True)
     ctx = clean_with(uvchore, monkeypatch, cache, now, frozenset)
     assert held.exists() and ctx.errors == []

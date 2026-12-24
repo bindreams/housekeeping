@@ -56,6 +56,9 @@ _ENTRY_BUCKETS = ("builds-v*", "interpreter-v*", "python-v*", "binaries-v*", "os
 _POINTER_BUCKETS = ("wheels-v*", "sdists-v*")  # their entries hold pointers to archives
 _DEPTH_BUCKETS = ("simple-v*", "flat-index-v*")
 _REFERENCING = ("environments-v*", *_POINTER_BUCKETS)  # buckets that hold pointers to archives
+# An entry of `environments-v*` that holds one of these is a virtual environment, finished or not: uv
+# writes the first one before anything else and removes the second one last.
+_ENVIRONMENT_MARKS = ("CACHEDIR.TAG", "pyvenv.cfg")
 
 
 def main() -> None:
@@ -231,6 +234,8 @@ class Cache:
         self.links = Archives(root)
         self.guard = Guard(ctx, raises=True)  # an unknown state is a doubt, not a missing path
         self.dirs: dict[str, list[Path]] = defaultdict(list)  # bucket pattern -> directories
+        self.environments: list[Path] = []  # the virtual environments in `environments-v*`
+        self.groups: list[Path] = []  # its other directories, which hold pointers and build locks
         self.tmp: list[Path] = []
         self.doubts: list[str] = []
         self.build_locks: set[Path] = set()  # those that environment_units paired by name
@@ -271,6 +276,18 @@ class Cache:
                 warn_symlink(path)
             else:
                 log.info(f"unknown uv cache entry {name}")
+        self.scan_environments()
+
+    def scan_environments(self) -> None:
+        for bucket in self.dirs["environments-v*"]:
+            for entry in children(bucket, dirs_only=True, errors=self.ctx.errors):
+                try:
+                    marks = [self.guard.mode(entry / name) for name in _ENVIRONMENT_MARKS]
+                except Unreadable:
+                    self.doubts.append(f"{entry} cannot be read")
+                    continue
+                is_environment = any(mark is not None for mark in marks)
+                (self.environments if is_environment else self.groups).append(entry)
 
     def archives(self) -> list[Path]:
         """The real directories in the `archive-v*` buckets. The buckets are listed once per run."""
@@ -289,8 +306,12 @@ class Cache:
             if self.doubts:
                 raise Doubt(self.doubts[0])
             refs = self.links.walk(
-                [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]], files=True
+                [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]],
+                files=True,
+                gone=set(self.environments),
             )
+            for environment in self.environments:  # no file in it is a pointer
+                self.links.walk([environment], into=refs, other=self.links.outside(environment))
             self.links.check_names(refs, self.archives())
             return refs
 
@@ -300,44 +321,38 @@ class Cache:
         self, refs: dict[Path, list[Path]] | None, symlinks: bool
     ) -> tuple[list[Unit], list[Unit], set[Path]]:
         """Return venvs, env groups and lone build locks, the link units, and the group dirs."""
-        plain: list[Unit] = []
+        plain: list[Unit] = [*self.environments]
         linked: list[Unit] = []
-        group_dirs: set[Path] = set()
-        for bucket in self.dirs["environments-v*"]:
-            for entry in children(bucket, dirs_only=True, errors=self.ctx.errors):
-                if os.path.lexists(entry / "pyvenv.cfg"):
-                    plain.append(entry)
-                    continue
-                group_dirs.add(entry)
-                listed = children(entry, errors=self.ctx.errors)
-                names = {path.name for path in listed}
-                links = [path for path in listed if not path.name.endswith(".lock")]
-                # uv builds `<h>` under the lock `<h>.lock` and never removes it.
-                # A lock without its `<h>` is left from a failed build.
-                plain += [p for p in listed if p.name.endswith(".lock") and p.stem not in names]
-                # Not known: an archive may have a user that the walk cannot see.
-                known = refs is not None and not symlinks
-                for link in links:
-                    lock = entry / f"{link.name}.lock"
-                    beside = (lock,) if lock.name in names else ()
-                    try:
-                        archive = self.links.archive_of(link)
-                    except Doubt:  # a half-written file: it names no archive that could have a user
-                        self.build_locks.update(beside)
-                        plain.append(Group((link, *beside)))
-                        continue
-                    except OSError as error:
-                        if known:
-                            self.ctx.fail(f"{link}: {error}", link)
-                        continue
-                    if archive is None or not known:
-                        continue
+        for entry in self.groups:
+            listed = children(entry, errors=self.ctx.errors)
+            names = {path.name for path in listed}
+            links = [path for path in listed if not path.name.endswith(".lock")]
+            # uv builds `<h>` under the lock `<h>.lock` and never removes it.
+            # A lock without its `<h>` is left from a failed build.
+            plain += [p for p in listed if p.name.endswith(".lock") and p.stem not in names]
+            # Not known: an archive may have a user that the walk cannot see.
+            known = refs is not None and not symlinks
+            for link in links:
+                lock = entry / f"{link.name}.lock"
+                beside = (lock,) if lock.name in names else ()
+                try:
+                    archive = self.links.archive_of(link)
+                except Doubt:  # a half-written file: it names no archive that could have a user
                     self.build_locks.update(beside)
-                    if refs.get(archive) == [link]:
-                        plain.append(Group((link, archive, *beside)))
-                    else:
-                        linked.append(Group((link, *beside)))
-        return plain, linked, group_dirs
+                    plain.append(Group((link, *beside)))
+                    continue
+                except OSError as error:
+                    if known:
+                        self.ctx.fail(f"{link}: {error}", link)
+                    continue
+                if archive is None or not known:
+                    continue
+                self.build_locks.update(beside)
+                if refs.get(archive) == [link]:
+                    plain.append(Group((link, archive, *beside)))
+                else:
+                    linked.append(Group((link, *beside)))
+        return plain, linked, set(self.groups)
 
     def entries(self, pattern: str) -> list[Path]:
         return [

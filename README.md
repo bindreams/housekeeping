@@ -366,9 +366,13 @@ The release commit and D differ only in the pin lines.
   A relative `UV_CONFIG_FILE` also causes this assumption, and so does a relative `APPDATA` on Windows. A relative `XDG_CONFIG_DIRS` entry causes it only before the first entry with a `uv/uv.toml` file. The chore logs a warning for each assumption.
 - Put `UV_LINK_MODE` into the scheduler file. Also put `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `UV_CONFIG_FILE` there, each one that you set.
   The scheduler does not read the shell profile, and the chore reads these variables from its own environment.
-- The chore deletes no archive that night when it cannot find every pointer, and logs the reason.
-  This is so when it cannot read an entry of a pointer directory, when a symlink there points to no archive, or when a file there should be a pointer and is none, for example a half-written one.
-  Such a file goes with its unit after 2 days without use, and the chore then deletes archives again.
+- An entry of `environments-v*` that holds `pyvenv.cfg` or `CACHEDIR.TAG` is a virtual environment, finished or not. It goes as one unit after 2 days without use.
+  The chore reads no file in it, but a symlink from it into an archive keeps that archive.
+- The chore deletes no archive that night when it cannot find every pointer, and logs the reason. This is so in these cases:
+  - The chore cannot read an entry of a pointer directory.
+  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
+  - A file in a pointer directory should be a pointer and is none, for example a half-written one.
+- Such a file or symlink goes with its unit after 2 days without use, and the chore then deletes archives again.
 - The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
 
 ### npm

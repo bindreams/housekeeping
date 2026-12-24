@@ -125,6 +125,32 @@ class Archives:
         cannot be compared. It opens nothing there, and neither may the caller."""
         return platform.leads_away(link, self._real_root)
 
+    def outside(self, top: Path) -> Callable[[Path], None]:
+        """The check to pass as `other` to a walk of `top` alone, when `top` holds a virtual
+        environment, or several. Such links lead to many places, so not each one is a doubt.
+
+        A link to a directory that the walk does not read is a doubt, because a reference could
+        hide in it. So is a link that leads away. A dangling link is no doubt, and neither is a
+        link to a file.
+
+        A directory below `top` is read through its real path, so a link to it is no doubt.
+        """
+        real_top = Path(canonical(os.path.realpath(top)))
+
+        def check(link: Path) -> None:
+            if self.leads_away(link):
+                raise Doubt(f"{link} is a symlink that may lead to an archive by another name")
+            try:
+                if not stat.S_ISDIR(os.stat(link).st_mode):
+                    return
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            target = Path(canonical(os.path.realpath(link)))
+            if target != real_top and real_top not in target.parents:
+                raise Doubt(f"{link} is a symlink to a directory outside {top}")
+
+        return check
+
     def walk(
         self,
         tops: Iterable[Path],
@@ -139,8 +165,8 @@ class Archives:
         With `files`, pointer files count too, as `archive_of` reads them, and each top is below
         `root`. Otherwise only symlinks do.
         The walk uses lstat and never enters a symlink. A top must be a real directory. A path in
-        `gone`, with everything below it, is skipped: it went, or in a dry run would go. So is an
-        entry that `is_own` names: no tool uses it again.
+        `gone`, with everything below it, is skipped: it went, or in a dry run would go, or the
+        caller walks it apart. So is an entry that `is_own` names: no tool uses it again.
         A symlink that names no archive, and a file that should be a pointer and is none, go to
         `other`, which may raise `Doubt`, or ignore the path when the caller only collects
         archives. Without `other` it is a doubt. An OSError is raised as it is.

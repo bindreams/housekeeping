@@ -30,7 +30,7 @@ from pathlib import Path
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, log, platform
 from housekeeping.mode import dry_run
-from housekeeping.platform import canonical, try_lock
+from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.references import Archives, Doubt, unless_in_doubt
 from housekeeping.units import Guard, at_depth, children, resolve_root
@@ -143,7 +143,7 @@ def references(
     def scan() -> set[Path]:
         found: dict[Path, list[Path]] = {}
         if (hooks := _real_hooks(root / "hooks")) is not None:
-            links.walk([hooks], into=found, gone=gone, other=_outside_hooks(links, hooks))
+            links.walk([hooks], into=found, gone=gone, other=links.outside(hooks))
         links.walk(_pointer_buckets(uv), into=found, gone=gone)
         links.check_names(found, archives())
         return set(found)
@@ -173,30 +173,6 @@ def _real_hooks(hooks: Path) -> Path | None:
     if stat.S_ISLNK(mode):
         raise Doubt(f"{hooks} is a symlink")
     return hooks if stat.S_ISDIR(mode) else None
-
-
-def _outside_hooks(links: Archives, hooks: Path) -> Callable[[Path], None]:
-    """The check for a hook-venv link that names no archive: a link to a directory that the walk
-    does not read is a doubt, because a reference could hide in it. So is a link that leads away.
-    A dangling link is no doubt.
-
-    A directory below `hooks` is read through its real path, so a link to it is no doubt.
-    """
-    real_hooks = Path(canonical(os.path.realpath(hooks)))
-
-    def check(link: Path) -> None:
-        if links.leads_away(link):
-            raise Doubt(f"{link} is a symlink that may lead to an archive by another name")
-        try:
-            if not stat.S_ISDIR(os.stat(link).st_mode):
-                return
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        target = Path(canonical(os.path.realpath(link)))
-        if target != real_hooks and real_hooks not in target.parents:
-            raise Doubt(f"{link} is a symlink to a directory outside the hook venvs")
-
-    return check
 
 
 if __name__ == "__main__":
