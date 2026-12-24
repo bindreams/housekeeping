@@ -25,12 +25,9 @@ the uv chore: see `housekeeping.references`. The uv chore also counts a read of 
 of its pointer. This one does not.
 """
 
-import fnmatch
 import os
 import stat
 import sys
-from collections.abc import Callable
-from functools import cache
 from pathlib import Path
 
 import platformdirs  # a dependency of housekeeping
@@ -39,11 +36,17 @@ from housekeeping import RESCUE, TRACKED, UNTRACKED, log, platform
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
-from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
+from housekeeping.references import (
+    ARCHIVES,
+    Archives,
+    Doubt,
+    UvCache,
+    list_uv_cache,
+    unless_in_doubt,
+)
 from housekeeping.units import Guard, at_depth, children, resolve_root
 
 _BUCKETS = ("repos", "hooks", "scratch", "tools")
-_POINTER_BUCKETS = ("wheels-v*", "sdists-v*", "environments-v*")
 
 
 def main() -> None:
@@ -122,71 +125,32 @@ def clean_uv(ctx: Context, root: Path, uv: Path, gone: set) -> None:
         if not free:
             log.info("kept cache/uv: uv holds its cache lock")
             return
-        gone |= set(reap(ctx, at_depth(uv, 2, skip={"archive-v*"}, errors=errors), idle=TRACKED))
-        archives = cache(lambda: list_archives(ctx, uv))  # each directory is listed once
-        refs = references(ctx, root, archives, gone)
+        gone |= set(reap(ctx, at_depth(uv, 2, skip={ARCHIVES}, errors=errors), idle=TRACKED))
+        listed = list_uv_cache(uv, errors=errors, gone=gone)
+        refs = references(ctx, root, listed, gone)
         if refs is None:
             return
-        reap(ctx, [archive for archive in archives() if archive not in refs], age=UNTRACKED)
-
-
-def list_archives(ctx: Context, uv: Path) -> list[Path]:
-    """The real directories in the real `archive-v*` buckets. A symlink is no bucket or archive."""
-    buckets = [
-        path
-        for path in children(uv, dirs_only=True, errors=ctx.errors)
-        if fnmatch.fnmatchcase(path.name, "archive-v*")
-    ]
-    return [
-        archive
-        for bucket in buckets
-        for archive in children(bucket, dirs_only=True, errors=ctx.errors)
-    ]
+        reap(ctx, [archive for archive in listed.archives if archive not in refs], age=UNTRACKED)
 
 
 def references(
-    ctx: Context, root: Path, archives: Callable[[], list[Path]], gone: set = frozenset()
+    ctx: Context, root: Path, listed: UvCache, gone: set = frozenset()
 ) -> set[Path] | None:
     """The archives that a symlink below `<root>/hooks` or the uv cache of prek names. None if in
     doubt.
 
-    `archives` lists the real archive directories. It is called only if the walk gets that far.
-    The walk uses lstat and never enters a symlink. One message says why it is in doubt: a warning
-    for a doubt, an error for a directory that it cannot read.
+    `listed` is that uv cache. The walk uses lstat and never enters a symlink. One message says why
+    it is in doubt: a warning for a doubt, an error for a directory that it cannot read.
     """
-    uv = root / "cache" / "uv"
-    links = Archives(uv)
+    links = Archives(root / "cache" / "uv")
 
     def scan() -> set[Path]:
         found: dict[Path, list[Path]] = {}
         if (hooks := _real_hooks(root / "hooks")) is not None:
             links.walk([hooks], into=found, gone=gone, other=links.outside(hooks))
-        buckets = _pointer_buckets(uv)
-        environments = [
-            entry
-            for bucket in buckets
-            if fnmatch.fnmatchcase(bucket.name, "environments-v*")
-            for entry in children(bucket, errors=ctx.errors)
-            if entry not in gone and not platform.is_link(entry) and is_environment(entry)
-        ]
-        links.in_uv_cache(buckets, environments, archives, into=found, gone=gone)
-        return set(found)
+        return set(links.in_uv_cache(listed, into=found, gone=gone))
 
     return unless_in_doubt(ctx, "prek", scan)
-
-
-def _pointer_buckets(uv: Path) -> list[Path]:
-    """The pointer buckets of `uv`. A symlink with such a name is a doubt. A file holds no pointer."""
-    found = []
-    with platform.scandir(uv) as scan:
-        entries = sorted(scan, key=lambda entry: entry.name)
-    for entry in entries:
-        if any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in _POINTER_BUCKETS):
-            if entry.is_symlink():
-                raise Doubt(f"{entry.path} is a symlink")
-            if entry.is_dir(follow_symlinks=False):
-                found.append(Path(entry.path))
-    return found
 
 
 def _real_hooks(hooks: Path) -> Path | None:

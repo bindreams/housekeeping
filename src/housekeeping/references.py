@@ -7,7 +7,8 @@ A pointer is a symlink, or a pointer file: uv on Windows writes a small file wit
 lists the pointers, and any doubt that the walk saw all of them means "references unknown": the
 chore keeps every archive.
 
-The chores for uv and for prek, which has a uv cache of its own, share `Archives.in_uv_cache`.
+The chores for uv and for prek, which has a uv cache of its own, share `list_uv_cache` and
+`Archives.in_uv_cache`.
 
 An archive can itself hold a virtual environment (`uv run --with`, `uvx`), whose links name other
 archives.
@@ -21,18 +22,27 @@ import stat
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from housekeeping import log, platform
+from housekeeping.errors import Errors
 from housekeeping.files import read_up_to
 from housekeeping.names import is_own
 from housekeeping.platform import canonical
+from housekeeping.units import children, warn_symlink
 
 if TYPE_CHECKING:
     from housekeeping.reap import Context
 
+
+# The names that the root of a uv cache has for its buckets.
+ENVIRONMENTS = "environments-v*"
+SDISTS = "sdists-v*"
+POINTER_BUCKETS = ("wheels-v*", SDISTS, ENVIRONMENTS)
+ARCHIVES = "archive-v*"
 
 _POINTER = re.compile(rb"(archive-v[0-9]+)/([A-Za-z0-9_-]+)")
 _MAX_POINTER_BYTES = 64  # bounds the read: a longer file is a doubt
@@ -44,6 +54,82 @@ _ENVIRONMENT_MARKS = ("CACHEDIR.TAG", "pyvenv.cfg")
 
 class Doubt(Exception):
     """The walk cannot be sure that it saw every reference."""
+
+
+@dataclass
+class UvCache:
+    """The parts of a uv cache that decide which archives are used, as `list_uv_cache` found them."""
+
+    buckets: list[Path] = field(default_factory=list)  # the real directories that hold pointers
+    environments: list[Path] = field(default_factory=list)  # directly in an environments bucket
+    groups: list[Path] = field(default_factory=list)  # the other real directories there
+    links: list[Path] = field(default_factory=list)  # the symlinks there
+    archives: list[Path] = field(default_factory=list)  # the real directories in archive buckets
+    doubt: Doubt | OSError | None = None  # the first reason why a pointer may be missing here
+
+
+def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) -> UvCache:
+    """List the uv cache at `root`, without the environments and groups in `gone`.
+
+    What cannot be read does not end the listing. When it can hide a pointer, it is the `doubt`,
+    which `Archives.in_uv_cache` raises. `errors` gets the failure to list a bucket.
+    """
+    found = UvCache()
+
+    def doubt(reason: Doubt | OSError) -> None:
+        found.doubt = found.doubt or reason
+
+    try:
+        with platform.scandir(root) as scan:
+            entries = sorted(scan, key=lambda entry: entry.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return found
+    except OSError as error:
+        doubt(error)
+        return found
+    for entry in entries:
+        path = root / entry.name
+        holds_pointers = _matches(entry.name, *POINTER_BUCKETS)
+        if not holds_pointers and not _matches(entry.name, ARCHIVES):
+            continue
+        try:
+            mode = entry.stat(follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            doubt(error)
+            continue
+        if stat.S_ISLNK(mode):
+            if holds_pointers:
+                doubt(Doubt(f"{path} is a symlink"))
+            else:
+                warn_symlink(path)
+        elif stat.S_ISDIR(mode):
+            if holds_pointers:
+                found.buckets.append(path)
+            else:
+                found.archives += children(path, dirs_only=True, errors=errors)
+    for bucket in found.buckets:
+        if not _matches(bucket.name, ENVIRONMENTS):
+            continue
+        for path in children(bucket, errors=errors):
+            if path in gone:
+                continue
+            try:
+                mode = platform.lstat(path).st_mode
+                if stat.S_ISLNK(mode):
+                    found.links.append(path)
+                elif stat.S_ISDIR(mode):
+                    (found.environments if is_environment(path) else found.groups).append(path)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                doubt(error)
+    return found
+
+
+def _matches(name: str, *patterns: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
 class Archives:
@@ -102,7 +188,7 @@ class Archives:
             parts = real.relative_to(self._real_root).parts
         except ValueError:
             return None
-        if len(parts) < 2 or not fnmatch.fnmatchcase(parts[0], "archive-v*"):
+        if len(parts) < 2 or not _matches(parts[0], ARCHIVES):
             return None
         return self.root / parts[0] / parts[1]
 
@@ -137,7 +223,7 @@ class Archives:
         into an archive, and `in_uv_cache` walks those apart.
         """
         parts = directory.relative_to(self.root).parts
-        in_sdists = bool(parts) and fnmatch.fnmatchcase(parts[0], "sdists-v*")
+        in_sdists = bool(parts) and _matches(parts[0], SDISTS)
         return not (in_sdists and "src" in parts[4:])
 
     def leads_away(self, link: Path) -> bool:
@@ -237,31 +323,29 @@ class Archives:
 
     def in_uv_cache(
         self,
-        buckets: Collection[Path],
-        environments: Collection[Path],
-        archives: Callable[[], list[Path]],
+        cache: UvCache,
         *,
         into: dict[Path, list[Path]] | None = None,
         gone: Collection[Path] = (),
     ) -> dict[Path, list[Path]]:
         """Add to `into` each archive that something in the uv cache at `root` names. Return `into`.
 
-        `buckets` are the directories that hold pointers. `environments` are the virtual
-        environments directly in them, without those in `gone`. `archives` lists all archives. It
-        is called only if the walk gets that far. The links of an environment to other places are
-        no doubt, except as `outside` says. No file in it should be a pointer, but one directly in
-        it counts if it is: a stray mark makes a group of pointers look like an environment. An
-        environment that is an archive holds no pointer file. Raises as `walk`, `is_environment`
-        and `check_names` do.
+        `cache` is what `list_uv_cache` gave for `root` with the same `gone`. The links of an
+        environment to other places are no doubt, except as `outside` says. No file in it should be
+        a pointer, but one directly in it counts if it is: a stray mark makes a group of pointers
+        look like an environment. An environment that is an archive holds no pointer file. Raises
+        the doubt of `cache`, and as `walk`, `is_environment` and `check_names` do.
         """
-        found = self.walk(buckets, into=into, files=True, gone={*gone, *environments})
-        for environment in environments:
+        if cache.doubt is not None:
+            raise cache.doubt
+        found = self.walk(cache.buckets, into=into, files=True, gone={*gone, *cache.environments})
+        for environment in cache.environments:
             for path, archive in self._pointer_files_in(environment):
                 found.setdefault(archive, []).append(path)
-        archived = [archive for archive in archives() if is_environment(archive)]
-        for environment in [*environments, *archived]:
+        archived = [archive for archive in cache.archives if is_environment(archive)]
+        for environment in [*cache.environments, *archived]:
             self.walk([environment], into=found, other=self.outside(environment))
-        self.check_names(found, archives())
+        self.check_names(found, cache.archives)
         return found
 
     def _pointer_files_in(self, environment: Path) -> Iterator[tuple[Path, Path]]:

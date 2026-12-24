@@ -47,6 +47,7 @@ from uvfixtures import (
 from housekeeping import references
 from housekeeping.errors import Errors
 from housekeeping.platform import try_lock
+from housekeeping.references import list_uv_cache
 
 DAY = 86400
 
@@ -1036,7 +1037,7 @@ def prek_context():
 
 def references_of(prekchore, root):
     ctx = prek_context()
-    return prekchore.references(ctx, root, lambda: prekchore.list_archives(ctx, uv_dir(root)))
+    return prekchore.references(ctx, root, list_uv_cache(uv_dir(root), errors=ctx.errors))
 
 
 @pytest.mark.posix  # realpath on Windows gives the spelling on disk

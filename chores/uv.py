@@ -21,26 +21,33 @@ import stat
 import sys
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path, PureWindowsPath
 
 import platformdirs  # a dependency of housekeeping
 
 from housekeeping import TRACKED, UNTRACKED, log, platform
-from housekeeping.errors import Errors
 from housekeeping.evidence import Seen, last_used, look
 from housekeeping.files import read_foreign
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
-from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
+from housekeeping.references import (
+    ARCHIVES,
+    ENVIRONMENTS,
+    POINTER_BUCKETS,
+    Archives,
+    Doubt,
+    UvCache,
+    list_uv_cache,
+    unless_in_doubt,
+)
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
 from housekeeping.trash import Vanished
 from housekeeping.units import (
     Group,
     Guard,
     Unit,
-    Unreadable,
     at_depth,
     children,
     key,
@@ -53,9 +60,7 @@ MIN_UV = (0, 12, 23)
 _VERSION = re.compile(r"uv (\d+)\.(\d+)\.(\d+)(?: \(.*\))?")
 _FILES = {".lock", ".gitignore", "CACHEDIR.TAG"}
 _ENTRY_BUCKETS = ("builds-v*", "interpreter-v*", "python-v*", "binaries-v*", "osv-v*")
-_POINTER_BUCKETS = ("wheels-v*", "sdists-v*")  # their entries hold pointers to archives
 _DEPTH_BUCKETS = ("simple-v*", "flat-index-v*")
-_REFERENCING = ("environments-v*", *_POINTER_BUCKETS)  # buckets that hold pointers to archives
 
 
 def main() -> None:
@@ -230,24 +235,18 @@ class Cache:
         self.ctx = ctx
         self.root = root
         self.links = Archives(root)
-        self.guard = Guard(ctx, raises=True)  # an unknown state is a doubt, not a missing path
         self.dirs: dict[str, list[Path]] = defaultdict(list)  # bucket pattern -> directories
-        self.environments: list[Path] = []  # the virtual environments in `environments-v*`
-        self.groups: list[Path] = []  # its other directories, which hold pointers and build locks
+        self.listed = UvCache()
         self.tmp: list[Path] = []
-        self.doubts: list[str] = []
         self.build_locks: set[Path] = set()  # those that environment_units paired by name
-        self._archives: list[Path] | None = None
 
     def scan_root(self) -> None:
-        patterns = ("environments-v*", "archive-v*", "git-v*", *_ENTRY_BUCKETS)
-        patterns += (*_POINTER_BUCKETS, *_DEPTH_BUCKETS)
-        failed = Errors()  # local: it keeps a failure that the run reported before
-        listed = children(self.root, errors=failed)
-        self.ctx.errors.extend(failed)
-        if failed:  # the walk cannot tell which entry it lost, and a lost bucket hides links
-            self.doubts.append(f"the listing of {self.root} failed: {failed[0]}")
-        for path in listed:
+        self.listed = list_uv_cache(self.root, errors=self.ctx.errors)
+        for link in self.listed.links:
+            warn_symlink(link)
+        guard = Guard(self.ctx)
+        patterns = (*POINTER_BUCKETS, ARCHIVES, "git-v*", *_ENTRY_BUCKETS, *_DEPTH_BUCKETS)
+        for path in children(self.root, errors=self.ctx.errors):
             name = path.name
             if name in _FILES:
                 continue
@@ -258,62 +257,27 @@ class Cache:
             if pattern is None:
                 log.info(f"unknown uv cache entry {name}")
                 continue
-            try:
-                mode = self.guard.mode(path)
-            except Unreadable:
-                if pattern in _REFERENCING:
-                    self.doubts.append(f"{path} cannot be read")
-                continue
+            mode = guard.mode(path)
             if mode is None:
                 continue
             if stat.S_ISDIR(mode):
                 self.dirs[pattern].append(path)
-            elif stat.S_ISLNK(mode):
-                if pattern in _REFERENCING:
-                    self.doubts.append(f"{path} is a symlink")
-                else:
-                    warn_symlink(path)
-            else:  # it holds no pointer
+            elif not stat.S_ISLNK(mode):
                 log.info(f"unknown uv cache entry {name}")
-        self.scan_environments()
-
-    def scan_environments(self) -> None:
-        for bucket in self.dirs["environments-v*"]:
-            for entry in children(bucket, dirs_only=True, errors=self.ctx.errors):
-                try:
-                    (self.environments if is_environment(entry) else self.groups).append(entry)
-                except OSError as error:
-                    self.ctx.fail(f"{entry}: {error}", error.filename)
-                    self.doubts.append(f"{entry} cannot be read")
-
-    def archives(self) -> list[Path]:
-        """The real directories in the `archive-v*` buckets. The buckets are listed once per run."""
-        if self._archives is None:
-            self._archives = [
-                archive
-                for bucket in self.dirs["archive-v*"]
-                for archive in children(bucket, dirs_only=True, errors=self.ctx.errors)
-            ]
-        return self._archives
+            elif pattern not in POINTER_BUCKETS:  # there, the link is the doubt of `listed`
+                warn_symlink(path)
 
     def references(self) -> dict[Path, list[Path]] | None:
         """Archive -> the pointers that name it. None if any doubt remains."""
-
-        def scan() -> dict[Path, list[Path]]:
-            if self.doubts:
-                raise Doubt(self.doubts[0])
-            buckets = [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]]
-            return self.links.in_uv_cache(buckets, self.environments, self.archives)
-
-        return unless_in_doubt(self.ctx, "uv", scan)
+        return unless_in_doubt(self.ctx, "uv", lambda: self.links.in_uv_cache(self.listed))
 
     def environment_units(
         self, refs: dict[Path, list[Path]] | None, symlinks: bool
     ) -> tuple[list[Unit], list[Unit], set[Path]]:
         """Return venvs, env groups and lone build locks, the link units, and the group dirs."""
-        plain: list[Unit] = [*self.environments]
+        plain: list[Unit] = [*self.listed.environments]
         linked: list[Unit] = []
-        for entry in self.groups:
+        for entry in self.listed.groups:
             listed = children(entry, errors=self.ctx.errors)
             names = {path.name for path in listed}
             links = [path for path in listed if not path.name.endswith(".lock")]
@@ -344,7 +308,7 @@ class Cache:
                     plain.append(Group((link, archive, *beside)))
                 else:
                     linked.append(Group((link, *beside)))
-        return plain, linked, set(self.groups)
+        return plain, linked, set(self.listed.groups)
 
     def entries(self, pattern: str) -> list[Path]:
         return [
@@ -353,7 +317,7 @@ class Cache:
             for entry in children(bucket, errors=self.ctx.errors)
         ]
 
-    def deep(self, patterns: tuple[str, ...]) -> list[Path]:
+    def deep(self, patterns: Iterable[str]) -> list[Path]:
         return [
             unit
             for pattern in patterns
@@ -372,7 +336,11 @@ class Cache:
                 plain += children(bucket / part, errors=self.ctx.errors)
         for pattern in _ENTRY_BUCKETS:
             plain += self.entries(pattern)
-        return plain, linked + self.deep(_POINTER_BUCKETS), group_dirs
+        return (
+            plain,
+            linked + self.deep(p for p in POINTER_BUCKETS if p != ENVIRONMENTS),
+            group_dirs,
+        )
 
     def shows_use(self, unit: Unit) -> list[Path]:
         """The members of the unit whose times show a use of it."""
@@ -433,7 +401,7 @@ def clean(ctx: Context, root: Path) -> None:
     if symlinks:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
-        reap(ctx, [a for a in cache.archives() if a not in refs], age=UNTRACKED)
+        reap(ctx, [a for a in cache.listed.archives if a not in refs], age=UNTRACKED)
 
 
 def remove_empty(ctx: Context, directories: set[Path]) -> None:

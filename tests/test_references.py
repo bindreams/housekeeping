@@ -7,7 +7,7 @@ from conftest import answer_lookups, on_data_volume, set_times, unlistable
 
 from housekeeping import platform
 from housekeeping.errors import Errors
-from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
+from housekeeping.references import Archives, Doubt, UvCache, is_environment, unless_in_doubt
 
 
 def make_ctx():
@@ -132,7 +132,8 @@ def test_references_spelled_by_the_data_volume_count(uv, tmp_path, spelled):
     link(uv / "wheels-v7" / "x" / "link", named)
     pointer(uv / "wheels-v7" / "x" / "text", "archive-v0/a2")
     archives = [root / "archive-v0" / name for name in ("a1", "a2")]
-    found = Archives(root).in_uv_cache([root / "wheels-v7"], [environment], lambda: archives)
+    listed = UvCache([root / "wheels-v7"], [environment], archives=archives)
+    found = Archives(root).in_uv_cache(listed)
     assert {path.name: len(links) for path, links in found.items()} == {"a1": 3, "a2": 1}
 
 
