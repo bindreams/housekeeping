@@ -1334,6 +1334,20 @@ def test_a_record_that_another_run_wrote_again_is_not_taken_as_synced(
     assert syncs == (FIRST[1:] if known else FIRST)
 
 
+@pytest.mark.posix  # on Windows, st_ctime is the time of the creation
+def test_a_record_that_was_written_again_in_place_is_not_taken_as_synced(tmp_path, syncs):
+    """As a new file that got the inode of the deleted one: only the time tells them apart."""
+    remove(make_tree(tmp_path / "a" / "unit"), make_config())
+    [record] = records()
+    content, synced = record.read_bytes(), record.stat()
+    while record.stat().st_ctime_ns == synced.st_ctime_ns:  # until the clock of the disk goes on
+        record.write_bytes(content)
+    assert record.stat().st_ino == synced.st_ino
+    syncs.clear()
+    remove(make_tree(tmp_path / "a" / "unit"), make_config())
+    assert syncs == FIRST[1:]
+
+
 def test_a_record_that_another_run_wrote_again_during_the_sync_is_synced(
     tmp_path, monkeypatch, syncs
 ):

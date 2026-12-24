@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
@@ -986,27 +986,29 @@ def test_an_open_directory_that_becomes_a_junction_leads_nowhere(tmp_path, unit)
 def test_a_junction_swapped_in_at_any_step_of_a_delete_never_leads_outside(
     tmp_path, unit, config, monkeypatch, step, name
 ):
+    """At `unlink`, the delete has the directory and those above it open, so Windows refuses."""
     outside = make_tree(tmp_path / "outside")
-    calls = []
+    outcome = []
 
     def swap():
-        [entry] = [p.parent for p in tmp_path.glob("**/top") if p.parent != outside] or [None]
-        victim = entry and (entry / "a" if name == "a" else entry / "a" / "b")
+        [entry] = [top.parent for top in tmp_path.glob("**/top") if top.parent != outside]
+        victim = entry / "a" if name == "a" else entry / "a" / "b"
         try:
             victim.rename(victim.with_name("moved"))
+        except PermissionError:
+            outcome.append("refused")
+        else:
             junction(victim, outside)
-        except (OSError, AttributeError) as error:
-            calls.append(error)
+            outcome.append("swapped")
 
     # The unit's file `top` stays until the end of the walk, so the hook finds the entry by it.
     monkeypatch.setattr(dir_type(tmp_path), "names", sorted_names(dir_type(tmp_path).names))
     accept = lambda self, *args: step == "names" or args[0] in (name, "file")
-    fired = before(monkeypatch, dir_type(tmp_path), step, swap, when=accept)
-    try:
+    before(monkeypatch, dir_type(tmp_path), step, swap, when=accept)
+    with suppress(Leftover):
         remove(unit, config)
-    except Leftover:
-        pass
-    assert fired() and is_whole(outside)
+    assert outcome == ["refused" if step == "unlink" else "swapped"]
+    assert is_whole(outside)
 
 
 def sorted_names(real):

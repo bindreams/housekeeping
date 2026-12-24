@@ -2,14 +2,17 @@ import json
 import logging
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+import psutil
 import pytest
 from conftest import (
     ENDING_SIGNALS,
@@ -455,12 +458,16 @@ else:
 """
 
 
-@contextmanager
 def windows_runner(code):
-    """Run the code in a hidden console of its own, which no other program shares."""
+    return in_a_console(sys.executable, "-c", code)
+
+
+@contextmanager
+def in_a_console(*argv):
+    """Run the program in a hidden console of its own, which no other program shares."""
     startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW)  # 0: hidden
     runner = subprocess.Popen(
-        [sys.executable, "-c", code],
+        argv,
         creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     )  # fmt: skip
@@ -586,6 +593,45 @@ def test_a_killed_runner_leaves_no_chore_behind(env, waiting):
         os.kill(int(runner.stdout.readline()), signal.SIGTERM)
         runner.wait(timeout=60)
         assert all(process.has_ended(within=60) for process in tree)
+        with try_lock(state_dir() / "run.lock", create=False) as free:
+            assert free
+
+
+@pytest.fixture(scope="module")  # so it is made before a test isolates the environment
+def installed(tmp_path_factory):
+    """housekeeping.exe as uv installs it: a launcher that starts Python.
+
+    The packages that it needs are those of this environment, so the install needs no network.
+    """
+    directory = tmp_path_factory.mktemp("installed")
+    uv, venv, project = shutil.which("uv"), directory / "venv", Path(__file__).parent.parent
+    python = venv / "Scripts" / "python.exe"
+    env = os.environ | {"UV_CACHE_DIR": str(directory / "uv")}
+    for command in (
+        [uv, "venv", "--offline", "--python", sys.executable, venv],
+        [uv, "pip", "install", "--offline", "--no-deps", "--python", python, project],
+    ):
+        subprocess.run(command, check=True, env=env)
+    others = sysconfig.get_path("purelib")
+    (venv / "Lib" / "site-packages" / "others.pth").write_text(others, encoding="utf-8")
+    return python.with_name("housekeeping.exe")
+
+
+@pytest.mark.windows
+@pytest.mark.uv
+def test_the_end_of_the_installed_launcher_ends_the_runner_the_chore_and_its_child(
+    installed, env, waiting
+):
+    chore("a.py", HOLD_WITH_A_CHILD)
+    with in_a_console(installed, "run") as launcher:
+        tree = [waiting(), waiting()]
+        started = psutil.Process(launcher.pid).children(recursive=True)
+        assert {process.pid for process in tree} < {process.pid for process in started}
+        with try_lock(state_dir() / "run.lock", create=False) as free:
+            assert not free
+        launcher.kill()
+        _, alive = psutil.wait_procs(started, timeout=60)  # 60 s is the failure bound
+        assert alive == [] and all(process.has_ended() for process in tree)
         with try_lock(state_dir() / "run.lock", create=False) as free:
             assert free
 
