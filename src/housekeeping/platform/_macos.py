@@ -118,7 +118,6 @@ _futimens = _libc.futimens
 _futimens.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
 _statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs  # Intel macs: 64-bit inodes
 _statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Statfs)]
-_libc.proc_listpgrppids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
 
 
 def sync_file(fd: int) -> None:
@@ -365,7 +364,7 @@ class ChoreProcess(ChoreSession):
                 ended = (listed - watched) | reached
 
 
-def _watch(queue: select.kqueue, pid: int) -> bool:
+def _watch(queue: "select.kqueue", pid: int) -> bool:
     """Let the queue report the end of the process. False when it has ended already."""
     end = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
     try:
