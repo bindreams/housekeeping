@@ -212,7 +212,7 @@ An empty variable counts as unset.
 When the home directory is not an absolute path, the runner and each chore stop with an error and change nothing.
 
 On Windows, a backslash only separates the parts of a path. Only `${` starts a variable, and every other `$` stays, as in `\\server\D$`.
-The `root` of a chore must be a full path: a drive with a backslash after it, as in `D:\caches`, or a share. `\caches` and `D:caches` are errors.
+The `root` of a chore must be a full path: a drive with a backslash or slash after it, as in `D:\caches`, or a share. `\caches` and `D:caches` are errors.
 Write a path with backslashes in single quotes. In double quotes, a backslash starts an escape, so YAML changes the path or refuses the file.
 
 ```yaml
