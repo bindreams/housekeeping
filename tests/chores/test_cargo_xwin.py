@@ -107,6 +107,25 @@ def test_default_root_on_linux(home, now):
     assert not old.exists()
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    old = make_dir(home / "AppData" / "Local" / "cargo-xwin" / "xwin")
+    nights(home, now)
+    assert not old.exists()
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("value", [None, "", os.path.abspath("/other")])
+def test_default_root_on_windows_is_in_the_known_folder(tmp_path, monkeypatch, value):
+    """The dirs crate asks the system, and never reads `LOCALAPPDATA`."""
+    module = load_chore(CHORE)
+    monkeypatch.setenv("WIN_PD_OVERRIDE_LOCAL_APPDATA", str(tmp_path / "known"))
+    monkeypatch.delenv("LOCALAPPDATA")
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    assert module.default_root() == tmp_path / "known" / "cargo-xwin"
+
+
 def test_default_root_unit(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin") == home / "Library" / "Caches" / "cargo-xwin"
