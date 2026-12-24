@@ -160,6 +160,25 @@ def test_termination_while_the_tree_is_killed_waits_for_the_kill(
     assert raised.value.code == 128 + first
 
 
+def test_a_kill_that_fails_leaves_no_wakeup_descriptor_no_socket_and_no_job(monkeypatch, waiting):
+    """The close of its job ends the chore."""
+    real, sockets, chore = socket.socketpair, [], []
+
+    def socketpair():
+        sockets.extend(pair := real())
+        return pair
+
+    before_wait(monkeypatch, lambda: chore.append(waiting()))
+    monkeypatch.setattr(socket, "socketpair", socketpair)
+    monkeypatch.setattr(_win32, "terminate_job", _refuse)
+    with pytest.raises(PermissionError) as raised:
+        run(HOLD, timeout=0)
+    assert raised.tb  # it keeps every object of the run, so nothing was closed by being freed
+    assert signal.set_wakeup_fd(-1) == -1
+    assert [end.fileno() for end in sockets] == [-1, -1]
+    assert chore[0].has_ended(within=60)
+
+
 def test_a_process_that_denies_its_own_user_is_named_and_not_awaited(monkeypatch, waiting, caplog):
     """A debugger that does not go on keeps the process from its end."""
     tree, kernel32 = [], ctypes.WinDLL("kernel32", use_last_error=True)

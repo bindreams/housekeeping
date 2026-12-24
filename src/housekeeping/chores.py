@@ -3,9 +3,10 @@
 import logging
 import signal
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
-from housekeeping.platform import ChoreProcess
+from housekeeping.platform import ChoreProcess, woken_by_signals
 
 
 def find(directory: Path) -> tuple[list[Path], list[Path]]:
@@ -85,23 +86,25 @@ def _run(
     timeout: float,
     logger: logging.Logger,
 ) -> str:
-    try:
-        process = ChoreProcess.start(argv, env=env, cwd=cwd, out=out)
-    except OSError as error:
-        return f"cannot start ({error})"
-    try:
-        _wait(process, timeout)
-    except BaseException as error:
-        # An interrupt or a termination must not leave the chore running after the runner ends.
-        process.kill_tree()
-        if isinstance(error, subprocess.TimeoutExpired):
-            return "timed out"
-        raise
-    else:
-        code = process.finish()
-    finally:
-        for level, message in process.notes:
-            getattr(logger, level)(message)
+    with ExitStack() as stack:
+        try:
+            signals = stack.enter_context(woken_by_signals())
+            process = ChoreProcess.start(argv, env=env, cwd=cwd, out=out, signals=signals)
+        except OSError as error:
+            return f"cannot start ({error})"
+        try:
+            _wait(process, timeout)
+        except BaseException as error:
+            # An interrupt or a termination must not leave the chore running after the runner ends.
+            process.kill_tree()
+            if isinstance(error, subprocess.TimeoutExpired):
+                return "timed out"
+            raise
+        else:
+            code = process.finish()
+        finally:
+            for level, message in process.notes:
+                getattr(logger, level)(message)
     return "ok" if code == 0 else f"exit {code}"
 
 

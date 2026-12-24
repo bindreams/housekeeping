@@ -21,7 +21,6 @@ from housekeeping.platform._common import (
     SKIP,
     GrantFailed,
     ends_within,
-    woken_by_signals,
 )
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -380,35 +379,33 @@ class ChoreSession:
 
     _end_of: Callable[[int], AbstractContextManager[int | None]]
 
-    def __init__(
-        self, process: subprocess.Popen, signals: socket.socket, resources: ExitStack
-    ) -> None:
+    def __init__(self, process: subprocess.Popen, signals: socket.socket) -> None:
         self.notes: list[tuple[str, str]] = []
         self._process = process
         self._end: int | None = None  # what `_end_of` yields for the chore
         self._signals = signals
-        self._resources = resources
+        self._resources = ExitStack()
 
     @classmethod
-    def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
+    def start(
+        cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
+        signals: socket.socket,
+    ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError."""
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:  # inherited
             # The system would reap the chore by itself, and its exit code would be lost.
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        with ExitStack() as stack:
-            signals = stack.enter_context(woken_by_signals())
-            process = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
-                start_new_session=True,
-            )  # fmt: skip
-            session = cls(process, signals, stack)
-            try:
-                session._end = stack.enter_context(cls._end_of(process.pid))
-            except BaseException:
-                session.kill_tree()
-                raise
-            session._resources = stack.pop_all()
-            return session
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
+            start_new_session=True,
+        )  # fmt: skip
+        session = cls(process, signals)
+        try:
+            session._end = session._resources.enter_context(cls._end_of(process.pid))
+        except BaseException:
+            session.kill_tree()
+            raise
+        return session
 
     def wait(self, timeout: float) -> None:
         """Return once the chore has ended. Raises subprocess.TimeoutExpired when it runs longer.
@@ -428,8 +425,8 @@ class ChoreSession:
 
         Not killed: a process that this user may not signal, and what it starts. A process that
         changes its group during the kill may be missed. A chore whose first process cannot end, for
-        example because a dead network drive holds it, keeps this from returning, and a signal does
-        not change that.
+        example because a dead network drive holds it, or is another user's while a child is not,
+        keeps this from returning, and a signal does not change that.
         """
         self._kill_group()  # one is enough on Linux, where a fork fails that a signal interrupts
         self.finish()

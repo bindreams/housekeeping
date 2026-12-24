@@ -33,7 +33,6 @@ from housekeeping.platform._common import (
     ends_within,
     log_blind,
     log_unknown_owners,
-    woken_by_signals,
 )
 
 __all__ = [
@@ -873,7 +872,10 @@ class ChoreProcess:
         self._refused: dict[int, str] = {}
 
     @classmethod
-    def start(cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int) -> Self:
+    def start(
+        cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
+        signals: socket.socket,
+    ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError.
 
         It runs once it is in its job. The new process group keeps Ctrl-C from it: the runner gets
@@ -886,7 +888,6 @@ class ChoreProcess:
         if not _win32.has_console():
             flags |= subprocess.CREATE_NO_WINDOW
         with ExitStack() as stack:
-            signals = stack.enter_context(woken_by_signals())
             job = _win32.create_job()
             stack.callback(_win32.close, job)
             process = subprocess.Popen(
@@ -922,8 +923,10 @@ class ChoreProcess:
         `notes` names the others. A process that cannot end, for example one that a driver holds,
         keeps this from returning, and a signal does not change that.
         """
-        self._end_all(self._job)
-        self._resources.close()
+        try:
+            self._end_all(self._job)
+        finally:
+            self._resources.close()
 
     def _end_all(self, job: int) -> None:
         """A process that is ending is not on the list of the job. So all processes of the system

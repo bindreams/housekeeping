@@ -193,7 +193,8 @@ class ChoreProcess(ChoreSession):
     @contextmanager
     def _end_of(pid: int) -> Iterator[int]:
         """A thread waits, because `pidfd_open` needs Linux 5.3. The exit joins it, so it needs the
-        process to have ended or to be killed.
+        process to have ended or to be killed. Without the exit, both the thread and the descriptor
+        that it writes to stay.
         """
         end = os.eventfd(0)
 
@@ -201,16 +202,14 @@ class ChoreProcess(ChoreSession):
             os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
             os.eventfd_write(end, 1)
 
+        # A daemon, and no `finally` around the yield: the exit of the runner frees this generator, and
+        # a join would then wait forever for the thread of a chore that the runner may not kill.
+        thread = threading.Thread(target=wait, daemon=True)
         try:
-            # A daemon, so that a chore that refuses the kill does not hold up the exit.
-            thread = threading.Thread(target=wait, daemon=True)
-            try:
-                thread.start()
-            except RuntimeError as error:
-                raise OSError(str(error)) from error
-            try:
-                yield end
-            finally:
-                thread.join()
-        finally:
+            thread.start()
+        except RuntimeError as error:
             os.close(end)
+            raise OSError(str(error)) from error
+        yield end
+        thread.join()
+        os.close(end)

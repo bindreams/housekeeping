@@ -360,29 +360,35 @@ class ChoreProcess(ChoreSession):
 
         One killpg can miss a child that is forked meanwhile. And one that finds nobody proves
         nothing: a process of its list can fork and end before its turn.
+
+        After the limit, no round waits. One that has not ended by then is named in `notes` and
+        no longer looked at, so the rounds end once a list has nobody new.
         """
         deadline = time.monotonic() + _END_LIMIT
         ended: set[int] = set()  # those whose end was seen in the last round
+        stuck: set[int] = set()  # those that had not ended at the limit
         with closing(select.kqueue()) as queue:
             while True:
                 listed = _pids_in_group(self._process.pid)
                 watched = {pid for pid in listed if _watch(queue, pid)}
-                reached = {pid for pid in watched if not self._spared(pid)}
+                reached = {pid for pid in watched - stuck if not self._spared(pid)}
                 self._kill_group()
                 if not reached and listed - watched <= ended:
-                    return
+                    break
                 left = {pid for pid in reached if not self._spared(pid)}
                 ended = listed - watched
                 while left:
                     seconds = max(deadline - time.monotonic(), 0)
                     seen = {event.ident for event in queue.control(None, len(left), seconds)}
                     if not seen:
-                        pids = ", ".join(map(str, sorted(left)))
-                        problem = "These processes of the chore did not end after the kill"
-                        self.notes.append(("error", f"{problem}: {pids}"))
-                        return
+                        stuck |= left
+                        break
                     ended |= seen
                     left -= seen
+        if stuck:
+            pids = ", ".join(map(str, sorted(stuck)))
+            problem = "These processes of the chore did not end after the kill"
+            self.notes.append(("error", f"{problem}: {pids}"))
 
     def _spared(self, pid: int) -> bool:
         """Whether _kill_group does not reach this process: it lives, and has left the group or is

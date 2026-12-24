@@ -444,6 +444,63 @@ def test_a_time_limit_can_be_longer_than_one_poll(line, timeout):
     assert _run("raise SystemExit(7)", line, timeout=timeout) == "exit 7"
 
 
+# A chore that the runner may not kill =================================================
+
+ANSWERS = "import os; os.write(1, os.read(1, 1))"
+RUNNER_THAT_MAY_NOT_KILL = f"""
+import logging, os, sys
+from housekeeping import chores
+from housekeeping.platform import ChoreProcess
+
+def refuse(self):
+    raise PermissionError(1, "the chore is another user's")
+
+ChoreProcess._kill_group = refuse
+chores.run(
+    [sys.executable, "-c", {ANSWERS!r}],
+    env=dict(os.environ), cwd=None, out=int(sys.argv[1]), timeout=0, logger=logging.getLogger(),
+)
+"""
+
+
+def test_the_runner_exits_while_a_chore_that_it_may_not_kill_goes_on(line):
+    out = line[1].fileno()
+    runner = subprocess.run(
+        [sys.executable, "-c", RUNNER_THAT_MAY_NOT_KILL, str(out)],
+        pass_fds=[out], stderr=subprocess.PIPE, text=True, check=False,
+        timeout=60,  # failure bound: a runner that never exits
+    )  # fmt: skip
+    assert runner.returncode == 1
+    assert "PermissionError" in runner.stderr
+    line[1].close()
+    assert _child_answers(line[0])
+
+
+def test_a_kill_that_fails_leaves_no_wakeup_descriptor_and_no_socket(monkeypatch, line):
+    real, sockets, threads = socket.socketpair, [], set(threading.enumerate())
+
+    def socketpair():
+        sockets.extend(pair := real())
+        return pair
+
+    def refuse(self):
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(socket, "socketpair", socketpair)
+    monkeypatch.setattr(ChoreProcess, "_kill_group", refuse)
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    with pytest.raises(PermissionError) as raised:
+        _run(ANSWERS, line, timeout=0)
+    assert raised.tb  # it keeps every object of the run, so nothing was closed by being freed
+    assert signal.set_wakeup_fd(-1) == -1
+    assert [end.fileno() for end in sockets] == [-1, -1]
+    line[1].close()
+    assert _child_answers(line[0])
+    for thread in set(threading.enumerate()) - threads:
+        thread.join()
+    _RecordedPopen.instance.wait()
+
+
 # Descriptors ==========================================================================
 
 
@@ -585,13 +642,33 @@ def test_a_child_of_a_process_that_ended_after_the_list_is_killed(monkeypatch, l
     assert not _child_answers(line[0])
 
 
+def _has_ended(pid):
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+def _kill_and_await(pids):
+    for pid in pids:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    for pid in pids:
+        while not _has_ended(pid):
+            pass
+
+
+def _named_in(caplog):
+    """The PIDs in the only message, which is an error."""
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    return [int(pid) for pid in record.getMessage().rpartition(": ")[2].split(", ")]
+
+
 @pytest.mark.macos
 def test_a_process_that_does_not_end_is_named_and_not_awaited(monkeypatch, line, caplog):
     """The kill does not reach the child, as when it leaves the group and comes back."""
     child, chore = [], []
-
-    def killpg(group, signum):
-        os.kill(chore[0], signum)
 
     def wait(self, timeout):
         chore.append(_pid_of_chore(line[0]))
@@ -599,12 +676,60 @@ def test_a_process_that_does_not_end_is_named_and_not_awaited(monkeypatch, line,
         raise subprocess.TimeoutExpired("chore", timeout)
 
     monkeypatch.setattr(ChoreProcess, "wait", wait)
-    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(os, "killpg", lambda group, signum: _kill_and_await(chore))
     monkeypatch.setattr(sys.modules[ChoreProcess.__module__], "_END_LIMIT", 0.0)
     assert _run(STAYS_WITH_A_CHILD, line) == "timed out"
-    [record] = caplog.records
-    assert record.levelno == logging.ERROR
-    assert str(child[0]) in record.getMessage()
+    assert len(child) == 1
+    assert _named_in(caplog) == child
+    line[1].close()
+    assert _child_answers(line[0])  # it lives, and this ends it
+
+
+# One child stays. The other forks a grandchild when it gets SIGUSR1.
+STAYS_WITH_A_CHILD_THAT_FORKS = """
+import os, signal
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+def answer():
+    os.write(1, os.read(1, 1))
+    os._exit(0)
+stays = os.fork() or answer()
+forks = os.fork()
+if not forks:
+    signal.sigwait([signal.SIGUSR1])
+    if not os.fork():
+        os.write(1, b"%d\\n" % os.getpid())
+        answer()
+    signal.pause()
+for pid in (stays, forks):
+    os.write(1, b"%d\\n" % pid)
+signal.pause()
+"""
+
+
+@pytest.mark.macos
+def test_a_child_that_the_kill_missed_is_killed_after_the_limit_too(monkeypatch, line, caplog):
+    """One child never ends. The other forks during the first killpg, which misses the new one."""
+    module, tree = sys.modules[ChoreProcess.__module__], []
+
+    def wait(self, timeout):
+        tree.extend([_pid_of_chore(line[0]), _pid_of_chore(line[0])])
+        raise subprocess.TimeoutExpired("chore", timeout)
+
+    def killpg(group, signum):
+        reached = module._pids_in_group(group) - {tree[0]}
+        if len(tree) == 2:
+            os.kill(tree[1], signal.SIGUSR1)
+            tree.append(_pid_of_chore(line[0]))
+        _kill_and_await(reached)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(module, "_END_LIMIT", 0.0)
+    assert _run(STAYS_WITH_A_CHILD_THAT_FORKS, line) == "timed out"
+    stays, _, missed = tree
+    assert _has_ended(missed)
+    assert _named_in(caplog) == [stays]
+    line[1].close()
     assert _child_answers(line[0])  # it lives, and this ends it
 
 

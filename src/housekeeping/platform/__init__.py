@@ -35,6 +35,8 @@ path is not seen.
 canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
+woken_by_signals(): a context manager that yields what ChoreProcess.start takes as `signals`, so
+that a signal ends the wait. Leave it after `finish` or `kill_tree`.
 ChoreProcess: a started chore in a group of its own. After `wait` has returned, `finish` gives the
 exit code. Otherwise kill_tree kills the group. Only one of the two is called, and once. Only during
 `wait` may a signal handler raise. On POSIX, a killed process may still be ending when kill_tree
@@ -60,7 +62,7 @@ raise_file_limit(): raise the open-file limit; returns the notes to log.
 
 import sys
 
-from housekeeping.platform._common import Dir, InUse, InUseUnknown
+from housekeeping.platform._common import Dir, InUse, InUseUnknown, woken_by_signals
 
 if sys.platform == "darwin":
     from housekeeping.platform._macos import (
@@ -171,5 +173,6 @@ __all__ = [
     "sync_file",
     "try_lock",
     "used_paths",
+    "woken_by_signals",
     "writable",
 ]
