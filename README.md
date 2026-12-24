@@ -212,7 +212,7 @@ An empty variable counts as unset.
 When the home directory is not an absolute path, the runner and each chore stop with an error and change nothing.
 
 On Windows, a backslash only separates the parts of a path. Only `${` starts a variable, and every other `$` stays, as in `\\server\D$`.
-The `root` of a chore must start with a drive or a share. A root such as `\caches` is an error.
+The `root` of a chore must be a full path: a drive with a backslash after it, as in `D:\caches`, or a share. `\caches` and `D:caches` are errors.
 Write a path with backslashes in single quotes. In double quotes, a backslash starts an escape, so YAML changes the path or refuses the file.
 
 ```yaml
@@ -332,7 +332,7 @@ The release commit and D differ only in the pin lines.
 
 ## Chore table
 
-On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`.
+On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo-xwin`, `<cache>` is the local application data folder that Windows names, whatever `LOCALAPPDATA` says.
 
 | Chore | What it cleans | Config keys |
 |---|---|---|
@@ -392,7 +392,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`.
   So the chore sends the log of this command to a private temporary directory. Your npm logs stay as they are.
   The chore also turns off the npm update notifier for this command. The notifier writes a file beside the cache and uses the network.
 - When fnm manages your Node.js, npm is on `PATH` only in your shell, so a scheduled run does not find it. Set `executable` or `root`.
-  On Windows, use one of these two values:
+  On Windows, the value depends on your setup:
 
   ```yaml
   chores:
@@ -400,6 +400,8 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`.
       executable: '${APPDATA}\fnm\aliases\default\npm.cmd'
       # or: root: '${LOCALAPPDATA}\npm-cache\_cacache'
   ```
+
+  The `executable` is right when fnm uses its default directory and has an alias `default`. The `root` is right when npm uses its default cache.
 
 - The chore does not read the index files, because a read would change their atime every night.
 - A fresh index file can point to a content file that the chore deleted.
