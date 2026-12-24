@@ -1350,6 +1350,26 @@ def test_a_record_that_another_run_wrote_again_is_not_taken_as_synced(
     assert syncs == (FIRST[1:] if known else FIRST)
 
 
+def test_a_record_that_another_run_wrote_again_during_the_sync_is_synced(
+    tmp_path, monkeypatch, syncs
+):
+    """The new file comes after the sync of its directory, which so does not cover its name."""
+
+    def write_again():
+        [record] = records()
+        content = record.read_bytes()
+        record.rename(tmp_path / "deleted")
+        record.write_bytes(content)
+
+    at_state_dir = lambda directory: directory == state_dir()
+    written_again = before(monkeypatch, sibling_dirs, "_sync", write_again, at_state_dir)
+    remove(make_tree(tmp_path / "a" / "unit"), make_config())
+    assert written_again()
+    syncs.clear()
+    remove(make_tree(tmp_path / "a" / "unit"), make_config())
+    assert syncs == FIRST[1:]
+
+
 @pytest.mark.parametrize("damage", ["record deleted", "record changed", "directory deleted"])
 def test_a_lost_record_is_written_and_synced_again(unit, syncs, damage):
     remove(make_tree(unit.parent / "first"), make_config())
