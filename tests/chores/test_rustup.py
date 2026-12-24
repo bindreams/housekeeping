@@ -534,6 +534,24 @@ def test_rustup_trash_entry_that_stays_is_an_error_also_when_the_toolchain_is_in
     assert str(housekeeping_config.state_dir() / "trash") in error and "denied" in error
 
 
+def test_rustup_toolchain_that_moved_but_stays_in_the_trash_counts_as_deleted(
+    home, tmp_path, root, now, monkeypatch, capsys
+):
+    unit = toolchain(root, OLD)
+    first = chore(home, now, without_default(tmp_path).path, root)  # also writes the config
+    assert first.returncode == 0, first.stderr
+    deny_unlink(monkeypatch, root, "rustc")
+    monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * DAY))
+    with pytest.raises(SystemExit) as stop:
+        load_chore().main()
+    log = capsys.readouterr().err
+    assert stop.value.code == 1 and names(root) == [] and hashes(root) == []
+    [error] = [line for line in log.splitlines() if line.startswith("ERROR")]
+    assert str(housekeeping_config.state_dir() / "trash") in error and "denied" in error
+    assert f"deleted {unit}" in log and "only the update hash" not in log
+
+
 def test_rustup_toolchain_that_vanished_is_not_said_to_lack_a_trash_directory(root, monkeypatch):
     """Its hash moved, but cannot be deleted in the trash."""
     unit = toolchain(root, OLD)
