@@ -91,7 +91,7 @@ def default_root(ctx: Context, platform: str = sys.platform) -> Path | None:
             return None
         return local / "prek"
     xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
     return base / "prek"
 
 

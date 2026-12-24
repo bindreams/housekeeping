@@ -53,13 +53,13 @@ def default_root(platform: str = sys.platform) -> Path:
     """The cache directory of cargo-xwin. A relative `XWIN_CACHE_DIR` is a ValueError."""
     given = os.environ.get("XWIN_CACHE_DIR")
     if given is not None:
-        if not os.path.isabs(given):
+        if not Path(given).is_absolute():
             raise ValueError(f"XWIN_CACHE_DIR must be an absolute path, not {given!r}.")
         return Path(given)
     if platform == "darwin":
         return Path.home() / "Library" / "Caches" / "cargo-xwin"
     xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
     return base / "cargo-xwin"
 
 

@@ -747,6 +747,17 @@ def test_rustup_is_dist_without_the_manifest_path_is_a_plain_false(
     assert ctx.errors == []
 
 
+def test_rustup_default_toolchain_that_cannot_be_looked_up_deletes_nothing(
+    root, tmp_path, monkeypatch
+):
+    """`main` takes a ValueError as the reason to stop."""
+    toolchain(root, DEFAULT)
+    exe = with_default(tmp_path).path
+    lstat_fails_on(monkeypatch, DEFAULT, ERRORS[0])
+    with pytest.raises(ValueError, match="default toolchain"):
+        load_chore().default_toolchain(exe, root, root / "toolchains")
+
+
 @pytest.mark.posix  # no search permission
 def test_rustup_unsearchable_root_is_reported_not_a_traceback(home, tmp_path, root, now):
     toolchain(root, OLD)

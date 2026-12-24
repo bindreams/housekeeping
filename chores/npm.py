@@ -17,7 +17,6 @@ it fetches the data again and works.
 The chore never reads the index, because a read would refresh its atime every night.
 """
 
-import os
 import tempfile
 from pathlib import Path
 
@@ -63,7 +62,7 @@ def cache_dir(exe: Path) -> Path:
             exe, "config", "get", "cache", f"--logs-dir={logs}", "--no-update-notifier"
         )
     cache = result.stdout.strip()
-    if not cache or not os.path.isabs(cache):
+    if not Path(cache).is_absolute():
         raise ValueError(f"npm gave no absolute cache path: {cache!r}")
     return Path(cache)
 

@@ -61,7 +61,7 @@ def default_root(platform: str = sys.platform) -> Path:
             raise ValueError(f"LOCALAPPDATA must be an absolute path, not {local!r}.")
         return Path(local) / "Microsoft" / "vscode-cpptools"
     if xdg := os.environ.get("XDG_CACHE_HOME"):
-        if not os.path.isabs(xdg):
+        if not Path(xdg).is_absolute():
             raise ValueError(f"XDG_CACHE_HOME must be an absolute path, not {xdg!r}.")
         return Path(xdg) / "vscode-cpptools"
     return Path.home() / ".cache" / "vscode-cpptools"

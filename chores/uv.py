@@ -90,7 +90,7 @@ def main() -> None:
 def cache_dir(output: str) -> Path:
     """The path that `uv cache dir` printed. An empty or relative path would name the working directory."""
     text = output.strip()
-    if not os.path.isabs(text) or "\0" in text:
+    if not Path(text).is_absolute() or "\0" in text:
         raise ValueError(f"`uv cache dir` printed {text!r}, which is not an absolute path.")
     return Path(text)
 
@@ -160,7 +160,7 @@ def user_config(platform: str = sys.platform) -> Path:
         base = os.environ.get("APPDATA") or platformdirs.user_data_dir(roaming=True)
         return _on_a_drive("APPDATA", base) / "uv" / "uv.toml"
     home = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(home) if home and os.path.isabs(home) else Path.home() / ".config"  # XDG spec
+    base = Path(home) if home and Path(home).is_absolute() else Path.home() / ".config"  # XDG spec
     return base / "uv" / "uv.toml"
 
 
@@ -185,7 +185,7 @@ def system_config(platform: str = sys.platform) -> Path | None:
     for entry in (os.environ.get("XDG_CONFIG_DIRS") or DEFAULT_XDG_CONFIG_DIRS).split(":"):
         if not entry:
             continue
-        if not os.path.isabs(entry):
+        if not Path(entry).is_absolute():
             raise ValueError(f"XDG_CONFIG_DIRS has the relative entry {entry!r}")
         path = Path(entry) / "uv" / "uv.toml"
         if os.path.isfile(path):
@@ -211,7 +211,7 @@ def symlink_link_mode() -> bool:
         return True
     try:
         if explicit := os.environ.get("UV_CONFIG_FILE"):
-            if not os.path.isabs(explicit):
+            if not Path(explicit).is_absolute():
                 raise ValueError(f"UV_CONFIG_FILE is the relative path {explicit!r}")
             return _sets_symlink(Path(explicit))
         if _sets_symlink(user_config(), user=True):

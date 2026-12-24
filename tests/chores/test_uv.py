@@ -698,6 +698,7 @@ def test_uv_toml_that_is_a_directory_means_symlink_mode(home, uvchore):
         pytest.param("XDG_CONFIG_DIRS", "rel", marks=pytest.mark.posix),
         pytest.param("XDG_CONFIG_DIRS", "/nonexistent-a:rel/dir", marks=pytest.mark.posix),
         ("UV_CONFIG_FILE", "rel.toml"),
+        pytest.param("UV_CONFIG_FILE", "/no-drive.toml", marks=pytest.mark.windows),
     ],
 )
 def test_relative_config_path_means_symlink_mode(

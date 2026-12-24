@@ -13,6 +13,7 @@ from conftest import (
     fake_tool,
     hold_lock,
     loading,
+    long_path,
     run_chore,
     simulate_now,
     stamp,
@@ -33,6 +34,8 @@ from test_trash import refuse
 
 from housekeeping import platform
 from housekeeping.platform import InUse
+from housekeeping.reap import Context
+from housekeeping.units import Guard
 
 DAY = 86400
 SCHEMA = (
@@ -279,6 +282,34 @@ def test_pre_commit_missing_db_never_created(home, tmp_path, now):
     assert not folder.exists()
     assert not (root / "db.db").exists()
     assert result.stderr.count("db.db is missing") == 1
+
+
+@pytest.mark.posix  # no search permission
+def test_a_db_that_cannot_be_looked_at_is_not_a_missing_one(tmp_path):
+    """The database was fine when the chore decided, and is out of reach at the delete."""
+    root = tmp_path / "pre-commit"
+    folder = unit(root)
+    make_db(root, ("repo", "ref", str(folder)))
+    module, ctx = load_chore("pre-commit"), Context.start("pre-commit")
+    root.chmod(0o600)
+    try:
+        delete = module.forgetter(ctx, Guard(ctx), root / "db.db")
+        assert delete(folder) == "db error"
+    finally:
+        root.chmod(0o700)
+        ctx.close()
+    assert len(ctx.errors) == 1
+
+
+@pytest.mark.windows
+def test_a_db_below_a_name_with_a_final_dot_is_not_missing(home, tmp_path, now):
+    """SQLite drops the dot and finds no file, but the file is there, and can hold rows."""
+    root = tmp_path / "dot." / "pc"
+    folder = unit(long_path(root))
+    (folder.parent / "db.db").touch()
+    result = nights(home, now, root=root)
+    assert result.returncode == 1, result.stderr
+    assert folder.exists() and "db.db" in result.stderr
 
 
 @pytest.mark.parametrize("content", ["garbage that is no database", ""])

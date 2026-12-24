@@ -17,7 +17,6 @@ download, so a download goes 14 days after it was made. Homebrew downloads with
 the download, so the age is the newer of the two, as in Homebrew itself.
 """
 
-import os
 from pathlib import Path
 
 from housekeeping import UNTRACKED, platform
@@ -49,7 +48,7 @@ def main() -> None:
 def cache_dir(exe: Path) -> Path:
     """The Homebrew cache. brew reads `HOMEBREW_CACHE` itself, so the environment goes through."""
     cache = run_tool(exe, "--cache").stdout.strip()
-    if not cache or not os.path.isabs(cache):
+    if not Path(cache).is_absolute():
         raise ValueError(f"brew gave no absolute cache path: {cache!r}")
     return Path(cache)
 

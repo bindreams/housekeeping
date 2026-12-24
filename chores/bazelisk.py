@@ -68,7 +68,7 @@ def default_root(platform: str = sys.platform) -> Path:
             value = rc.get(name)
         if value:
             expanded = go_expand_env(go_expand_home(value, name))
-            if not os.path.isabs(expanded):
+            if not Path(expanded).is_absolute():
                 raise ValueError(f"{name} must be an absolute path, not {value!r}.")
             return Path(expanded)
     return user_cache_dir(platform) / "bazelisk"  # Bazelisk fails where Go does

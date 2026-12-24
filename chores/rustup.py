@@ -80,7 +80,7 @@ def rustup_home(ctx: Context) -> Path | None:
     value = os.environ.get("RUSTUP_HOME")
     if not value:
         return Path.home() / ".rustup"
-    if not os.path.isabs(value):
+    if not Path(value).is_absolute():
         ctx.fail(f"rustup: RUSTUP_HOME must be an absolute path, not {value!r}.")
         return None
     return Path(value)
@@ -168,8 +168,11 @@ def default_toolchain(exe: Path, root: Path, toolchains: Path) -> str | None:
     if found is None or Path(found[1]).name != found[1] or found[1] in (".", ".."):
         raise ValueError(f"Cannot read the default toolchain from {text.strip()!r}.")
     name = found[1]
-    if not os.path.lexists(toolchains / name):
-        raise ValueError(f"The default toolchain {name} has no directory in {toolchains}.")
+    try:
+        lstat(toolchains / name)
+    except OSError as error:
+        message = f"Cannot find the default toolchain {name} in {toolchains}: {error.strerror}."
+        raise ValueError(message) from error
     return name
 
 

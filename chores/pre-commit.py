@@ -23,7 +23,7 @@ from pathlib import Path
 
 from housekeeping import RESCUE, TRACKED, log, trash
 from housekeeping.mode import dry_run
-from housekeeping.platform import canonical, try_lock
+from housekeeping.platform import canonical, realpath, try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.units import Guard, Unit, Unreadable, children, resolve_root
 
@@ -62,7 +62,7 @@ def default_root(ctx: Context) -> Path | None:
         name, path = "XDG_CACHE_HOME", os.path.join(given, "pre-commit")
     else:
         return Path.home() / ".cache" / "pre-commit"
-    if not os.path.isabs(path):
+    if not Path(path).is_absolute():
         ctx.fail(f"pre-commit: {name} must be an absolute path, not {given!r}.")
         return None
     return Path(path)
@@ -112,7 +112,7 @@ def forgetter(ctx: Context, guard: Guard, db: Path) -> Callable[[Unit], bool | s
 
     def delete(unit: Unit) -> bool | str:
         trash.check_mounts(unit)  # a refused unit keeps its rows
-        rows = drop_rows(ctx, db, unit)
+        rows = drop_rows(guard, db, unit)
         if isinstance(rows, str):
             return rows
         try:
@@ -139,21 +139,21 @@ def connect(db: Path) -> contextlib.closing[sqlite3.Connection]:
     return contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=rw", uri=True, timeout=0))
 
 
-def drop_rows(ctx: Context, db: Path, unit: Path) -> list[tuple] | str:
+def drop_rows(guard: Guard, db: Path, unit: Path) -> list[tuple] | str:
     """Delete the rows of `unit`. Return them if the unit may go, else the reason to keep it.
 
     A row may hold a spelling of the path that differs from the unit's (the cache was once
     reached through a symlink, or in another case). So both sides compare by canonical real
     path, the unit's taken before any rename, in one transaction.
     """
-    target = canonical(os.path.realpath(unit))
+    target = canonical(realpath(unit))
     try:
         with connect(db) as conn, conn:
             rows = conn.execute("SELECT rowid, path, * FROM repos").fetchall()
             stale = [row for row in rows if real_form(row[1]) == target]
             conn.executemany("DELETE FROM repos WHERE rowid = ?", [row[:1] for row in stale])
     except sqlite3.Error as error:
-        return judge(ctx, db, unit, error) or []
+        return judge(guard, db, unit, error) or []
     return [row[2:] for row in stale]
 
 
@@ -175,24 +175,24 @@ def real_form(path: object) -> str | None:
     if not isinstance(path, str):
         return None
     try:
-        return canonical(os.path.realpath(path))
+        return canonical(realpath(path))
     except (OSError, ValueError):  # ValueError: an embedded NUL
         return None
 
 
-def judge(ctx: Context, db: Path, unit: Path, error: sqlite3.Error) -> str | None:
+def judge(guard: Guard, db: Path, unit: Path, error: sqlite3.Error) -> str | None:
     """Only a missing file, a file that is no database and a missing table mean "no rows"."""
     code = getattr(error, "sqlite_errorname", "")
     if code == "SQLITE_BUSY":
         return "db busy"
-    if code == "SQLITE_CANTOPEN" and not os.path.lexists(db):
+    if code == "SQLITE_CANTOPEN" and is_missing(guard, db):
         why = f"{db.name} is missing"
     elif code == "SQLITE_NOTADB":
         why = f"{db.name} is not a database"
     elif "no such table: repos" in str(error):
         why = f"{db.name} has no repos table"
     else:
-        ctx.fail(f"{db}: {error}", db)
+        guard.ctx.fail(f"{db}: {error}", db)
         return "db error"
     log.info(f"{unit} has no rows to delete: {why}")
     return None

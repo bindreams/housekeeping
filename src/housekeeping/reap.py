@@ -106,7 +106,7 @@ class Context:
         value = self.section().get(key)
         if value is None:
             return default
-        if not isinstance(value, str) or not value or not os.path.isabs(value):
+        if not isinstance(value, str) or not Path(value).is_absolute():
             self.fail(f"{self.chore}: '{key}' must be an absolute path, not {value!r}.")
             return None
         return Path(value)

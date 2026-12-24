@@ -206,7 +206,10 @@ def test_bazelisk_home_is_expanded_like_bazelisk(home, monkeypatch, value, expec
     assert module.default_root("linux") == Path(expected)
 
 
-@pytest.mark.parametrize("value", ["relative", "~other/x", "$NOPE"])
+@pytest.mark.parametrize(
+    "value",
+    ["relative", "~other/x", "$NOPE", pytest.param("$NOPE/x", marks=pytest.mark.windows)],
+)
 def test_bazelisk_home_must_be_absolute_after_expansion(monkeypatch, value):
     module = load_chore(CHORE)
     monkeypatch.setenv("BAZELISK_HOME", value)

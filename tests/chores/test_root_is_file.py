@@ -47,16 +47,11 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("name", CASES)
-def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
-    """The chore reports the root and deletes nothing, as uv does."""
-    case = CASES[name]
-    file = tmp_path / case.path
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text("x")
+def run_case(case, home, now, tmp_path, file, parent):
+    """Run the chore of the case with `$FILE` and `$PARENT` filled in."""
 
     def fill(text: str) -> str:
-        return text.replace("$FILE", str(file)).replace("$PARENT", str(file.parent))
+        return text.replace("$FILE", str(file)).replace("$PARENT", str(parent))
 
     section = {key: fill(value) for key, value in case.key.items()}
     if case.tool is not None:
@@ -69,5 +64,25 @@ def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
     result = run_chore(case.chore, home, config, {**simulate_now(now), **env})
     assert "Traceback" not in result.stderr, result.stderr
     assert result.returncode == 1, result.stderr
+    return result
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
+    """The chore reports the root and deletes nothing, as uv does."""
+    case = CASES[name]
+    file = tmp_path / case.path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("x")
+    result = run_case(case, home, now, tmp_path, file, file.parent)
     assert f"{file} is not a directory" in result.stderr
     assert file.read_text() == "x"
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("name", CASES)
+def test_a_root_without_a_drive_is_an_error(name, home, now, tmp_path):
+    """Windows would take it from the current drive. `os.path.isabs` allows it on Python 3.12."""
+    root = "/claude-housekeeping-no-such-directory"
+    result = run_case(CASES[name], home, now, tmp_path, root, root)
+    assert "absolute" in result.stderr and root in result.stderr

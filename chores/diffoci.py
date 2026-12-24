@@ -63,7 +63,7 @@ def default_root(platform: str = sys.platform, euid: int | None = None) -> Path:
     """The local cache of diffoci. A relative `DIFFOCI_LOCAL_CACHE` is a ValueError."""
     given = os.environ.get("DIFFOCI_LOCAL_CACHE")
     if given is not None:
-        if not os.path.isabs(given):
+        if not Path(given).is_absolute():
             raise ValueError(f"DIFFOCI_LOCAL_CACHE must be an absolute path, not {given!r}.")
         return Path(given)
     if (os.geteuid() if euid is None else euid) != 0:

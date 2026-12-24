@@ -63,7 +63,7 @@ def cargo_home_dir(ctx: Context) -> Path | None:
     value = os.environ.get("CARGO_HOME")
     if not value:
         return Path.home() / ".cargo"
-    if not os.path.isabs(value):
+    if not Path(value).is_absolute():
         ctx.fail(f"cargo: CARGO_HOME must be an absolute path, not {value!r}.")
         return None
     return Path(value)
