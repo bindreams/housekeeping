@@ -1,9 +1,11 @@
 """The loop every chore calls: decide, check use, delete, log."""
 
+import errno
 import os
 import stat
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -17,7 +19,7 @@ from housekeeping import config as config_module
 from housekeeping import log, platform, trash
 from housekeeping.config import Config, ConfigError
 from housekeeping.errors import Errors
-from housekeeping.evidence import last_used, look
+from housekeeping.evidence import Inode, Seen, last_used, look
 from housekeeping.inuse import InUseUnknown, in_use, used_paths
 from housekeeping.mode import dry_run
 from housekeeping.platform import InUse, try_lock
@@ -37,6 +39,8 @@ class Context:
     freed: int = 0
     would_delete: int = 0  # dry-run totals, kept apart from the real ones
     would_free: int = 0
+    # Dry run: how many hard links of a file would be gone.
+    would_unlink: Counter[Inode] = field(default_factory=Counter)
     errors: Errors = field(default_factory=lambda: Errors(announce=True))
     _lock: ExitStack = field(default_factory=ExitStack, repr=False, compare=False)
 
@@ -187,6 +191,8 @@ class _Reap:
     def __post_init__(self) -> None:
         self.window = (self.idle if self.idle is not None else self.age).total_seconds()
         self.dry = dry_run()
+        # A real run looks at the link counts again in each call of `reap`.
+        self.unlinked: Counter[Inode] = self.ctx.would_unlink if self.dry else Counter()
 
     def tell(self, message: str) -> None:
         if self.log_units:
@@ -220,9 +226,9 @@ class _Reap:
             self.mark_in_use(unit)
             return _KEEP
         if self.idle is not None:
-            due, sizes = self.idle_rule(unit, paths)
+            due, seen = self.idle_rule(unit, paths)
         else:
-            due, sizes = self.age_rule(unit, present), {}
+            due, seen = self.age_rule(unit, present), {}
         if not due:
             return _KEEP
         reason = self.keep(unit) if self.keep else None
@@ -234,14 +240,14 @@ class _Reap:
         if not paths:
             return _Plan(None, None)
         parts = tuple(
-            sizes[p] if p in sizes else look(p, now=self.ctx.now, reset=False).size for p in paths
+            seen[p] if p in seen else look(p, now=self.ctx.now, reset=False) for p in paths
         )
-        return _Plan(sum(parts), parts)
+        return _Plan(None, parts)
 
-    def idle_rule(self, unit: Unit, paths: tuple[Path, ...]) -> tuple[bool, dict[Path, int]]:
-        """Return whether the unit is due, and the member sizes that its evidence look measured."""
+    def idle_rule(self, unit: Unit, paths: tuple[Path, ...]) -> tuple[bool, dict[Path, Seen]]:
+        """Return whether the unit is due, and what its evidence looks saw of its members."""
         now = self.ctx.now
-        sizes: dict[Path, int] = {}
+        seen: dict[Path, Seen] = {}
         if self.evidence:
             found = self.evidence(unit)
             if found is not None and found > now:
@@ -252,14 +258,13 @@ class _Reap:
             if not tracked:
                 log.info(f"kept {key(unit)}: atime is not tracked on this file system")
                 return False, {}
-            sizes = {path: result.size for path, result in seen.items()}
         before = self.ctx.state.last_used(unit, now)
         if before is None:
             last = now  # the first sighting counts as used now
         else:
             last = before if found is None else max(found, before)
         self.ctx.state.record(unit, last)
-        return now - last > self.window, sizes
+        return now - last > self.window, seen
 
     def age_rule(self, unit: Unit, present: tuple[Path, ...]) -> bool:
         now = self.ctx.now
@@ -342,8 +347,9 @@ class _Reap:
 
     def remove(self, unit: Unit, plan: "_Plan") -> tuple[bool, int | None]:
         """Delete the unit. Return whether it counts as deleted, and the size that it freed."""
-        name, size = key(unit), plan.size
+        name = key(unit)
         if self.dry:
+            size = self.freed(plan)
             self.tell(f"would delete {_named(name, size)}")
             return True, size
         removed: tuple[int, ...] | None = None  # None: the unit counts as whole
@@ -370,11 +376,27 @@ class _Reap:
             self.tell(f"kept {name}: {result or 'not deleted'}")
             return False, None
         partial = removed is not None and len(removed) < len(members(unit))
-        if partial:
-            size = None if plan.parts is None else sum(plan.parts[i] for i in removed)
+        size = self.freed(plan, removed if partial else None)
         self.ctx.deleted += 1
         self.tell(f"deleted {_named(name, size, partial=partial)}")
         return True, size
+
+    def freed(self, plan: "_Plan", removed: tuple[int, ...] | None = None) -> int | None:
+        """The bytes that the unit freed, or its members `removed`. None when that is not known.
+
+        A file with more hard links counts with the last one, so call this once for each removal.
+        """
+        if plan.parts is None:
+            return plan.size if removed is None else None
+        parts = plan.parts if removed is None else [plan.parts[i] for i in removed]
+        total = 0
+        for seen in parts:
+            total += seen.size
+            for inode, file in seen.linked.items():
+                self.unlinked[inode] += file.met
+                if self.unlinked[inode] >= file.links:
+                    total += file.size
+        return total
 
 
 def _present(paths: tuple[Path, ...]) -> tuple[Path, ...]:
@@ -397,13 +419,40 @@ def _named(name: str, size: int | None, *, partial: bool = False) -> str:
 
 @dataclass
 class _Plan:
-    """What `decide` found: the unit size, and one size per member when it is known."""
+    """What `decide` found: the size that the chore gave, or a look at each member."""
 
     size: int | None
-    parts: tuple[int, ...] | None
+    parts: tuple[Seen, ...] | None
 
 
 _KEEP = object()
+
+
+def remove_empty(ctx: Context, directories: Iterable[Path], *, log_units: bool = True) -> None:
+    """Remove each directory that is empty."""
+    for directory in sorted(directories):
+        try:
+            removed = remove_if_empty(directory)
+        except Vanished:
+            continue
+        except OSError as error:
+            ctx.fail(f"{directory}: {error}", directory)
+            continue
+        if removed is True and log_units:  # else something is still inside
+            log.info(f"deleted {directory} (empty)")
+
+
+def remove_if_empty(directory: Path) -> bool | str:
+    """True, or why the directory stays. Raises `Vanished` when it is gone."""
+    try:
+        directory.rmdir()
+    except FileNotFoundError as error:
+        raise Vanished(error.errno, error.strerror, error.filename) from error
+    except OSError as error:
+        if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return "not empty"
+        raise
+    return True
 
 
 def finish(ctx: Context) -> NoReturn:

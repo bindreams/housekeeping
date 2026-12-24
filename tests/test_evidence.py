@@ -71,6 +71,18 @@ def test_what_belongs_to_the_purge_is_no_use(tmp_path, monkeypatch, name, counts
     assert ("b" in calls) is counts
 
 
+def test_a_file_with_more_links_is_no_size_but_is_listed_with_the_links_that_the_walk_met(tmp_path):
+    unit = tmp_path / "unit"
+    both = touch(unit / "a", atime=1_000_050, mtime=1_000_020, text="12")
+    os.link(both, unit / "b")
+    half = touch(unit / "c", atime=1_000_050, mtime=1_000_020, text="345")
+    os.link(half, tmp_path / "outside")
+    touch(unit / "d", atime=1_000_050, mtime=1_000_020, text="6")
+    seen = look(unit, now=NOW, reset=False)
+    assert seen.size == 1
+    assert sorted(seen.linked.values()) == [(1, 2, 3), (2, 2, 2)]
+
+
 def test_dir_uses_mtime_and_ctime_not_atime(tmp_path):
     unit = tmp_path / "unit"
     unit.mkdir()

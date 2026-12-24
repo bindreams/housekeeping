@@ -43,6 +43,7 @@ ENVIRONMENTS = "environments-v*"
 SDISTS = "sdists-v*"
 POINTER_BUCKETS = ("wheels-v*", SDISTS, ENVIRONMENTS)
 ARCHIVES = "archive-v*"
+FILES = "files-v*"
 
 _POINTER = re.compile(rb"(archive-v[0-9]+)/([A-Za-z0-9_-]+)")
 _MAX_POINTER_BYTES = 64  # bounds the read: a longer file is a doubt
@@ -58,13 +59,14 @@ class Doubt(Exception):
 
 @dataclass
 class UvCache:
-    """The parts of a uv cache that decide which archives are used, as `list_uv_cache` found them."""
+    """The pointers and archives of a uv cache, and what depends on them, as `list_uv_cache` found it."""
 
     buckets: list[Path] = field(default_factory=list)  # the real directories that hold pointers
     environments: list[Path] = field(default_factory=list)  # directly in an environments bucket
     groups: list[Path] = field(default_factory=list)  # the other real directories there
     links: list[Path] = field(default_factory=list)  # the symlinks there
     archives: list[Path] = field(default_factory=list)  # the real directories in archive buckets
+    files: list[Path] = field(default_factory=list)  # the real directories that hold file objects
     doubt: Doubt | OSError | None = None  # the first reason why a pointer may be missing here
 
 
@@ -90,7 +92,7 @@ def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) ->
     for entry in entries:
         path = root / entry.name
         holds_pointers = _matches(entry.name, *POINTER_BUCKETS)
-        if not holds_pointers and not _matches(entry.name, ARCHIVES):
+        if not holds_pointers and not _matches(entry.name, ARCHIVES, FILES):
             continue
         try:
             mode = entry.stat(follow_symlinks=False).st_mode
@@ -107,6 +109,8 @@ def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) ->
         elif stat.S_ISDIR(mode):
             if holds_pointers:
                 found.buckets.append(path)
+            elif _matches(entry.name, FILES):
+                found.files.append(path)
             else:
                 found.archives += children(path, dirs_only=True, errors=errors)
     for bucket in found.buckets:

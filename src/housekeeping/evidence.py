@@ -6,18 +6,30 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from housekeeping import log, platform
 from housekeeping.names import is_own
 from housekeeping.platform import Dir, InUse
 
+Inode = tuple[int, int]  # the device and the number of a file, which its hard links share
+
+
+class Linked(NamedTuple):
+    """A file with more than one hard link. Its bytes are free when the last link goes."""
+
+    met: int  # the links that the look met
+    links: int  # all links of the file
+    size: int
+
 
 @dataclass(frozen=True)
 class Seen:
     last_used: float | None
-    size: int
+    size: int  # of the files with one hard link
     atime_tracked: bool  # False on a noatime mount
     unresettable: bool  # a file's atime could not be reset
+    linked: dict[Inode, Linked] = field(default_factory=dict)  # the other files
 
 
 def look(path: Path, *, now: float, reset: bool) -> Seen:
@@ -38,7 +50,7 @@ def look(path: Path, *, now: float, reset: bool) -> Seen:
         walk.note(top.st_mtime)
     elif stat.S_ISREG(top.st_mode) or stat.S_ISDIR(top.st_mode):
         walk.top(path, top)
-    return Seen(walk.newest, walk.size, tracked, walk.unresettable)
+    return Seen(walk.newest, walk.size, tracked, walk.unresettable, walk.linked)
 
 
 def last_used(looks: Iterable[Seen], *, now: float) -> tuple[float | None, bool]:
@@ -66,6 +78,7 @@ class _Walk:
         self.reset = reset
         self.newest: float | None = None
         self.size = 0
+        self.linked: dict[Inode, Linked] = {}
         self.unresettable = False
         self.hidden = False  # an entry of the current directory cannot be seen
 
@@ -171,7 +184,12 @@ class _Walk:
                 self.unresettable = True
         except FileNotFoundError:
             return
-        self.size += info.st_size
+        if info.st_nlink > 1:
+            inode = (info.st_dev, info.st_ino)
+            before = self.linked[inode].met if inode in self.linked else 0
+            self.linked[inode] = Linked(before + 1, info.st_nlink, info.st_size)
+        else:
+            self.size += info.st_size
         self.note(info.st_atime, info.st_mtime)
 
 

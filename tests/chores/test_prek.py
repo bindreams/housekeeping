@@ -39,6 +39,7 @@ from uvfixtures import (
     make_environment,
     make_wheel,
     pointers_below,
+    share_file,
     write_link,
     write_pointer,
     write_pointer_file,
@@ -664,6 +665,27 @@ def test_prek_uv_subcache_lock_and_archive_rule(home, tmp_path, now):
     assert second.returncode == 0, second.stderr
     assert not wheels.exists() and not stale.exists()
     assert all(p.exists() for p in (absolute, rel, young))
+
+
+@pytest.mark.parametrize("doubt", [False, True])
+def test_prek_file_objects_go_with_their_archives(home, tmp_path, now, doubt):
+    """An object is no unit of its own: idle for long, it stays while an archive has it."""
+    root = tmp_path / "prek"
+    held, orphan = archive(root, "a1", now), archive(root, "a3", now)
+    of_held, of_orphan = share_file(held), share_file(orphan)
+    unused = share_file(archive(root, "gone", now))
+    shutil.rmtree(uv_dir(root) / "archive-v0" / "gone")
+    for path in (held, orphan, of_held, of_orphan):
+        stamp(path, now - 30 * DAY)
+    venv = venv_in(root)
+    link(venv, "lib/abs", held / "data")
+    use(venv, now + 2 * DAY)
+    if doubt:
+        (uv_dir(root) / "wheels-v7").symlink_to(tmp_path / "missing")
+    result = nights(home, now, root=root)
+    assert result.returncode == 0 and (REFERENCES in result.stderr) is doubt, result.stderr
+    assert held.exists() and of_held.exists() and not unused.exists()
+    assert orphan.exists() is of_orphan.exists() is doubt
 
 
 def test_prek_archive_goes_when_its_venv_goes(home, tmp_path, now):

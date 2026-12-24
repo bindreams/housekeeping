@@ -33,11 +33,13 @@ from pathlib import Path
 import platformdirs  # a dependency of housekeeping
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, log, platform
+from housekeeping.file_objects import reap_file_objects
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
 from housekeeping.reap import Context, finish, reap
 from housekeeping.references import (
     ARCHIVES,
+    FILES,
     Archives,
     Doubt,
     UvCache,
@@ -125,12 +127,14 @@ def clean_uv(ctx: Context, root: Path, uv: Path, gone: set) -> None:
         if not free:
             log.info("kept cache/uv: uv holds its cache lock")
             return
-        gone |= set(reap(ctx, at_depth(uv, 2, skip={ARCHIVES}, errors=errors), idle=TRACKED))
+        units = at_depth(uv, 2, skip={ARCHIVES, FILES}, errors=errors)
+        gone |= set(reap(ctx, units, idle=TRACKED))
         listed = list_uv_cache(uv, errors=errors, gone=gone)
         refs = references(ctx, root, listed, gone)
-        if refs is None:
-            return
-        reap(ctx, [archive for archive in listed.archives if archive not in refs], age=UNTRACKED)
+        if refs is not None:
+            unused = [archive for archive in listed.archives if archive not in refs]
+            reap(ctx, unused, age=UNTRACKED)
+        reap_file_objects(ctx, listed.files)
 
 
 def references(

@@ -2,6 +2,7 @@ import errno
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -34,6 +35,7 @@ from uvfixtures import (
     make_sdist,
     make_wheel,
     pointers_below,
+    share_file,
     write_link,
     write_pointer,
     write_pointer_file,
@@ -318,6 +320,47 @@ def test_a_cached_environment_of_symlinks_works_offline_after_its_wheel_pointer_
     result = chore(home, cache, now + 40 * DAY)
     assert result.returncode == 0, result.stderr
     assert not os.path.lexists(link) and not environment.exists()
+
+
+@pytest.mark.uv
+def test_the_file_objects_of_uv_go_with_their_archives_and_uv_recovers(
+    home, cache, work, find_links, now
+):
+    """`--preview` makes a uv before 0.14.0 share the files too."""
+    make_wheel(find_links, "large", padding=5000)
+
+    def install(venv):
+        make_venv(cache, find_links, venv, "--preview", "large", cwd=work)
+        assert imports(venv, "large") == "1"
+
+    def run_nights(*days):
+        """The pointer of a wheel goes one night before its archive."""
+        for day in days:
+            result = chore(home, cache, now + day * DAY)
+            assert result.returncode == 0, result.stderr
+            assert "unknown uv cache entry" not in result.stderr, result.stderr
+
+    def objects():
+        return [path for path in bucket(cache, "files").rglob("*") if path.is_file()]
+
+    install(work / "old")
+    made = objects()
+    assert made and all(path.stat().st_nlink > 1 for path in made)
+    run_nights(0)
+    assert objects() == made
+    install(work / "beside")  # from the kept archive
+    shutil.rmtree(work / "beside")
+    run_nights(15, 16)
+    assert names(bucket(cache, "archive")) == []
+    left = objects()  # Linux and Windows hard-link the venv, so its files still take the space
+    assert all(path.stat().st_nlink > 1 for path in left)
+    assert imports(work / "old", "large") == "1"
+    install(work / "new")
+    shutil.rmtree(work / "old")
+    shutil.rmtree(work / "new")
+    run_nights(40, 43, 44)
+    assert names(bucket(cache, "archive")) == [] and objects() == []
+    install(work / "again")
 
 
 @pytest.mark.uv
@@ -719,6 +762,60 @@ def test_archive_shared_by_two_links_is_not_in_a_group(home, cache, tmp_path, no
     for at in (now, now + 3 * DAY):
         assert chore(home, cache, at, uv_exe=exe).returncode == 0
     assert archive.exists() and not other.exists()
+
+
+@pytest.mark.parametrize("mode", ["copy", "symlink"])
+def test_the_file_objects_of_an_archive_go_with_it_and_unused_ones_in_every_link_mode(
+    home, cache, tmp_path, now, mode
+):
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    write_pointer(make_dir(cache / "wheels-v7" / "index" / "h") / "p", held)
+    of_held, of_orphan = share_file(held), share_file(orphan)
+    unused = share_file(make_dir(cache / "archive-v0" / "gone"))
+    shutil.rmtree(cache / "archive-v0" / "gone")
+    for archive in (held, orphan):
+        stamp(archive, now - 30 * DAY)
+    result = chore(
+        home, cache, now, uv_exe=uv_with_version(tmp_path).path, env={"UV_LINK_MODE": mode}
+    )
+    assert result.returncode == 0, result.stderr
+    assert held.exists() and of_held.exists() and not unused.exists()
+    assert orphan.exists() is of_orphan.exists() is (mode == "symlink")
+    assert "unknown uv cache entry" not in result.stderr
+
+
+def test_a_doubt_about_the_references_keeps_no_unused_file_object(home, cache, tmp_path, now):
+    archive = old_archive(cache, "a1", now)
+    of_archive, unused = share_file(archive), share_file(make_dir(cache / "archive-v0" / "gone"))
+    shutil.rmtree(cache / "archive-v0" / "gone")
+    (cache / "sdists-v10").symlink_to(tmp_path / "missing")
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert "references are unknown" in result.stderr
+    assert archive.exists() and of_archive.exists() and not unused.exists()
+
+
+def test_a_dry_run_gives_the_numbers_of_a_real_run(home, cache, tmp_path, now):
+    """The environment, its archive and the object share one file, and all three go."""
+    _, archive = link_archive(cache, "g", "h", "a1")
+    orphan = old_archive(cache, "a2", now)
+    for each in (archive, orphan):
+        share_file(each)
+    environment = make_environment(cache, tmp_path)
+    os.link(archive / "module.so", environment / "lib" / "module.so")
+    exe = uv_with_version(tmp_path).path
+    stamp(orphan, now)
+    assert chore(home, cache, now, uv_exe=exe).returncode == 0
+    later = {"at": now + 20 * DAY, "uv_exe": exe}
+    totals = []
+    for env in ({"HOUSEKEEPING_DRY_RUN": "1"}, {}):
+        result = chore(home, cache, **later, env=env)
+        assert result.returncode == 0, result.stderr
+        [total] = [
+            line for line in result.stderr.splitlines() if " in " in line and "units," in line
+        ]
+        totals.append(total.split(" ", 1)[1].removeprefix("would free ").removeprefix("freed "))
+    assert totals[0] == totals[1] and totals[0].startswith("9.8 KiB"), totals
+    assert not list(cache.glob("files-v0/*"))
 
 
 def test_uv_dry_run_changes_nothing(home, cache, tmp_path, now):

@@ -412,6 +412,25 @@ def test_leftover_counts_as_deleted_with_error(tmp_path, cycle, monkeypatch):
     assert ctx.deleted == 1 and ctx.freed == size and len(ctx.errors) == 1
 
 
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_file_with_more_links_frees_its_size_once_and_with_the_last_link(
+    tmp_path, cycle, monkeypatch, dry, grouped
+):
+    first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
+    (first / "both").write_text("x" * 100)
+    os.link(first / "both", second / "both")
+    (first / "elsewhere").write_text("x" * 1000)
+    os.link(first / "elsewhere", tmp_path / "elsewhere")
+    units = [Group((first, second))] if grouped else [first, second]
+    cycle(NOW, units)
+    if dry:
+        monkeypatch.setenv("HOUSEKEEPING_DRY_RUN", "1")
+    ctx, result = cycle(NOW + 3 * DAY, units)
+    assert result == units
+    assert (ctx.would_free if dry else ctx.freed) == 102
+
+
 def test_every_leftover_of_a_group_is_reported(tmp_path, cycle, monkeypatch, capsys):
     first, second = make_unit(tmp_path, "a"), make_unit(tmp_path, "b")
     group = Group((first, second))

@@ -13,7 +13,6 @@ The default honours the user's `UV_CACHE_DIR`, which the runner passes as `HOUSE
 The minimum supported uv is 0.12.23: from it, venv, pip install and run wait for a held cache `.lock`.
 """
 
-import errno
 import fnmatch
 import os
 import re
@@ -28,13 +27,15 @@ import platformdirs  # a dependency of housekeeping
 
 from housekeeping import TRACKED, UNTRACKED, log, platform
 from housekeeping.evidence import Seen, last_used, look
+from housekeeping.file_objects import reap_file_objects
 from housekeeping.files import read_foreign
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
-from housekeeping.reap import Context, finish, reap
+from housekeeping.reap import Context, finish, reap, remove_empty, remove_if_empty
 from housekeeping.references import (
     ARCHIVES,
     ENVIRONMENTS,
+    FILES,
     POINTER_BUCKETS,
     Archives,
     Doubt,
@@ -43,7 +44,6 @@ from housekeeping.references import (
     unless_in_doubt,
 )
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.trash import Vanished
 from housekeeping.units import (
     Group,
     Guard,
@@ -245,7 +245,7 @@ class Cache:
         for link in self.listed.links:
             warn_symlink(link)
         guard = Guard(self.ctx)
-        patterns = (*POINTER_BUCKETS, ARCHIVES, "git-v*", *_ENTRY_BUCKETS, *_DEPTH_BUCKETS)
+        patterns = (*POINTER_BUCKETS, ARCHIVES, FILES, "git-v*", *_ENTRY_BUCKETS, *_DEPTH_BUCKETS)
         for path in children(self.root, errors=self.ctx.errors):
             name = path.name
             if name in _FILES:
@@ -402,32 +402,7 @@ def clean(ctx: Context, root: Path) -> None:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
         reap(ctx, [a for a in cache.listed.archives if a not in refs], age=UNTRACKED)
-
-
-def remove_empty(ctx: Context, directories: set[Path]) -> None:
-    for directory in sorted(directories):
-        try:
-            removed = remove_if_empty(directory)
-        except Vanished:
-            continue
-        except OSError as error:
-            ctx.fail(f"{directory}: {error}", directory)
-            continue
-        if removed is True:  # else a kept unit is still inside
-            log.info(f"deleted {directory} (empty)")
-
-
-def remove_if_empty(directory: Path) -> bool | str:
-    """True, or why the directory stays. Raises `Vanished` when it is gone."""
-    try:
-        directory.rmdir()
-    except FileNotFoundError as error:
-        raise Vanished(error.errno, error.strerror, error.filename) from error
-    except OSError as error:
-        if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
-            return "not empty"
-        raise
-    return True
+    reap_file_objects(ctx, cache.listed.files)
 
 
 def leftover_inside(directory: Path) -> str | None:
