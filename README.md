@@ -99,7 +99,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - A chore does not delete a unit inside a directory tree deeper than the open-file limit. The chore reports an error for that unit.
 - A chore cannot read some subdirectories. For such a subdirectory, the chore uses the times of the subdirectory itself. The chore skips its contents.
   On a local disk on Windows, a subdirectory that the chore cannot list keeps its unit. The chore reports an error each time the unit is due.
-- On Linux, a chore does not recognise a cache under a second name that a bind mount gives it.
+- A chore does not recognise a cache under a second name that a mount gives it, such as a bind mount on Linux.
 - On Windows, a volume can be mounted to a folder in a unit. When a chore deletes the unit, the volume loses this mount, and its files stay. A use of those files does not count as a use of the unit.
 - On Windows, a cache, a trash directory or the state directory can be on a volume that has no drive letter. A chore deletes nothing there and reports an error. The `cargo` chore is an exception, because cargo itself deletes.
   When the state directory is on such a volume, a chore also deletes nothing in place, on any drive. Give the volume a drive letter to end the errors. The paths in the config file can stay as they are. The log then shows the drive letter.
