@@ -211,6 +211,7 @@ Then the runner expands `~`. On Windows, `~` is `%USERPROFILE%`.
 An empty variable counts as unset.
 
 On Windows, a backslash only separates the parts of a path. Only `${` starts a variable, and every other `$` stays, as in `\\server\D$`.
+The `root` of a chore must start with a drive or a share. A root such as `\caches` is an error.
 Write a path with backslashes in single quotes. In double quotes, a backslash starts an escape, so YAML changes the path or refuses the file.
 
 ```yaml
@@ -330,6 +331,8 @@ The release commit and D differ only in the pin lines.
 
 ## Chore table
 
+On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`.
+
 | Chore | What it cleans | Config keys |
 |---|---|---|
 | `uv` | The uv cache: environments, archives, built wheels, git checkouts and interpreters. It never runs `uv cache prune`. | `root`: the cache directory, default `uv cache dir`. `executable`: the uv binary. |
@@ -342,7 +345,7 @@ The release commit and D differ only in the pin lines.
 | `bazelisk` | The entries two levels below `<root>/downloads`: the Bazel binaries, the digest files and the partial downloads. | `root`: the Bazelisk home, default `$BAZELISK_HOME_<OS>`, else `$BAZELISK_HOME` (each also from `~/.bazeliskrc`), else `<cache>/bazelisk`. |
 | `diffoci` | The diffoci local cache. All entries of the root are one unit. The root stays. | `root`: the cache directory, default `$DIFFOCI_LOCAL_CACHE`, else `<cache>/diffoci`. |
 | `cargo-xwin` | The entries of the cargo-xwin cache: `xwin`, `windows-msvc-sysroot`, `cmake` and the tool symlinks. | `root`: the cache directory, default `$XWIN_CACHE_DIR`, else `<cache>/cargo-xwin`. |
-| `vscode-cpptools` | The IntelliSense cache of the VS Code C/C++ extension: the per-hash directories with the browse database, and the `ipch/<hash>` directories with the precompiled headers. | `root`: the cache directory, default `<cache>/vscode-cpptools`. |
+| `vscode-cpptools` | The IntelliSense cache of the VS Code C/C++ extension: the per-hash directories with the browse database, and the `ipch/<hash>` directories with the precompiled headers. | `root`: the cache directory, default `<cache>/vscode-cpptools`, or `%LOCALAPPDATA%\Microsoft\vscode-cpptools` on Windows. |
 
 ### uv
 
@@ -387,6 +390,16 @@ The release commit and D differ only in the pin lines.
   npm writes a log for each command and deletes the oldest logs beyond 10.
   So the chore sends the log of this command to a private temporary directory. Your npm logs stay as they are.
   The chore also turns off the npm update notifier for this command. The notifier writes a file beside the cache and uses the network.
+- When fnm manages your Node.js, npm is on `PATH` only in your shell, so a scheduled run does not find it. Set `executable` or `root`.
+  On Windows, use one of these two values:
+
+  ```yaml
+  chores:
+    npm:
+      executable: '${APPDATA}\fnm\aliases\default\npm.cmd'
+      # or: root: '${LOCALAPPDATA}\npm-cache\_cacache'
+  ```
+
 - The chore does not read the index files, because a read would change their atime every night.
 - A fresh index file can point to a content file that the chore deleted.
   The next npm command that uses this index file can fail once with the error `ENOENT`. It makes no request to the registry.
@@ -470,6 +483,7 @@ The release commit and D differ only in the pin lines.
 
 ### brew
 
+- Homebrew does not run on Windows, so do not install this chore there.
 - Each entry of `<brew --cache>/downloads` is one unit. The chore asks brew for the cache path with `brew --cache`.
   brew reads `HOMEBREW_CACHE` itself, so put that variable into the scheduler file when you set it.
 - The chore never runs `brew cleanup`. That command also removes old versions of installed software.
@@ -514,11 +528,11 @@ The release commit and D differ only in the pin lines.
 - Each entry two levels below `<root>/downloads` is one unit. These are `sha256/<digest>`, `metadata/<fork>` and `_tmp/<name>`.
   A unit goes after 2 days without use. Bazelisk downloads a missing Bazel binary again.
 - The chore finds the root as Bazelisk 1.29.0 does.
-  It reads `BAZELISK_HOME_DARWIN` on macOS or `BAZELISK_HOME_LINUX` on Linux, then `BAZELISK_HOME`.
+  It reads `BAZELISK_HOME_DARWIN` on macOS, `BAZELISK_HOME_LINUX` on Linux or `BAZELISK_HOME_WINDOWS` on Windows, then `BAZELISK_HOME`.
   An empty variable counts as not set. The chore expands a leading `~` and the `$VAR` and `${VAR}` references.
-  An unset variable gives an empty text, as in Bazelisk.
-  Without a variable, the root is `bazelisk` in the Go user cache directory: `~/Library/Caches` on macOS, and on Linux `$XDG_CACHE_HOME`, else `~/.cache`.
-  A relative `XDG_CACHE_HOME` on Linux is an error, as it is for Bazelisk.
+  An unset variable gives an empty text, as in Bazelisk. On Windows, the leading `~` is `HOME` when that variable is set, else `%USERPROFILE%`.
+  Without a variable, the root is `bazelisk` in the Go user cache directory: `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows, and on Linux `$XDG_CACHE_HOME`, else `~/.cache`.
+  A relative `XDG_CACHE_HOME` on Linux and an empty `LOCALAPPDATA` on Windows are errors, as they are for Bazelisk.
 - Bazelisk looks up each variable in the environment first, then in the `.bazeliskrc` of the workspace, then in `~/.bazeliskrc`.
   The chore reads `~/.bazeliskrc` and parses it as Bazelisk does: it skips a line that starts with `#`, and splits the other lines at the first `=`.
   It removes the spaces around the key and the value. A later line wins, and an empty value counts as not set.
@@ -535,6 +549,7 @@ The release commit and D differ only in the pin lines.
 - The chore finds the root as diffoci 0.1.8 does: `$DIFFOCI_LOCAL_CACHE`, else `diffoci` in the Go user cache directory for a user, and `/var/cache/diffoci` for root.
   diffoci takes `DIFFOCI_LOCAL_CACHE` as it is. An empty or relative value is an error.
   On Linux, a relative `XDG_CACHE_HOME` makes the user cache directory fail. diffoci then uses `/var/cache/diffoci`, and so does the chore.
+  On Windows, the root is `%LOCALAPPDATA%\diffoci`, and an empty `LOCALAPPDATA` is an error.
 - The chore follows a symlink at the root. The entries of the directory that the symlink names are the unit. The symlink and the directory stay, so diffoci can make its files again.
 - When the chore cannot read an entry of the root, it reports an error and logs a warning. It deletes nothing that night, because a store without one entry is not whole.
 
@@ -544,6 +559,7 @@ The release commit and D differ only in the pin lines.
   A unit goes after 2 days without use. cargo-xwin downloads a missing `xwin` or sysroot again, and makes the symlinks again at each run.
 - The chore finds the root as cargo-xwin 0.23.1 does: `$XWIN_CACHE_DIR`, else `cargo-xwin` in the user cache directory.
   The user cache directory is `~/Library/Caches` on macOS. On Linux it is an absolute `$XDG_CACHE_HOME`, else `~/.cache`.
+  On Windows it is the local application data folder that Windows names. cargo-xwin and the chore do not read the variable `LOCALAPPDATA`.
   An empty or relative `XWIN_CACHE_DIR` is an error.
 - The chore removes a tool symlink as a link. It does not follow the link, so the tool binary stays.
 - The chore follows a symlink at the root, as cargo-xwin does.
@@ -554,8 +570,9 @@ The release commit and D differ only in the pin lines.
   Each entry of `ipch` is also one unit. These are the `ipch/<hash>` directories with the precompiled headers.
   `ipch` is no unit, so a workspace in use does not keep the precompiled headers of other workspaces.
   A unit goes after 2 days without use. The extension builds the data again when it needs it.
-- The chore finds the root as the extension 1.34.4 does: `vscode-cpptools` in `~/Library/Caches` on macOS.
+- The chore finds the root as the extension 1.36.0 does: `vscode-cpptools` in `~/Library/Caches` on macOS.
   On Linux it is `$XDG_CACHE_HOME/vscode-cpptools`, else `~/.cache/vscode-cpptools`. A relative `XDG_CACHE_HOME` is an error.
+  On Windows it is `%LOCALAPPDATA%\Microsoft\vscode-cpptools`. An empty or relative `LOCALAPPDATA` is an error.
 - The extension has no environment variable for the path. The VS Code setting `C_Cpp.intelliSenseCachePath` sets it, and the chore does not read VS Code settings.
   Set `root` to the same path when you use that setting.
 - The chore follows a symlink at the root. It skips a symlink at `ipch`, and logs a warning. A symlink in `ipch` is a unit. The chore removes it and does not follow it.
