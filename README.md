@@ -99,7 +99,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - A chore does not delete a unit inside a directory tree deeper than the open-file limit. The chore reports an error for that unit.
 - A chore cannot read some subdirectories. For such a subdirectory, the chore uses the times of the subdirectory itself. The chore skips its contents.
   On a local disk on Windows, a subdirectory that the chore cannot list keeps its unit. The chore reports an error each time the unit is due.
-- A chore does not recognise a cache under a second name that a mount gives it, such as a bind mount on Linux.
+- A chore does not recognise a cache under a second name that a mount gives it, such as a bind mount on Linux. The [uv](#uv) and [prek](#prek) chores recognise the uv cache in one case: when a symlink in a virtual environment points to a directory in it by that name.
 - On Windows, a volume can be mounted to a folder in a unit. When a chore deletes the unit, the volume loses this mount, and its files stay. A use of those files does not count as a use of the unit.
 - On Windows, a cache, a trash directory or the state directory can be on a volume that has no drive letter. A chore deletes nothing there and reports an error. The `cargo` chore is an exception, because cargo itself deletes.
   When the state directory is on such a volume, a chore also deletes nothing in place, on any drive. Give the volume a drive letter to end the errors. The paths in the config file can stay as they are. The log then shows the drive letter.
@@ -376,6 +376,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
   A symlink keeps an archive when it points directly into it. A symlink whose target is itself a symlink keeps every archive when its final target is in an archive.
   A symlink from an archive into the same archive keeps nothing.
   The chore does not see symlinks into the cache from a directory outside it, also when a cached environment uses that directory. A symlink to a directory that contains the cache is not seen as a use of the archives in it.
+  A path can name the cache differently: through a second mount, or on Linux in another letter case when the file system ignores case. The chore does not see a symlink from a cached environment to a file in an archive by such a path.
 - The chore deletes no archive that night when it cannot find every pointer, and logs the reason. This is so in these cases:
   - The chore cannot read an entry of a pointer directory or of a virtual environment, or cannot look up the target of a symlink there.
   - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory of the cache outside that environment, for one whose target is itself a symlink and whose final target is in an archive, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
@@ -438,7 +439,8 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
   The archives then stay until the unit with that entry goes, 2 days after its last use, or until you remove the entry that the log names.
 - It is in doubt when a symlink in a virtual environment in `cache/uv` points to `cache/uv` or to a directory in it that is outside that environment and in no archive, or when its target is itself a symlink and its final target is in an archive.
   A virtual environment in an archive does not go while such a symlink is in it. The archives then stay until you remove the symlink that the log names.
-- It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
+- It is in doubt when the file system finds an archive under another name than its directory has, for example in letter case.
+- It is in doubt when a symlink points to a directory in `cache/uv` by a path that names `cache/uv` differently: through a second mount, or on Linux in another letter case when the file system ignores case. The chore does not see a symlink from a virtual environment to a file in an archive by such a path.
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.
 - The chore skips the night when prek holds `<root>/.lock`. prek 0.5.12 and newer hold it while any prek command runs. Older prek holds it while it clones a repository.
 - The chore follows a symlink at the root. A symlink in a hook venv that points into the archives counts as a reference, by the real path or by the path through the symlinked root.

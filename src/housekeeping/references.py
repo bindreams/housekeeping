@@ -152,7 +152,8 @@ class Archives:
         archive. So is a link that leads away, and one that reaches an archive through another
         link. A link to a directory outside the cache is no doubt, though it can lead back into
         the cache: a doubt would stop the cleaning for as long as the link is there. A dangling
-        link is no doubt, and neither is a link to a file elsewhere. A link that loops raises an
+        link is no doubt, and neither is a link to a file elsewhere, also when that is a file of an
+        archive by a name that only `_is_in` would recognise. A link that loops raises an
         OSError (ELOOP), so every archive stays until the link goes.
 
         What is below `top` is read by its real path, so a link to it is no doubt, also when `top`
@@ -173,8 +174,7 @@ class Archives:
                 return
             if (archive := self._archive_at(target)) is not None:
                 raise Doubt(f"{link} is a symlink that reaches {archive} through another symlink")
-            in_cache = target == self._real_root or self._real_root in target.parents
-            if in_cache and stat.S_ISDIR(mode):
+            if stat.S_ISDIR(mode) and _is_in(Path(real), self._real_root):
                 raise Doubt(f"{link} is a symlink to {target}, a directory of the cache")
 
         return check
@@ -286,6 +286,17 @@ def _exists(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True
+
+
+def _is_in(directory: Path, top: Path) -> bool:
+    """Whether the directory is `top` or below it. Both are real paths.
+
+    The file system says so, and not the spelling: a second mount gives `top` another path, and so
+    does another letter case on Linux. Raises OSError when a directory above cannot be looked at.
+    """
+    wanted = platform.lstat(top)
+    above = (directory, *directory.parents)
+    return any(os.path.samestat(platform.lstat(each), wanted) for each in above)
 
 
 def _resolve(path: str) -> str:

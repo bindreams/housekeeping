@@ -1151,6 +1151,18 @@ def test_a_link_from_an_environment_to_a_directory_of_the_cache_keeps_every_arch
     assert not orphan.exists()
 
 
+@pytest.mark.macos  # its file system ignores case
+def test_a_link_to_an_archive_in_another_case_keeps_the_archive(home, cache, tmp_path, now):
+    environment = make_environment(cache, tmp_path)
+    held = old_archive(cache, "a1", now)
+    link = environment / "lib" / "site-packages" / "foo"
+    link.symlink_to(f"{os.path.realpath(cache).upper()}/archive-v0/a1", target_is_directory=True)
+    assert link.samefile(held)
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0, result.stderr
+    assert held.exists()
+
+
 @pytest.mark.posix  # mode bits: on Windows, the handle that denies a read denies the delete too
 def test_an_unreadable_directory_keeps_the_archives_until_its_environment_goes(
     home, cache, tmp_path, now

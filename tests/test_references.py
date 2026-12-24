@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import answer_lookups, on_data_volume, set_times, unlistable
 
+from housekeeping import platform
 from housekeeping.errors import Errors
 from housekeeping.references import Archives, Doubt, is_environment, unless_in_doubt
 
@@ -489,6 +490,40 @@ def test_a_loop_of_links_is_an_os_error(uv, tmp_path):
     with pytest.raises(OSError) as raised:
         Archives(uv).outside(tmp_path / "hooks")(one)
     assert raised.value.errno == errno.ELOOP
+
+
+PLACES = ["", "archive-v0", "archive-v0/a1", "archive-v0/a1/inner", "wheels-v7/x"]
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_a_link_to_a_directory_of_the_cache_by_a_second_mount_is_a_doubt(
+    uv, tmp_path, monkeypatch, place
+):
+    """A test may not mount, so `second` only answers a lookup as the root does."""
+    second = tmp_path / "second"
+    (second / place).mkdir(parents=True)
+    path = link(tmp_path / "hooks" / "p", second / place)
+    check = Archives(uv).outside(tmp_path / "hooks")
+    check(path)
+    real, mount = platform.lstat, os.path.realpath(second)
+    monkeypatch.setattr(
+        platform, "lstat", lambda each: real(uv if os.fspath(each) == mount else each)
+    )
+    with pytest.raises(Doubt) as doubt:
+        check(path)
+    assert str(path) in str(doubt.value)
+
+
+@pytest.mark.macos
+@pytest.mark.parametrize("place", PLACES)
+def test_a_link_by_nofollow_is_a_doubt_only_if_it_leads_into_the_cache(uv, tmp_path, place):
+    """A second name that realpath keeps, for a real lookup. The kernel opens no link through it."""
+    check = Archives(uv).outside(tmp_path / "hooks")
+    check(link(tmp_path / "hooks" / "beside", f"/.nofollow{os.path.realpath(tmp_path)}"))
+    path = link(tmp_path / "hooks" / "p", f"/.nofollow{os.path.realpath(uv / place)}")
+    with pytest.raises(Doubt) as doubt:
+        check(path)
+    assert str(path) in str(doubt.value)
 
 
 # is_environment -----
