@@ -285,6 +285,23 @@ def test_default_root_on_linux(home, now):
     assert is_empty_dir(old)
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    old = make_dir(home / "AppData" / "Local" / "diffoci")
+    nights(home, now)
+    assert is_empty_dir(old)
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_default_root_on_windows_needs_local_app_data(monkeypatch, value):
+    """diffoci would use /var/cache/diffoci, on the drive of its working directory."""
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    with pytest.raises(ValueError, match="LocalAppData"):
+        load_chore(CHORE).default_root("win32")
+
+
 def test_default_root_of_a_user(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin", 501) == home / "Library" / "Caches" / "diffoci"
