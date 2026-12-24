@@ -13,7 +13,7 @@ else `<user cache>/bazelisk`. This is `getBazeliskHome` in bazelisk v1.29.0 (`co
 with `~` and `$VAR` expanded as it does (go-homedir v1.1.0 `Expand`, Go 1.25 `os.ExpandEnv`).
 `<user cache>` is Go's `os.UserCacheDir`: `~/Library/Caches` on macOS, and on Linux
 `$XDG_CACHE_HOME` (an error when relative), else `~/.cache`. On Windows it is `%LOCALAPPDATA%` (an
-error when empty).
+error when empty, and here also when relative).
 
 Bazelisk looks each variable up in the environment, then in the workspace `.bazeliskrc`, then in
 `~/.bazeliskrc` (`config/config.go`). The chore reads `~/.bazeliskrc` through `read_foreign` and

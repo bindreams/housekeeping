@@ -533,6 +533,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`.
   An unset variable gives an empty text, as in Bazelisk. On Windows, the leading `~` is `HOME` when that variable is set, else `%USERPROFILE%`.
   Without a variable, the root is `bazelisk` in the Go user cache directory: `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows, and on Linux `$XDG_CACHE_HOME`, else `~/.cache`.
   A relative `XDG_CACHE_HOME` on Linux and an empty `LOCALAPPDATA` on Windows are errors, as they are for Bazelisk.
+  A relative `LOCALAPPDATA` is an error too: Bazelisk takes it from its working directory, which the chore cannot know.
 - Bazelisk looks up each variable in the environment first, then in the `.bazeliskrc` of the workspace, then in `~/.bazeliskrc`.
   The chore reads `~/.bazeliskrc` and parses it as Bazelisk does: it skips a line that starts with `#`, and splits the other lines at the first `=`.
   It removes the spaces around the key and the value. A later line wins, and an empty value counts as not set.
@@ -549,7 +550,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`.
 - The chore finds the root as diffoci 0.1.8 does: `$DIFFOCI_LOCAL_CACHE`, else `diffoci` in the Go user cache directory for a user, and `/var/cache/diffoci` for root.
   diffoci takes `DIFFOCI_LOCAL_CACHE` as it is. An empty or relative value is an error.
   On Linux, a relative `XDG_CACHE_HOME` makes the user cache directory fail. diffoci then uses `/var/cache/diffoci`, and so does the chore.
-  On Windows, the root is `%LOCALAPPDATA%\diffoci`, and an empty `LOCALAPPDATA` is an error.
+  On Windows, the root is `%LOCALAPPDATA%\diffoci`, and an empty or relative `LOCALAPPDATA` is an error.
 - The chore follows a symlink at the root. The entries of the directory that the symlink names are the unit. The symlink and the directory stay, so diffoci can make its files again.
 - When the chore cannot read an entry of the root, it reports an error and logs a warning. It deletes nothing that night, because a store without one entry is not whole.
 

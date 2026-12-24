@@ -18,8 +18,8 @@ Config key: `root`. Default: `$DIFFOCI_LOCAL_CACHE`, else `<user cache>/diffoci`
 as it is, empty or not. `<user cache>` is Go's `os.UserCacheDir`: `~/Library/Caches` on macOS,
 and on Linux `$XDG_CACHE_HOME`, else `~/.cache`. When `os.UserCacheDir` fails, which a relative
 `XDG_CACHE_HOME` on Linux causes, diffoci uses `/var/cache/diffoci`, and so does the chore. On
-Windows it is `%LOCALAPPDATA%`. When that is empty, `/var/cache/diffoci` would depend on the working
-directory of diffoci, so that is an error here.
+Windows it is `%LOCALAPPDATA%`. A relative value, and `/var/cache/diffoci` for an empty one,
+would depend on the working directory of diffoci, so both are errors here.
 """
 
 import os

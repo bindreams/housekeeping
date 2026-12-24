@@ -586,7 +586,7 @@ def stamp(path, at):
     set_times(path, (at, at))
 
 
-def run_chore(name, home, config=None, env=None):
+def run_chore(name, home, config=None, env=None, cwd=None):
     """Run chores/<name>.py with a fake HOME, an optional config.yaml and only the given variables."""
     home = Path(home)
     if config is not None:
@@ -598,6 +598,7 @@ def run_chore(name, home, config=None, env=None):
     return subprocess.run(
         [sys.executable, str(CHORES / f"{name}.py")],
         env=child_env,
+        cwd=cwd,
         check=False,
         capture_output=True,
         text=True,
