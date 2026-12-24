@@ -2017,10 +2017,9 @@ def test_an_unknown_in_use_check_keeps_an_idle_empty_group_dir(
 
 @pytest.mark.windows
 def test_an_empty_group_dir_that_a_process_holds_is_kept_as_in_use(
-    cache, now, empty_group, uvchore, monkeypatch, capsys
+    home, cache, tmp_path, now, empty_group, uvchore, monkeypatch, capsys
 ):
-    clean_with(uvchore, monkeypatch, cache, now, frozenset)
-    capsys.readouterr()
+    assert chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path).returncode == 0
     with platform.open_dir(empty_group, grantable=False):
         ctx = clean_with(uvchore, monkeypatch, cache, now + 3 * DAY, frozenset)
     assert empty_group.exists() and ctx.errors == [] and ctx.deleted == 0
