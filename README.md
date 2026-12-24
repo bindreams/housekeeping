@@ -482,8 +482,10 @@ The release commit and D differ only in the pin lines.
 ### rustup
 
 - The chore removes an idle directory from `<root>/toolchains`. A toolchain goes after 2 days without use.
-  First it deletes the file with the same name in `update-hashes`. A missing file is no error.
-  Then it moves the toolchain to a trash directory. rustup installs the toolchain again when you need it.
+  First it moves the hash file, which has the same name in `update-hashes`, to a trash directory, and then the toolchain. rustup installs the toolchain again when you need it.
+  When the toolchain cannot move, for example because a program on Windows has a file in it open, the hash file goes back.
+  When the hash file cannot go back, the chore logs that, and rustup downloads its manifest again. The toolchain still works.
+- A toolchain without a hash file is no error. A hash file that is not a regular file is an error, and the chore keeps the toolchain.
 - The chore removes a toolchain only when rustup installed it. Three things show this:
   - The name is a dist name: `<channel>[-YYYY-MM-DD]-<target>`.
     The channel is `stable`, `beta`, `nightly`, or a version `X.Y[.Z]` with an optional `-beta[.N]`. The target is not empty.
@@ -502,8 +504,7 @@ The release commit and D differ only in the pin lines.
   The chore runs `rustup` only when `toolchains` has an entry that it can remove.
   When rustup reports no default toolchain, no toolchain is kept for that reason.
   When `rustup default` fails in another way, or names a toolchain without a directory, the chore deletes nothing and reports an error.
-- When no trash directory is on the file system of the toolchain, the chore keeps the toolchain. After a failed delete in place, rustup would list the renamed directory as a toolchain.
-  The chore has already deleted its hash file. rustup handles a toolchain without a hash file.
+- When no trash directory is on the file system of the toolchain, the chore keeps the toolchain and its hash file. After a failed delete in place, rustup would list the renamed directory as a toolchain.
 - The chore follows a symlink at `root`. It skips a symlink at `toolchains` or `update-hashes`, and logs a warning.
   With a symlinked `update-hashes`, it keeps every toolchain.
 - The scheduler does not read the shell profile. Set `root` when only the profile sets `RUSTUP_HOME`.

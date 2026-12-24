@@ -19,19 +19,20 @@ symlink (`rustup toolchain link` makes one) and everything else. A custom toolch
 the `esp` of espup, cannot be installed again by rustup.
 """
 
+import errno
 import os
 import re
 import stat
 import tomllib
-from contextlib import suppress
 from pathlib import Path
 
 from housekeeping import TRACKED, log, trash
 from housekeeping.config import Config
 from housekeeping.files import read_foreign
+from housekeeping.platform import InUse, lstat
 from housekeeping.reap import Context, finish, reap
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
-from housekeeping.units import Guard, Unit, children, resolve_root
+from housekeeping.units import Group, Guard, Unit, children, resolve_root
 
 # The name pattern of rustup: `ParsedToolchainDesc` in src/dist/mod.rs at tag 1.29.1 of
 # https://github.com/rust-lang/rustup. The chore does not parse the target with rustup's lists,
@@ -174,18 +175,46 @@ def default_toolchain(exe: Path, root: Path, toolchains: Path) -> str | None:
 
 
 def remove_toolchain(config: Config, root: Path, unit: Path) -> bool | str:
-    """Remove the update hash, then the toolchain.
+    """Remove the update hash and the toolchain. Both go or both stay.
 
-    The order matters: a toolchain without its hash is whole, and rustup handles it. A hash
-    without its toolchain would make rustup think that the toolchain is up to date. Without a
-    trash directory on the file system of the toolchain, the toolchain stays: a delete in place
-    that fails leaves a sibling in `toolchains`, which rustup lists as a toolchain until the
-    next purge.
+    The hash goes first: a toolchain without its hash is whole, and rustup handles it. A hash
+    without its toolchain would make rustup think that the toolchain is up to date. When the
+    toolchain cannot move and the hash cannot go back, the hash is lost and the toolchain stays.
+    That is InUse if a use refused the move, else an OSError.
+
+    Without a trash directory on their file system both stay: a delete in place that fails leaves
+    a sibling in `toolchains`, which rustup lists as a toolchain until the next purge.
     """
-    with suppress(FileNotFoundError):
-        os.unlink(root / "update-hashes" / unit.name)
-    if trash.remove(unit, config, in_place=False).kept:
+    hash_file = root / "update-hashes" / unit.name
+    paths = (hash_file, unit) if has_hash(hash_file) else (unit,)
+    toolchain = len(paths) - 1
+    try:
+        outcome = trash.remove(Group(paths), config, in_place=False)
+    except trash.Leftover as error:
+        if toolchain in error.removed:
+            raise
+        message = f"only the update hash of {unit} was removed: "
+        message += "; ".join(map(str, (error, *error.others)))
+        for each in error.others:
+            if isinstance(each, InUse):
+                log.warning(message)
+                raise each from error
+        raise OSError(message) from error
+    if outcome.kept:
         return "no trash dir on its file system"
+    if toolchain not in outcome.removed:
+        raise trash.Vanished(errno.ENOENT, os.strerror(errno.ENOENT), str(unit))
+    return True
+
+
+def has_hash(path: Path) -> bool:
+    """False for a missing file. Anything but a regular file is an error: rustup made no such hash."""
+    try:
+        mode = lstat(path).st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
     return True
 
 

@@ -20,11 +20,14 @@ from conftest import (
     stamp,
 )
 from hookfixtures import put, snapshot, without
+from test_trash import refuse
 
 from housekeeping import config as housekeeping_config
+from housekeeping import platform
 from housekeeping.errors import Errors
+from housekeeping.platform import InUse
 from housekeeping.state import VERSION
-from housekeeping.trash import RemoveOutcome
+from housekeeping.trash import Vanished
 from housekeeping.units import Guard
 
 DAY = 86400
@@ -441,18 +444,75 @@ def load_chore():
     return module
 
 
-def test_rustup_hash_removed_before_toolchain(root, monkeypatch):
+def test_rustup_hash_moves_before_the_toolchain(root, monkeypatch):
+    """A crash between the two must not leave a hash without its toolchain."""
     unit = toolchain(root, OLD)
-    chore_module = load_chore()
-    seen = []
+    moved, real = [], platform.move
+    monkeypatch.setattr(platform, "move", lambda src, dst: (moved.append(src), real(src, dst)))
+    assert load_chore().remove_toolchain(housekeeping_config.load(), root, unit) is True
+    assert moved == [root / "update-hashes" / OLD, unit]
+    assert names(root) == [] and hashes(root) == []
 
-    def spy(path, config, *, in_place=True):
-        seen.append((path, (root / "update-hashes" / OLD).exists(), in_place))
-        return RemoveOutcome((0,), kept=False)
 
-    monkeypatch.setattr(chore_module.trash, "remove", spy)
-    assert chore_module.remove_toolchain(housekeeping_config.load(), root, unit) is True
-    assert seen == [(unit, False, False)]  # the hash is gone first, and no delete in place
+REFUSALS = [PermissionError(errno.EACCES, "denied"), InUse(errno.EBUSY, "in use")]
+
+
+@pytest.mark.parametrize("error", REFUSALS, ids=["denied", "in use"])
+def test_rustup_toolchain_that_cannot_move_keeps_its_hash(root, monkeypatch, error):
+    unit = toolchain(root, OLD)
+    (root / "update-hashes" / OLD).write_text("the hash")
+    refuse(monkeypatch, unit, error)
+    with pytest.raises(type(error)):
+        load_chore().remove_toolchain(housekeeping_config.load(), root, unit)
+    assert (unit / "bin" / "rustc").exists()
+    assert (root / "update-hashes" / OLD).read_text() == "the hash"
+
+
+@pytest.mark.windows
+def test_rustup_open_data_file_keeps_the_toolchain_and_its_hash(home, tmp_path, root, now):
+    unit = toolchain(root, OLD)
+    with open(unit / "bin" / "rustc"):
+        result = nights(home, now, without_default(tmp_path).path, root)
+    assert result.returncode == 0, result.stderr
+    assert f"kept {unit}: in use" in result.stderr
+    assert names(root) == [OLD] and hashes(root) == [OLD]
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [(REFUSALS[0], 1), (REFUSALS[1], 0), (OSError(errno.EXDEV, "cross-device"), 1)],
+    ids=["denied", "in use", "no trash dir"],
+)
+def test_rustup_toolchain_that_stays_without_its_hash_is_not_logged_as_deleted(
+    home, tmp_path, root, now, monkeypatch, capsys, error, code
+):
+    """rustup wrote the hash again meanwhile, so the old one cannot go back."""
+    unit = toolchain(root, OLD)
+    hash_file = root / "update-hashes" / OLD
+    first = chore(home, now, without_default(tmp_path).path, root)  # also writes the config
+    assert first.returncode == 0, first.stderr
+    refuse(monkeypatch, unit, error, before=lambda: hash_file.write_text("new"))
+    monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * DAY))
+    with pytest.raises(SystemExit) as stop:
+        load_chore().main()
+    log = capsys.readouterr().err
+    assert stop.value.code == code, log
+    assert (unit / "bin" / "rustc").exists() and hash_file.read_text() == "new"
+    assert "deleted" not in log and "in 0 units" in log
+    assert f"{hash_file} cannot move back" in log
+    if isinstance(error, InUse):
+        assert f"kept {unit}: in use" in log
+    elif error.errno != errno.EXDEV:
+        assert "denied" in log
+
+
+def test_rustup_toolchain_that_vanishes_is_not_a_deleted_one(root, monkeypatch):
+    unit = toolchain(root, OLD)
+    gone = FileNotFoundError(errno.ENOENT, "gone", str(unit))
+    refuse(monkeypatch, unit, gone, before=lambda: shutil.rmtree(unit))
+    with pytest.raises(Vanished):
+        load_chore().remove_toolchain(housekeeping_config.load(), root, unit)
 
 
 def test_rustup_missing_hash_is_no_error(root):
@@ -461,25 +521,28 @@ def test_rustup_missing_hash_is_no_error(root):
     assert chore_module.remove_toolchain(housekeeping_config.load(), root, unit) is True
 
 
-def test_rustup_no_trash_dir_keeps_the_toolchain_whole_without_its_hash(root):
+def test_rustup_no_trash_dir_keeps_the_toolchain_and_its_hash(root):
     unit = toolchain(root, OLD)
     chore_module = load_chore()
     config = replace(housekeeping_config.load(), trash_dirs=())
     result = chore_module.remove_toolchain(config, root, unit)
     assert isinstance(result, str) and result
     assert (unit / "bin" / "rustc").exists()
-    assert hashes(root) == []
+    assert hashes(root) == [OLD]
 
 
-def test_rustup_failed_hash_unlink_keeps_the_toolchain(root, monkeypatch):
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_rustup_hash_that_is_no_regular_file_keeps_the_toolchain(root, tmp_path, kind):
     unit = toolchain(root, OLD, hash=False)
-    (root / "update-hashes" / OLD).mkdir(parents=True)  # unlink fails on a directory
-    chore_module = load_chore()
-    called = []
-    monkeypatch.setattr(chore_module.trash, "remove", lambda *args, **kw: called.append(1))
-    with pytest.raises(OSError):
-        chore_module.remove_toolchain(housekeeping_config.load(), root, unit)
-    assert called == [] and unit.exists()
+    hash_file = root / "update-hashes" / OLD
+    hash_file.parent.mkdir()
+    if kind == "directory":
+        hash_file.mkdir()
+    else:
+        hash_file.symlink_to(put(tmp_path, "elsewhere"))
+    with pytest.raises(OSError, match="not a regular file"):
+        load_chore().remove_toolchain(housekeeping_config.load(), root, unit)
+    assert unit.exists() and os.path.lexists(hash_file)
 
 
 # Dry run and the real rustup -----
