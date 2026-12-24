@@ -274,6 +274,8 @@ housekeeping run [--dry-run] [--chore NAME]
   The scheduler does not read your shell profile, so put the variable into the scheduler file.
   A value that is not a number above zero gives a warning, and the runner uses 7200 seconds.
 - When a chore reaches the limit, the runner kills the chore and its child processes. The log says `timed out`. The runner then starts the next chore.
+- On macOS and Linux, the runner cannot kill a child process that runs as another user, for example through `sudo`, or one that started a session or a process group of its own.
+  On macOS, the runner waits up to 60 seconds for the killed processes to end. When some have not ended by then, the log has an error with their PIDs.
 - On Windows, a process that a chore leaves running ends when the chore ends. When the runner ends for any reason, its chore and the child processes of the chore end too.
   The runner does not wait for the end of a child process that denies it access. When such a process still runs at the kill, the log has a warning with its name and its PID.
 
