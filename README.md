@@ -80,18 +80,18 @@ The idle rule deletes units from the third or fourth night, because of the first
 - When a chore cannot finish the in-use check, the run exits 1.
 - On macOS, the in-use check uses `lsof`. On Linux, the check reads `/proc`.
 - On Windows, the in-use check has three parts. It reads the working directory and the command line of each of your processes. It asks Windows for each program file and DLL in a unit whether a process has it loaded, except on a network drive. Windows refuses to move a unit while a process has a file or a directory in it open, and the chore then keeps the unit.
-- On Windows, a chore looks for open and loaded files of a unit only when the unit is due. When the program ends before that, the chore does not know how long it used the unit. So a chore can delete a unit up to 2 days too early, even shortly after the program ended. A working directory, or a full path on a command line, is seen every night.
+- On Windows, a chore looks for open and loaded files of a unit only when the unit is due. When the program ends before that, the chore misses each use that changed neither an access time nor a modification time in the unit. So a chore can delete a unit up to 2 days too early, even shortly after the program ended. In every run, the in-use check looks for a working directory in the unit, and for an argument that is, as a whole, a full path in it.
 - On Windows, a dry run does not try the move. So it can list a unit with an open file as `would delete`.
 - On Windows, a chore keeps a unit on a local disk while a program runs from a hard link of one of its files in another place. For example, uv links the files of its cache into environments.
 - On a local disk on Windows, a chore can delete a unit with a data file that a program mapped into memory and then closed. A program file or a DLL that is mapped this way keeps its unit. On NTFS, the program still sees the right contents after the delete. On exFAT and FAT32, the unit leaves its place, and the first purge after the end of the program frees its space.
-- Windows does not keep a batch file (`.bat`, `.cmd`) open while it runs. The in-use check sees a running batch file only when its full path is on a command line, or when a program works in a directory of the same unit. Otherwise a chore can delete the unit, and the batch file then stops with an error.
+- Windows does not keep a batch file (`.bat`, `.cmd`) open while it runs. The in-use check sees a running batch file only when its full path is an argument of its own, or when a program works in a directory of the same unit. Otherwise a chore can delete the unit, and the batch file then stops with an error.
 - When `lsof` fails, the in-use check cannot finish.
-- When Windows cannot say whether a process has a file of a unit loaded, or what the real path of the unit is, the chore keeps this unit and reports an error.
+- When Windows cannot say whether a process has a file of a unit loaded, or what the real path of the unit is, the chore keeps this unit and reports an error. When another process is deleting an entry of the unit, or has it open and does not share it, there is no error: the log says `kept <unit>: in use`.
 - On macOS, `lsof` cuts the name of a file that is deeper than 1024 bytes. For a name of 768 bytes or more, the in-use check compares the device and the inode of the file with those of the path. When they differ, or when `lsof` gives no device or inode, the in-use check cannot finish.
 - On Linux, the kernel cannot give a path of 4096 bytes or more. When an open file, a working directory or a program has such a path, the in-use check cannot finish.
 - A process can deny access to its open files. On Linux, a process that is not dumpable does this, for example `ssh-agent`. On macOS, `lsof` does not list a process that runs with the rights of root, for example `login`. On Windows, a process can deny access to its working directory and its command line.
 - The in-use check looks at each of your processes. On macOS and Linux, a process is yours when its real, effective or saved user is you. When a process denies access to its user, the check cannot know whose process it is. The check treats this process like a process that denies access to its open files.
-- When a process denies access, the in-use check does not see its working directory. On macOS and Linux, the check also does not see the files that the process has open or loaded. On macOS and Windows, it also does not see the command line. On macOS and Linux, a chore can delete a unit that only this process holds open. On Windows, what this process holds open still keeps its unit. On macOS and Windows, a chore can delete a unit that only the command line of this process names.
+- When a process denies access on macOS or Linux, the in-use check does not see its working directory and the files that it has open or loaded. On macOS, the check also does not see the command line. On Windows, it may not see the working directory or the command line. On macOS and Linux, a chore can delete a unit that only this process holds open. On Windows, what this process holds open still keeps its unit. On macOS and Windows, a chore can delete a unit that only the command line of this process names.
 - In each in-use check, the log has one line for each process of yours that denies access, with its PID and its name. All processes that deny access to their user share one line. This line has their number and their names.
 - When the log rotation fails, the runner reports an error. The run exits 1.
 - After a failed log rotation, the run continues and appends to the log.
@@ -111,7 +111,7 @@ The idle rule deletes units from the third or fourth night, because of the first
 - On Windows, a chore skips the idle rule on a network drive, because it cannot know whether the server records reads.
 - On Windows, a program that only names a unit on a network drive as an argument protects it only in the spelling on the disk of the server, with the same server name as in the path of the cache. A drive letter of another logon session, or one that `subst` made, does not protect the unit. A dry run can list such a unit as `would delete`.
 - uv and prek point to their archives with symlinks. On Windows, a cache on a network drive keeps all archives while a symlink in a directory for these symlinks leads to a local disk, to another share or to a missing drive letter. A cache on a local disk keeps them while such a symlink leads to a share or to a missing drive letter. The log has a warning that names the symlink.
-- On a network drive on Windows, a chore must clear the read-only attribute of a file to delete it, and sets it back at once. The same holds for every drive on Windows before version 1809, which is untested.
+- On a network drive on Windows, a chore must clear the read-only attribute of a file to delete it, and sets it back at once. The same holds for every drive on Windows before build 17763 (version 1809), which is untested.
   All hard links of a file share this attribute. When the run is interrupted in between, for example by a power cut, a kill, a lost connection or the time limit of the chore, a hard link outside the deleted unit can stay writable. Its content does not change.
   After a power cut, a kill or the time limit, nothing names the file. If you keep read-only hard links to files in such a cache, check them after an interrupted run and set the attribute again:
 
@@ -275,12 +275,14 @@ housekeeping run [--dry-run] [--chore NAME]
   Set `HOUSEKEEPING_CHORE_TIMEOUT` to a number of seconds above zero to change the limit.
   The scheduler does not read your shell profile, so put the variable into the scheduler file.
   A value that is not a number above zero gives a warning, and the runner uses 7200 seconds.
-- When a chore reaches the limit, the runner kills the chore and its child processes. The log says `timed out`. The runner then starts the next chore.
+- When a chore reaches the limit, the runner kills the chore and its child processes. The log says `timed out`. The runner starts the next chore when the killed chore has ended.
+  If the chore cannot end, for example because a dead network drive holds it, the runner waits without a limit and keeps the run lock, so nothing is cleaned until that process ends.
   When the system refuses the kill, the chore may still run. The log then has an error that says so, and the runner starts the next chore.
 - On macOS and Linux, the runner cannot kill a child process that runs as another user, for example through `sudo`, one that started a session or a process group of its own, or what such a process starts.
   On macOS, the runner waits up to 60 seconds for the killed child processes to end. When some have not ended by then, the log has an error with their PIDs. A child process that is still exiting can count as ended, and hold its files for a moment longer.
+  On Linux, the runner does not wait for the killed child processes, so one can still hold its files when the next chore starts.
 - On Windows, a process that a chore leaves running ends when the chore ends. When the runner ends for any reason, its chore and the child processes of the chore end too.
-  The runner does not wait for the end of a child process that denies it access. When such a process still runs at the kill, the log has a warning with its name and its PID.
+  Before the next chore, the runner waits for the end of these child processes without a limit, but not for one that denies it access. When such a process still runs at the kill, the log has a warning with its name and its PID.
 
 ### Exit codes
 
