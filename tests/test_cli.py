@@ -617,7 +617,8 @@ def test_a_killed_runner_leaves_no_chore_behind(env, waiting):
 def installed(tmp_path_factory):
     """housekeeping.exe as uv installs it: a launcher that starts Python.
 
-    The packages that it needs are those of this environment, so the install needs no network.
+    The packages that it needs are those of this environment. The install needs the network only
+    when this uv is too new or too old for the build backend in pyproject.toml.
     """
     directory = tmp_path_factory.mktemp("installed")
     uv, venv, project = shutil.which("uv"), directory / "venv", Path(__file__).parent.parent
@@ -625,7 +626,7 @@ def installed(tmp_path_factory):
     env = os.environ | {"UV_CACHE_DIR": str(directory / "uv")}
     for command in (
         [uv, "venv", "--offline", "--python", sys.executable, venv],
-        [uv, "pip", "install", "--offline", "--no-deps", "--python", python, project],
+        [uv, "pip", "install", "--no-deps", "--python", python, project],
     ):
         subprocess.run(command, check=True, env=env)
     others = sysconfig.get_path("purelib")
