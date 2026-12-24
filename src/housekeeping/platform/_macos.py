@@ -37,8 +37,8 @@ from housekeeping.platform._posix import (
     leads_away,
     lstat,
     mount_points,
-    move,
-    move_back,
+    move_back_with,
+    move_with,
     processes_of_user,
     raise_file_limit,
     readlink,
@@ -134,8 +134,28 @@ def sync_file(fd: int) -> None:
         os.fsync(fd)
 
 
+# An SDK without O_SEARCH leaves O_RDONLY, which also needs read permission.
+_OPEN_TOP = getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC
+
+
+def _open_top(path: Path) -> int:
+    return os.open(path, _OPEN_TOP)
+
+
+def _chmod_fd(fd: int, mode: int) -> None:
+    os.fchmod(fd, mode)
+
+
+def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -> None:
+    if not stat.S_ISLNK(os.lstat(path, dir_fd=dir_fd).st_mode):
+        os.chmod(path, mode, dir_fd=dir_fd, follow_symlinks=False)
+
+
 class MacDir(FdDir):
     _sync_file = staticmethod(sync_file)
+    _open_top = staticmethod(_open_top)
+    _chmod_fd = staticmethod(_chmod_fd)
+    _chmod_nofollow = staticmethod(_chmod_nofollow)
 
     def rearm_atime(self, name: str, info: os.stat_result) -> bool:
         return _rearm(info, lambda atime_ns: set_atime(name, atime_ns, dir_fd=self.fd))
@@ -163,6 +183,14 @@ def _rearm(info: os.stat_result, set_to: Callable[[int], None]) -> bool:
 
 def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> MacDir | None:
     return MacDir.at(path, grantable=grantable, seen=seen)
+
+
+def move(src: Path, dst: Path) -> None:
+    move_with(src, dst, _chmod_nofollow)
+
+
+def move_back(src: Path, dst: Path) -> None:
+    move_back_with(src, dst, _chmod_nofollow)
 
 
 def atime_tracked(path: Path) -> bool:

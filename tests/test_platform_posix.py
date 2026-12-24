@@ -11,7 +11,7 @@ import pytest
 from conftest import spy_on_sync
 
 from housekeeping import platform
-from housekeeping.platform import _linux, _macos, _posix
+from housekeeping.platform import _linux, _macos
 
 pytestmark = pytest.mark.posix
 
@@ -31,8 +31,6 @@ def chmod_calls(monkeypatch) -> list[object]:
 
     monkeypatch.setattr(os, "chmod", spy_chmod)
     monkeypatch.setattr(os, "fchmod", spy_fchmod)
-    monkeypatch.setattr(os, "supports_follow_symlinks", {*os.supports_follow_symlinks, spy_chmod})
-    monkeypatch.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, spy_chmod})
     return calls
 
 
@@ -200,9 +198,9 @@ def test_scandir_entries_report_links_without_following(links):
 
 def test_unlink_grants_grantable_parent_once(locked, monkeypatch):
     grants = []
-    real = _posix._fgrant
-    monkeypatch.setattr(_posix, "_fgrant", lambda fd: grants.append(fd) or real(fd))
     with platform.open_dir(locked, grantable=True) as parent:
+        real = parent._grant_self
+        monkeypatch.setattr(parent, "_grant_self", lambda: grants.append(1) or real())
         parent.unlink("f")
         parent.rmdir("sub")
     assert len(grants) == 1
@@ -230,43 +228,33 @@ def test_grant_by_name_reaches_an_entry_of_a_non_grantable_dir(tmp_path):
 
 
 def test_failed_grant_never_reads_as_a_vanished_entry(locked, monkeypatch):
-    def vanished(fd):
+    def vanished(fd, mode):
         raise FileNotFoundError(errno.ENOENT, "no such file", f"/proc/self/fd/{fd}")
 
-    monkeypatch.setattr(_posix, "_fgrant", vanished)
     with platform.open_dir(locked, grantable=True) as parent, pytest.raises(OSError) as raised:
+        monkeypatch.setattr(parent, "_chmod_fd", vanished)
         parent.unlink("f")
     assert not isinstance(raised.value, FileNotFoundError)
     assert raised.value.errno == errno.ENOENT
 
 
-def test_chmod_by_name_without_lchmod_skips_symlinks_and_fails_closed(tmp_path, monkeypatch):
+def test_grant_by_name_skips_a_symlink(tmp_path):
     target = tmp_path / "target"
     target.mkdir(mode=0o500)
     (tmp_path / "link").symlink_to(target)
-    (tmp_path / "locked").mkdir()
-    (tmp_path / "locked").chmod(0o000)
-    monkeypatch.setattr(os, "supports_follow_symlinks", set())
-    monkeypatch.delattr(os, "O_PATH", raising=False)
-    fd = os.open(tmp_path, os.O_RDONLY)
-    try:
-        _posix._grant_by_name(fd, "link")
-        with pytest.raises(PermissionError):
-            _posix._grant_by_name(fd, "locked")
-        assert stat.S_IMODE(target.stat().st_mode) == 0o500
-        assert stat.S_IMODE((tmp_path / "locked").stat().st_mode) == 0o000
-    finally:
-        os.close(fd)
-        (tmp_path / "locked").chmod(0o700)
-        target.chmod(0o700)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        parent.grant("link")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o500
 
 
-def test_chmod_by_path_without_lchmod_skips_a_symlink(tmp_path, monkeypatch):
+def test_chmod_never_follows_a_symlink(tmp_path):
+    """The caller saw a directory, and now a link has its name."""
     target = tmp_path / "target"
     target.mkdir(mode=0o500)
     (tmp_path / "link").symlink_to(target)
-    monkeypatch.setattr(os, "supports_follow_symlinks", set())
-    _posix._chmod_nofollow(tmp_path / "link", 0o777)
+    with platform.open_dir(tmp_path, grantable=False) as parent:
+        parent._chmod_nofollow("link", 0o777, dir_fd=parent.fd)
+        parent._chmod_nofollow(tmp_path / "link", 0o777)
     assert stat.S_IMODE(target.stat().st_mode) == 0o500
 
 
@@ -310,9 +298,6 @@ def test_a_mode_that_cannot_be_restored_is_a_warning(
     def rename(src, dst):
         raise PermissionError(errno.EACCES, "no rename")
 
-    if real in os.supports_follow_symlinks:
-        monkeypatch.setattr(os, "supports_follow_symlinks", {chmod})
-        monkeypatch.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, chmod})
     monkeypatch.setattr(os, "chmod", chmod)
     if renamed:
         platform.move(locked, moved)

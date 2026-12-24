@@ -24,15 +24,7 @@ from housekeeping.platform._common import (
     ends_within,
 )
 
-_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
-# The trash walk enters through the parent of its top, only a dir_fd. O_SEARCH and O_PATH
-# need search permission only. The fallback O_RDONLY (macOS) also needs read permission.
-_OPEN_ROOT = (
-    (getattr(os, "O_SEARCH", None) or getattr(os, "O_PATH", None) or os.O_RDONLY)
-    | os.O_DIRECTORY
-    | _CLOEXEC
-)
+_OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # A FIFO or a device must not block the open or become the controlling terminal.
 READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
 _BUSY = (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
@@ -117,10 +109,16 @@ def writable(directory: Path) -> bool:
 class FdDir:
     """A directory held by an fd. Entries are addressed relative to it and never followed.
 
-    Each platform's subclass adds rearm_atime, and its sync_file as _sync_file.
+    Each platform's subclass adds rearm_atime, its sync_file as _sync_file, and:
+    _open_top(path): open a directory with search permission only. Links are followed.
+    _chmod_fd(fd, mode): chmod an open directory, also one from _open_top.
+    _chmod_nofollow(path, mode, *, dir_fd=None): chmod the path itself. Never touches a symlink.
     """
 
     _sync_file: Callable[[int], None]
+    _open_top: Callable[[Path], int]
+    _chmod_fd: Callable[[int, int], None]
+    _chmod_nofollow: Callable[..., None]
 
     def __init__(self, fd: int, path: Path, *, grantable: bool) -> None:
         self.fd = fd
@@ -135,7 +133,7 @@ class FdDir:
         the directory that `seen` describes.
         """
         if seen is None:
-            return cls(os.open(path, _OPEN_ROOT), Path(path), grantable=grantable)
+            return cls(cls._open_top(path), Path(path), grantable=grantable)
         return cls._verified(path, seen, Path(path), dir_fd=None, grantable=grantable)
 
     def stat(self) -> os.stat_result:
@@ -188,9 +186,9 @@ class FdDir:
 
     def grant(self, name: str | None = None) -> None:
         if name is not None:
-            _grant_by_name(self.fd, name)
+            self._grant_by_name(name)
         elif self.grantable:
-            _fgrant(self.fd)
+            self._grant_self()
 
     def sync(self) -> None:
         fd = os.open(".", _OPEN_DIR, dir_fd=self.fd)  # fsync refuses the O_PATH fd of `at`
@@ -216,55 +214,27 @@ class FdDir:
             if not self.grantable:
                 raise
         try:
-            _fgrant(self.fd)
+            self._grant_self()
         except OSError as error:  # the directory is open, so ENOENT is the fix failing
             raise GrantFailed(error.errno, error.strerror, error.filename) from error
         return op()
 
+    def _grant_self(self) -> None:
+        self._chmod_fd(self.fd, stat.S_IMODE(self.stat().st_mode) | stat.S_IRWXU)
 
-def _fgrant(fd: int) -> None:
-    """Add S_IRWXU to an open directory."""
-    mode = stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_IRWXU
-    try:
-        os.fchmod(fd, mode)
-    except OSError as error:
-        if error.errno != errno.EBADF or not hasattr(os, "O_PATH"):
-            raise
-        os.chmod(f"/proc/self/fd/{fd}", mode)  # an O_PATH fd cannot take fchmod
-
-
-def _grant_by_name(parent: int, name: str) -> None:
-    """Add S_IRWXU to a directory that cannot be opened."""
-    info = os.lstat(name, dir_fd=parent)
-    if not stat.S_ISLNK(info.st_mode):
-        _chmod_nofollow(name, stat.S_IMODE(info.st_mode) | stat.S_IRWXU, dir_fd=parent)
-
-
-def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -> None:
-    """Chmod the path itself. Never touch a symlink, and fail closed if that is not possible."""
-    if stat.S_ISLNK(os.lstat(path, dir_fd=dir_fd).st_mode):
-        return
-    if os.chmod in os.supports_follow_symlinks and (
-        dir_fd is None or os.chmod in os.supports_dir_fd
-    ):
-        os.chmod(path, mode, dir_fd=dir_fd, follow_symlinks=False)
-    elif hasattr(os, "O_PATH"):
-        # Linux: chmod through the magic link of an O_PATH fd, which pins the inode.
-        pinned = os.open(path, os.O_PATH | os.O_NOFOLLOW | _CLOEXEC, dir_fd=dir_fd)
-        try:
-            if not stat.S_ISLNK(os.fstat(pinned).st_mode):
-                os.chmod(f"/proc/self/fd/{pinned}", mode)
-        finally:
-            os.close(pinned)
-    else:
-        raise PermissionError(errno.EPERM, "cannot change a mode without following a symlink")
+    def _grant_by_name(self, name: str) -> None:
+        """Add S_IRWXU to a directory that cannot be opened."""
+        info = self.lstat(name)
+        if not stat.S_ISLNK(info.st_mode):
+            self._chmod_nofollow(name, stat.S_IMODE(info.st_mode) | stat.S_IRWXU, dir_fd=self.fd)
 
 
 # Moves -----
 
 
-def move(src: Path, dst: Path) -> None:
-    """Rename to a free path. A refused rename is tried once more with u+rwx on the source.
+def move_with(src: Path, dst: Path, chmod: Callable[[Path, int], None]) -> None:
+    """Rename to a free path. A refused rename is tried once more with u+rwx on the source, which
+    `chmod`, the `_chmod_nofollow` of the platform, sets.
 
     The source has its own mode again afterwards, wherever it then is. Within one directory a
     rename needs no permission on the source, so its mode never changes.
@@ -276,33 +246,33 @@ def move(src: Path, dst: Path) -> None:
         if stat.S_ISLNK(before.st_mode) or src.parent == dst.parent:
             raise
     mode = stat.S_IMODE(before.st_mode)
-    _chmod_nofollow(src, mode | stat.S_IRWXU)
+    chmod(src, mode | stat.S_IRWXU)
     try:
         os.rename(src, dst)
     except BaseException:
-        _restore_mode(src, mode)
+        _restore_mode(src, mode, chmod)
         raise
-    _restore_mode(dst, mode)
+    _restore_mode(dst, mode, chmod)
 
 
-def _restore_mode(path: Path, mode: int) -> None:
+def _restore_mode(path: Path, mode: int, chmod: Callable[[Path, int], None]) -> None:
     """A failure is only logged, because it says nothing about the move."""
     try:
-        _chmod_nofollow(path, mode)
+        chmod(path, mode)
     except FileNotFoundError:  # another process moved or deleted it
         pass
     except OSError as error:
         log.warning(f"the mode of {path} cannot be set back to {mode:#o}: {error}")
 
 
-def move_back(src: Path, dst: Path) -> None:
-    """Return to dst what `move` took from it. Only an empty directory at dst is replaced.
+def move_back_with(src: Path, dst: Path, chmod: Callable[[Path, int], None]) -> None:
+    """Return to dst what `move_with` took from it. Only an empty directory at dst is replaced.
 
     A rename would replace a file or a link, so anything but a directory goes by a hard link.
     Where the link is refused, this raises and src stays: the member does not go back.
     """
     if stat.S_ISDIR(lstat(src).st_mode):
-        return move(src, dst)
+        return move_with(src, dst, chmod)
     os.link(src, dst, follow_symlinks=False)
     with suppress(OSError):  # it is back at dst; a purge deletes the spare name, or has claimed it
         os.unlink(src)

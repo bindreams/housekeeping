@@ -367,21 +367,21 @@ def test_symlink_never_chmodded(tmp_path, base, monkeypatch):
     chmodded = []
     real = os.chmod
 
-    def spy(path, mode, **kwargs):
-        chmodded.append(stat.S_ISLNK(os.lstat(path, dir_fd=kwargs.get("dir_fd")).st_mode))
-        return real(path, mode, **kwargs)
+    def spy(path, mode, *, dir_fd=None, follow_symlinks=True):
+        chmodded.append(os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+        return real(path, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
     def spy_fchmod(fd, mode, _real=os.fchmod):
-        chmodded.append(False)
+        chmodded.append(os.fstat(fd))
         return _real(fd, mode)
 
     monkeypatch.setattr(os, "chmod", spy)
     monkeypatch.setattr(os, "fchmod", spy_fchmod)
-    monkeypatch.setattr(os, "supports_follow_symlinks", {*os.supports_follow_symlinks, spy})
-    monkeypatch.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, spy})
     try:
         assert remove(unit, make_config(base)).removed == (0,)
-        assert len(chmodded) >= 2 and not any(chmodded)
+        kept = {outside.stat().st_ino, secret.stat().st_ino}
+        assert len(chmodded) >= 2
+        assert not any(stat.S_ISLNK(info.st_mode) or info.st_ino in kept for info in chmodded)
         assert stat.S_IMODE(outside.stat().st_mode) == 0o500
         assert stat.S_IMODE(secret.lstat().st_mode) == 0o000
         assert (outside / "inner" / "f").read_text() == "keep"
@@ -682,24 +682,8 @@ def test_symlink_unit_whose_rename_is_denied_never_chmods_the_target(tmp_path, b
 
 
 @pytest.mark.posix
-def test_unit_chmod_without_lchmod_fails_closed(tmp_path, base, monkeypatch):
-    unit = make_tree(tmp_path / "cache" / "unit")
-    unit.chmod(0o555)
-    monkeypatch.setattr(os, "supports_follow_symlinks", set())
-    monkeypatch.delattr(os, "O_PATH", raising=False)
-
-    def deny(src, dst):
-        raise PermissionError(errno.EACCES, "denied", str(src))
-
-    monkeypatch.setattr(os, "rename", deny)
-    with pytest.raises(PermissionError):
-        remove(unit, make_config(base))
-    assert stat.S_IMODE(unit.stat().st_mode) == 0o555
-
-
-@pytest.mark.posix
 @pytest.mark.parametrize("via", ["trash", "in place"])
-@pytest.mark.parametrize("grant", ["_grant_by_name", "_fgrant"])
+@pytest.mark.parametrize("grant", ["_grant_by_name", "_grant_self"])
 def test_a_failed_grant_is_a_failure_even_for_enoent(tmp_path, base, monkeypatch, via, grant):
     unit = make_tree(tmp_path / "cache" / "unit")
     (unit / "a" / "b" / "file").chmod(0o000)
@@ -709,7 +693,7 @@ def test_a_failed_grant_is_a_failure_even_for_enoent(tmp_path, base, monkeypatch
     def vanished(*args):
         raise FileNotFoundError(errno.ENOENT, "no such file", "/proc/self/fd/9")
 
-    monkeypatch.setattr(f"housekeeping.platform._posix.{grant}", vanished)
+    monkeypatch.setattr(f"housekeeping.platform._posix.FdDir.{grant}", vanished)
     config = make_config(base) if via == "trash" else make_config()
     with pytest.raises(Leftover) as raised:
         remove(unit, config)

@@ -2,6 +2,7 @@
 
 import errno
 import os
+import stat
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -31,8 +32,8 @@ from housekeeping.platform._posix import (
     leads_away,
     lstat,
     mount_points,
-    move,
-    move_back,
+    move_back_with,
+    move_with,
     processes_of_user,
     raise_file_limit,
     readlink,
@@ -77,8 +78,34 @@ def sync_file(fd: int) -> None:
     os.fsync(fd)
 
 
+def _open_top(path: Path) -> int:
+    return os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)  # it cannot list
+
+
+def _chmod_fd(fd: int, mode: int) -> None:
+    try:
+        os.fchmod(fd, mode)
+    except OSError as error:
+        if error.errno != errno.EBADF:
+            raise
+        os.chmod(f"/proc/self/fd/{fd}", mode)  # an O_PATH fd cannot take fchmod
+
+
+def _chmod_nofollow(path: str | Path, mode: int, *, dir_fd: int | None = None) -> None:
+    """Through the magic link of an O_PATH fd, which pins the inode."""
+    pinned = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISLNK(os.fstat(pinned).st_mode):
+            os.chmod(f"/proc/self/fd/{pinned}", mode)
+    finally:
+        os.close(pinned)
+
+
 class LinuxDir(FdDir):
     _sync_file = staticmethod(sync_file)
+    _open_top = staticmethod(_open_top)
+    _chmod_fd = staticmethod(_chmod_fd)
+    _chmod_nofollow = staticmethod(_chmod_nofollow)
 
     def rearm_atime(self, name: str, info: os.stat_result) -> bool:
         """Nothing to do: the kernel's relatime records the next read."""
@@ -92,6 +119,14 @@ def rearm_atime(path: Path, info: os.stat_result) -> bool:
 
 def open_dir(path: Path, *, grantable: bool, seen: os.stat_result | None = None) -> LinuxDir | None:
     return LinuxDir.at(path, grantable=grantable, seen=seen)
+
+
+def move(src: Path, dst: Path) -> None:
+    move_with(src, dst, _chmod_nofollow)
+
+
+def move_back(src: Path, dst: Path) -> None:
+    move_back_with(src, dst, _chmod_nofollow)
 
 
 def atime_tracked(path: Path) -> bool:
