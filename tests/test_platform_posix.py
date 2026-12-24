@@ -295,6 +295,39 @@ def test_move_keeps_the_mode_of_a_readonly_directory(locked, tmp_path):
     platform.move_back(moved, locked)  # the fixture restores the mode at this path
 
 
+@pytest.mark.parametrize("renamed", [True, False])
+def test_a_mode_that_cannot_be_restored_is_a_warning(
+    locked, tmp_path, monkeypatch, capsys, renamed
+):
+    (tmp_path / "other").mkdir()
+    moved, real = tmp_path / "other" / "moved", os.chmod
+
+    def chmod(path, mode, **kwargs):
+        if mode == 0o500:
+            raise PermissionError(errno.EPERM, "no restore")
+        return real(path, mode, **kwargs)
+
+    def rename(src, dst):
+        raise PermissionError(errno.EACCES, "no rename")
+
+    if real in os.supports_follow_symlinks:
+        monkeypatch.setattr(os, "supports_follow_symlinks", {chmod})
+        monkeypatch.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, chmod})
+    monkeypatch.setattr(os, "chmod", chmod)
+    if renamed:
+        platform.move(locked, moved)
+    else:
+        monkeypatch.setattr(os, "rename", rename)
+        with pytest.raises(PermissionError, match="no rename"):
+            platform.move(locked, moved)
+    monkeypatch.undo()
+    [line] = capsys.readouterr().err.splitlines()
+    assert line.startswith("WARNING: ") and "0o500" in line and "no restore" in line
+    assert str(moved if renamed else locked) in line
+    if renamed:
+        os.rename(moved, locked)  # where the fixture looks for it
+
+
 @pytest.mark.parametrize("kind", ["file", "symlink"])
 @pytest.mark.parametrize("recreated", ["file", "symlink", "directory"])
 def test_move_back_never_replaces(tmp_path, kind, recreated):

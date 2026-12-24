@@ -61,7 +61,8 @@ def run(
     timeout: float,
     logger: logging.Logger,
 ) -> str:
-    """Run a chore. Return "ok", "exit N", "timed out" or "cannot start (error)".
+    """Run a chore. Return "ok", "exit N", "exit code unknown", "timed out", "cannot start (error)" or
+    "cannot wait (error)".
 
     The time limit is a failure bound on a process that might never exit.
     On expiry, on a termination signal, or on any exception while waiting, the chore is killed with
@@ -86,10 +87,14 @@ def _run(
     timeout: float,
     logger: logging.Logger,
 ) -> str:
+    notes: list[tuple[str, str]] = []
     with ExitStack() as stack:
+        stack.callback(_log, logger, notes)
         try:
             signals = stack.enter_context(woken_by_signals())
-            process = ChoreProcess.start(argv, env=env, cwd=cwd, out=out, signals=signals)
+            process = ChoreProcess.start(
+                argv, env=env, cwd=cwd, out=out, signals=signals, notes=notes
+            )
         except OSError as error:
             return f"cannot start ({error})"
         try:
@@ -99,13 +104,20 @@ def _run(
             process.kill_tree()
             if isinstance(error, subprocess.TimeoutExpired):
                 return "timed out"
+            if isinstance(error, OSError):
+                return f"cannot wait ({error})"
             raise
-        else:
+        try:
             code = process.finish()
-        finally:
-            for level, message in process.notes:
-                getattr(logger, level)(message)
+        except OSError as error:
+            notes.append(("error", f"The runner cannot see how the chore ended: {error}"))
+            return "exit code unknown"
     return "ok" if code == 0 else f"exit {code}"
+
+
+def _log(logger: logging.Logger, notes: list[tuple[str, str]]) -> None:
+    for level, message in notes:
+        getattr(logger, level)(message)
 
 
 def _wait(process: ChoreProcess, timeout: float) -> None:

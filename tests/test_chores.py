@@ -456,49 +456,149 @@ def refuse(self):
     raise PermissionError(1, "the chore is another user's")
 
 ChoreProcess._kill_group = refuse
-chores.run(
+status = chores.run(
     [sys.executable, "-c", {ANSWERS!r}],
     env=dict(os.environ), cwd=None, out=int(sys.argv[1]), timeout=0, logger=logging.getLogger(),
 )
+print(status)
 """
+
+
+def _refuse(*args):
+    raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+
+def _only_error(caplog):
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    return record.getMessage()
+
+
+@pytest.fixture
+def new_threads():
+    """The threads that began since the test did."""
+    earlier = set(threading.enumerate())
+    return lambda: set(threading.enumerate()) - earlier
 
 
 def test_the_runner_exits_while_a_chore_that_it_may_not_kill_goes_on(line):
     out = line[1].fileno()
     runner = subprocess.run(
         [sys.executable, "-c", RUNNER_THAT_MAY_NOT_KILL, str(out)],
-        pass_fds=[out], stderr=subprocess.PIPE, text=True, check=False,
+        pass_fds=[out], capture_output=True, text=True, check=True,
         timeout=60,  # failure bound: a runner that never exits
     )  # fmt: skip
-    assert runner.returncode == 1
-    assert "PermissionError" in runner.stderr
+    assert runner.stdout == "timed out\n"
+    assert "may still run" in runner.stderr and "another user's" in runner.stderr
     line[1].close()
     assert _child_answers(line[0])
 
 
-def test_a_kill_that_fails_leaves_no_wakeup_descriptor_and_no_socket(monkeypatch, line):
-    real, sockets, threads = socket.socketpair, [], set(threading.enumerate())
+def test_a_kill_that_fails_is_logged_and_leaves_no_wakeup_descriptor_and_no_socket(
+    monkeypatch, line, caplog, new_threads
+):
+    real, sockets = socket.socketpair, []
 
     def socketpair():
         sockets.extend(pair := real())
         return pair
 
-    def refuse(self):
-        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
-
     monkeypatch.setattr(socket, "socketpair", socketpair)
-    monkeypatch.setattr(ChoreProcess, "_kill_group", refuse)
+    monkeypatch.setattr(ChoreProcess, "_kill_group", _refuse)
     monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
-    with pytest.raises(PermissionError) as raised:
-        _run(ANSWERS, line, timeout=0)
-    assert raised.tb  # it keeps every object of the run, so nothing was closed by being freed
+    assert _run(ANSWERS, line, timeout=0) == "timed out"
+    assert "may still run" in _only_error(caplog)
     assert signal.set_wakeup_fd(-1) == -1
     assert [end.fileno() for end in sockets] == [-1, -1]
     line[1].close()
     assert _child_answers(line[0])
-    for thread in set(threading.enumerate()) - threads:
+    for thread in new_threads():
         thread.join()
     _RecordedPopen.instance.wait()
+
+
+@pytest.mark.usefixtures("default_signals")
+def test_a_signal_ends_the_runner_though_the_kill_fails(monkeypatch, line, caplog):
+    def wait(self, timeout):
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    monkeypatch.setattr(ChoreProcess, "_kill_group", _refuse)
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    _run_until_signalled(ANSWERS, line)
+    assert "may still run" in _only_error(caplog)
+    assert _child_answers(line[0])
+    _RecordedPopen.instance.wait()
+
+
+@pytest.mark.linux
+def test_the_thread_of_a_chore_that_goes_on_accepts_that_another_wait_reaps_it(
+    monkeypatch, line, new_threads
+):
+    """The next Popen reaps every ended child whose object is gone. Here, the reap comes first."""
+    real, reaped, unhandled = os.waitid, threading.Event(), []
+
+    def waitid(*args):
+        reaped.wait()
+        return real(*args)
+
+    monkeypatch.setattr(os, "waitid", waitid)
+    monkeypatch.setattr(threading, "excepthook", unhandled.append)
+    monkeypatch.setattr(ChoreProcess, "_kill_group", _refuse)
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    assert _run(ANSWERS, line, timeout=0) == "timed out"
+    assert _child_answers(line[0])
+    _RecordedPopen.instance.wait()
+    reaped.set()
+    for thread in new_threads():
+        thread.join()
+    assert unhandled == []
+
+
+# Other errors of the system ===========================================================
+
+
+def test_a_chore_that_cannot_be_reaped_has_no_exit_code(monkeypatch, line, caplog):
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "waitpid", _refuse)
+        assert _run("pass", line) == "exit code unknown"
+    assert os.strerror(errno.EPERM) in _only_error(caplog)
+    _RecordedPopen.instance.wait()
+
+
+def test_an_error_of_the_wait_kills_the_chore_and_the_next_one_runs(monkeypatch, line):
+    with monkeypatch.context() as patch:
+        patch.setattr(ChoreProcess, "wait", _refuse)
+        assert _run("import signal; signal.pause()", line).startswith("cannot wait (")
+    assert _run("pass", line) == "ok"
+    line[1].close()
+    assert line[0].recv(1) == b""  # EOF: the first chore is gone
+
+
+def _refuse_descriptors(monkeypatch):
+    for owner, name in ((select, "kqueue"), (os, "eventfd")):
+        if hasattr(owner, name):
+            monkeypatch.setattr(owner, name, _refuse)
+
+
+def test_a_start_that_fails_and_cannot_kill_the_chore_says_that_it_may_still_run(
+    monkeypatch, line, caplog
+):
+    _refuse_descriptors(monkeypatch)
+    monkeypatch.setattr(ChoreProcess, "_kill_group", _refuse)
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    assert _run(ANSWERS, line).startswith("cannot start (")
+    assert "may still run" in _only_error(caplog)
+    assert _child_answers(line[0])
+    _RecordedPopen.instance.wait()
+
+
+@pytest.mark.macos
+def test_what_the_kill_after_a_failed_start_cannot_see_is_logged(monkeypatch, line, caplog):
+    _refuse_descriptors(monkeypatch)
+    assert _run("import signal; signal.pause()", line).startswith("cannot start (")
+    assert "a child process is left" in _only_error(caplog)
 
 
 # Descriptors ==========================================================================

@@ -4,7 +4,7 @@ import errno
 import os
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import psutil
@@ -199,7 +199,9 @@ class ChoreProcess(ChoreSession):
         end = os.eventfd(0)
 
         def wait() -> None:
-            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            # Another wait can reap a chore that the runner could not kill. It has ended then too.
+            with suppress(ChildProcessError):
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
             os.eventfd_write(end, 1)
 
         # A daemon, and no `finally` around the yield: the exit of the runner frees this generator, and

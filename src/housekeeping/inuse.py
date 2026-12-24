@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from housekeeping import platform
-from housekeeping.platform import InUseUnknown
+from housekeeping.platform import InUse, InUseUnknown
 
 __all__ = ["InUseUnknown", "in_use", "used_paths"]
 
@@ -21,4 +21,8 @@ def used_paths() -> frozenset[str]:
 
 
 def in_use(unit: Path, paths: frozenset[str]) -> bool:
-    return platform.canonical(str(unit)) in paths
+    """Whether the unit is among the used paths. Raises OSError when its real path is not known."""
+    try:
+        return platform.canonical(str(unit)) in paths
+    except InUse:
+        return True

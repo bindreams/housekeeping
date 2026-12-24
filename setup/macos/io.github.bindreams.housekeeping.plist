@@ -17,5 +17,7 @@
 		<key>Minute</key>
 		<integer>30</integer>
 	</dict>
+	<key>ExitTimeOut</key>
+	<integer>90</integer>
 </dict>
 </plist>

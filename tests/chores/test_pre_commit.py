@@ -422,6 +422,20 @@ def test_a_repository_with_a_loaded_dll_keeps_its_rows_until_the_process_ends(ho
     assert not dll.parent.exists() and paths_in(root)[0] == []
 
 
+@pytest.mark.windows
+def test_a_row_that_cannot_be_opened_keeps_no_other_repository(home, tmp_path, now):
+    from test_platform_windows import unopenable
+
+    root, elsewhere = tmp_path / "pc", tmp_path / "locked" / "repoabc"
+    repo = unit(root)
+    elsewhere.mkdir(parents=True)
+    make_db(root, ("a", "1", str(repo)), ("b", "1", str(elsewhere)))
+    with unopenable(elsewhere):
+        result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not repo.exists() and paths_in(root)[0] == [str(elsewhere)]
+
+
 @pytest.mark.parametrize("where", ["config-root", "pre-commit-home", "xdg", "default"])
 def test_cache_root_resolution(home, tmp_path, now, where):
     chosen = {

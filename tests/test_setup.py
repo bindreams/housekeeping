@@ -38,6 +38,14 @@ def test_plist_parses():
     assert data["ProgramArguments"][:2] == ["/bin/sh", "-c"]
 
 
+@pytest.mark.posix
+def test_launchd_waits_longer_for_the_runner_than_the_runner_for_a_killed_chore():
+    """After this time launchd sends SIGKILL, and the kill of a chore could stop halfway."""
+    from housekeeping.platform import _macos
+
+    assert load_plist()["ExitTimeOut"] >= _macos._END_LIMIT + 30
+
+
 @pytest.mark.macos
 def test_plutil_lint():
     result = subprocess.run(

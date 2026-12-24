@@ -15,6 +15,7 @@ from typing import Self
 
 import psutil
 
+from housekeeping import log
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
     OWNER,
@@ -279,11 +280,19 @@ def move(src: Path, dst: Path) -> None:
     try:
         os.rename(src, dst)
     except BaseException:
-        with suppress(FileNotFoundError):
-            _chmod_nofollow(src, mode)
+        _restore_mode(src, mode)
         raise
-    with suppress(OSError):  # it has moved, so a failure here must not read as a failed move
-        _chmod_nofollow(dst, mode)
+    _restore_mode(dst, mode)
+
+
+def _restore_mode(path: Path, mode: int) -> None:
+    """A failure is only logged, because it says nothing about the move."""
+    try:
+        _chmod_nofollow(path, mode)
+    except FileNotFoundError:  # another process moved or deleted it
+        pass
+    except OSError as error:
+        log.warning(f"the mode of {path} cannot be set back to {mode:#o}: {error}")
 
 
 def move_back(src: Path, dst: Path) -> None:
@@ -379,8 +388,10 @@ class ChoreSession:
 
     _end_of: Callable[[int], AbstractContextManager[int | None]]
 
-    def __init__(self, process: subprocess.Popen, signals: socket.socket) -> None:
-        self.notes: list[tuple[str, str]] = []
+    def __init__(
+        self, process: subprocess.Popen, signals: socket.socket, notes: list[tuple[str, str]]
+    ) -> None:
+        self._notes = notes
         self._process = process
         self._end: int | None = None  # what `_end_of` yields for the chore
         self._signals = signals
@@ -389,7 +400,7 @@ class ChoreSession:
     @classmethod
     def start(
         cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
-        signals: socket.socket,
+        signals: socket.socket, notes: list[tuple[str, str]],
     ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError."""
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:  # inherited
@@ -399,7 +410,7 @@ class ChoreSession:
             argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
             start_new_session=True,
         )  # fmt: skip
-        session = cls(process, signals)
+        session = cls(process, signals, notes)
         try:
             session._end = session._resources.enter_context(cls._end_of(process.pid))
         except BaseException:
@@ -423,13 +434,21 @@ class ChoreSession:
     def kill_tree(self) -> None:
         """Kill every process of the group and reap the chore. The others may still be ending.
 
+        An error of the system goes to `notes`. The chore may then still run, and is not reaped.
         Not killed: a process that this user may not signal, and what it starts. A process that
         changes its group during the kill may be missed. A chore whose first process cannot end, for
         example because a dead network drive holds it, or is another user's while a child is not,
         keeps this from returning, and a signal does not change that.
         """
+        try:
+            self._kill()
+            self.finish()
+        except OSError as error:
+            problem = "The runner cannot kill the chore, which may still run"
+            self._notes.append(("error", f"{problem}: {error}"))
+
+    def _kill(self) -> None:
         self._kill_group()  # one is enough on Linux, where a fork fails that a signal interrupts
-        self.finish()
 
     def _kill_group(self) -> None:
         try:

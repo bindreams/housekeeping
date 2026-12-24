@@ -1046,20 +1046,24 @@ def test_an_entry_that_a_process_keeps_to_itself_is_in_use(unit):
     assert is_whole(unit)
 
 
-@pytest.mark.parametrize("name", ["top", "empty"])
-def test_an_entry_that_another_process_is_deleting_is_in_use(unit, name):
-    """Its name stays until the last handle closes. Windows says "access denied" meanwhile."""
-    (unit / "empty").mkdir()
+@contextmanager
+def being_deleted(path: Path):
     delete = 0x10000
-    with (
-        platform.open_dir(unit, grantable=True) as top,
-        _windows_handle(unit / name, delete) as (kernel32, handle),
-    ):
-        seen = top.lstat(name)
+    with _windows_handle(path, delete) as (kernel32, handle):
         kernel32.SetFileInformationByHandle.argtypes = [
             wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
         ]  # fmt: skip
         assert kernel32.SetFileInformationByHandle(handle, 4, ctypes.byref(ctypes.c_ubyte(1)), 1)
+        yield
+
+
+@pytest.mark.parametrize("name", ["top", "empty"])
+def test_an_entry_that_another_process_is_deleting_is_in_use(unit, name):
+    """Its name stays until the last handle closes. Windows says "access denied" meanwhile."""
+    (unit / "empty").mkdir()
+    with platform.open_dir(unit, grantable=True) as top:
+        seen = top.lstat(name)
+    with platform.open_dir(unit, grantable=True) as top, being_deleted(unit / name):
         for refused in (
             lambda: top.lstat(name),
             lambda: top.open(name, seen),
@@ -1266,6 +1270,73 @@ def test_canonical_is_the_plain_path_in_the_case_on_disk(tmp_path):
     assert platform.canonical(f"\\\\?\\{target}") == str(target)
 
 
+@contextmanager
+def unopenable(file: Path):
+    """Nobody can open the file, not even for its attributes: those come with the right to list."""
+    with denied(file, "RA"), denied(file.parent, "RD"):
+        yield
+
+
+def test_canonical_of_what_cannot_be_opened_is_an_error(unit):
+    with unopenable(unit / "a" / "b"), pytest.raises(PermissionError) as raised:
+        platform.canonical(str(unit / "a" / "b"))
+    assert raised.value.filename == str(unit / "a" / "b")
+
+
+def test_a_path_behind_a_loop_of_links_stays_as_it_is_spelled(tmp_path):
+    (tmp_path / "one").symlink_to(tmp_path / "two")
+    (tmp_path / "two").symlink_to(tmp_path / "one")
+    assert platform.canonical(str(tmp_path / "one" / "x")) == str(tmp_path / "one" / "x")
+
+
+def no_final_path(monkeypatch, *names: str) -> None:
+    """As on a volume without a drive letter, for the paths with these last names."""
+    real = _win32.final_path
+
+    def final_path(handle, shown):
+        if os.path.basename(shown).lower() in names:
+            raise OSError(errno.EIO, "no path leads to it", str(shown))
+        return real(handle, shown)
+
+    monkeypatch.setattr(_win32, "final_path", final_path)
+
+
+def test_a_unit_that_cannot_be_compared_with_the_used_paths_stays(unit, monkeypatch):
+    """Without evidence and size of its own, `reap` would look at the unit, and fail there."""
+    used, free = unit / "top", unit / "a" / "b" / "file"
+    no_final_path(monkeypatch, used.name)
+    ctx = Context.start("demo")
+    with child(WAIT, str(used).upper()):
+        gone = reap(ctx, [used, free], age=TRACKED, evidence=lambda _: 0.0, size=lambda _: 0)
+    ctx.close()
+    assert gone == [free] and used.exists()
+    [error] = ctx.errors
+    assert "no path leads to it" in error
+
+
+def test_a_unit_that_another_process_is_deleting_counts_as_in_use(tmp_path):
+    file = tmp_path / "file"
+    file.touch()
+    with being_deleted(file):
+        assert in_use(file, frozenset())
+
+
+def test_a_reference_is_an_error_while_the_real_path_of_the_cache_is_not_known(cache, monkeypatch):
+    no_final_path(monkeypatch, cache.name.lower())
+    archives = Archives(cache)
+    (cache / "wheels-v0").mkdir()
+    (cache / "wheels-v0" / "link").symlink_to(cache / "archive-v0" / "Name1")
+    with pytest.raises(OSError, match="no path leads to it"):
+        archives.walk([cache / "wheels-v0"])
+
+
+def test_an_argument_that_cannot_be_opened_marks_what_is_above_it(unit):
+    file = unit / "a" / "b" / "file"
+    with child(WAIT, str(file).upper()), unopenable(file):
+        paths = used_paths()
+    assert in_use(unit, paths) and in_use(unit / "a" / "b", paths)
+
+
 def test_realpath_reads_a_name_as_it_is(tmp_path):
     (tmp_path / "v1").mkdir()
     os.mkdir(literal(tmp_path, "v1."))
@@ -1416,6 +1487,16 @@ def test_try_lock_false_while_rust_style_lock_held(tmp_path, tool_lock):
     with child(f"{code}\nassert got\n{WAIT}", path, *args), platform.try_lock(path) as got:
         assert got is False
     with platform.try_lock(path) as got:
+        assert got is True
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_lock_file_that_a_process_keeps_to_itself_is_busy(tmp_path, create):
+    path = tmp_path / ".lock"
+    path.touch()
+    with _windows_handle(path, READ, share=0), platform.try_lock(path, create=create) as got:
+        assert got is False
+    with platform.try_lock(path, create=create) as got:
         assert got is True
 
 

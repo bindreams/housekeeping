@@ -32,7 +32,8 @@ OSError when that cannot be known, and InUse when the path changes while it look
 POSIX, where used_paths reports such files. Always False on a network share, where nothing is asked:
 `move` refuses a file that was loaded through that share, and a program that loaded it by another
 path is not seen.
-canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name.
+canonical(path): the real path, in the form used_paths reports. A symlink keeps its own name. What
+is missing stays as it is spelled. Raises OSError when Windows cannot open what exists.
 try_lock(path, *, create=True): a context manager that yields whether it took the lock that
 the tools take on the file, without waiting.
 woken_by_signals(): a context manager that yields what ChoreProcess.start takes as `signals`, so
@@ -42,7 +43,8 @@ exit code. Otherwise kill_tree kills the group. Only one of the two is called, a
 `wait` may a signal handler raise. On POSIX, a killed process may still be ending when kill_tree
 returns, and what an ended chore leaves running goes on after `finish`. On Windows, both return when
 the tree has ended, and it also ends with the runner, however that ends.
-`notes`: what the runner has to log about its end, as raise_file_limit gives it.
+`notes`, which `start` takes: a list that gets what to log about its end, also after a start that
+fails, in the form `raise_file_limit` returns.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
 EINVAL for what is no link, and another OSError for a link whose target cannot be known.

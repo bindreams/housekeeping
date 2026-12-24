@@ -124,12 +124,12 @@ def drop_rows(ctx: Context, db: Path, unit: Path) -> str | None:
     path, the unit's taken before any rename, in one transaction. `mode=rw` never creates the
     file, and `timeout=0` never waits for a lock.
     """
-    target = real_form(str(unit))
+    target = canonical(os.path.realpath(unit))
     try:
         uri = db.as_uri() + "?mode=rw"
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
             rows = conn.execute("SELECT rowid, path FROM repos").fetchall()
-            stale = [(rowid,) for rowid, path in rows if target and real_form(path) == target]
+            stale = [(rowid,) for rowid, path in rows if real_form(path) == target]
             conn.executemany("DELETE FROM repos WHERE rowid = ?", stale)
     except sqlite3.Error as error:
         return judge(ctx, db, unit, error)
@@ -137,12 +137,15 @@ def drop_rows(ctx: Context, db: Path, unit: Path) -> str | None:
 
 
 def real_form(path: object) -> str | None:
-    """The canonical real path, or None for a database value that is no usable path."""
+    """The canonical real path, or None for a database value that is no usable path.
+
+    A path that cannot be opened is not the unit's: the unit has just been opened.
+    """
     if not isinstance(path, str):
         return None
     try:
         return canonical(os.path.realpath(path))
-    except ValueError:  # an embedded NUL
+    except (OSError, ValueError):  # ValueError: an embedded NUL
         return None
 
 

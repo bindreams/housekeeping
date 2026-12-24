@@ -181,6 +181,37 @@ def test_timeout_kills_group_and_continues(env, monkeypatch):
 
 
 @pytest.mark.posix
+def test_a_chore_that_cannot_be_killed_is_in_the_log_and_the_next_one_runs(env, monkeypatch):
+    monkeypatch.setenv("ORDER", str(env / "order"))
+    monkeypatch.setenv("GO", str(env / "go"))
+    os.mkfifo(env / "go")
+    release = os.open(env / "go", os.O_RDWR)
+    wait, chores_run = ChoreProcess.wait, []
+
+    def first_is_late(self, timeout):
+        chores_run.append(self._process)
+        return wait(self, 0 if len(chores_run) == 1 else timeout)
+
+    def refuse(self):
+        raise PermissionError(1, "the chore is another user's")
+
+    monkeypatch.setattr(ChoreProcess, "wait", first_is_late)
+    monkeypatch.setattr(ChoreProcess, "_kill_group", refuse)
+    chore("a.py", "import os\nos.read(os.open(os.environ['GO'], os.O_RDWR), 1)\n")
+    chore("b.py", append_name("b"))
+    try:
+        assert cli.main(["run"]) == 1
+        assert (env / "order").read_text().split() == ["b"]
+        [error] = [line for line in log_text().splitlines() if " ERROR: " in line]
+        assert "may still run" in error and "another user's" in error
+        assert "chore a.py: timed out" in log_text() and "chore b.py: ok" in log_text()
+    finally:
+        os.write(release, b"x")
+        chores_run[0].wait()
+        os.close(release)
+
+
+@pytest.mark.posix
 def test_escaped_descendant_does_not_block_runner(env, monkeypatch):
     monkeypatch.setenv("ORDER", str(env / "order"))
     monkeypatch.setenv("PIDFILE", str(env / "pid"))

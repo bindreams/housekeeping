@@ -139,16 +139,23 @@ def realpath(path: str | os.PathLike, *, strict: bool = False) -> str:
 
 
 def canonical(path: str) -> str:
-    """The real path in the case on disk, without a `\\\\?\\` prefix. A link keeps its own name."""
+    """The real path in the case on disk, without a `\\\\?\\` prefix. A link keeps its own name.
+
+    What is missing, or lies behind a loop of links, stays as it is spelled. Raises another OSError.
+    """
     extended = _extended(path)
     try:
         with _win32.opened(
             extended, _win32.READ_ATTRIBUTES, _win32.SHARE_ALL, path
         ) as handle:  # only a link at the last name stays: Windows follows those above it
             return _plain(_win32.final_path(handle, path))
-    except OSError:
-        parent, name = os.path.split(extended)
-        return _plain(os.path.join(os.path.realpath(parent), name))
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+    parent, name = os.path.split(extended)
+    return _plain(os.path.join(os.path.realpath(parent), name))
 
 
 def has_long_component(path: str) -> bool:
@@ -610,15 +617,19 @@ def _reading(path: str | os.PathLike, *, only_quietly: bool) -> Iterator[int]:
 def try_lock(path: Path, *, create: bool = True) -> Iterator[bool]:
     """Yield False if another handle holds a lock on the file, else True. Never waits.
 
-    A missing file or parent is treated as on POSIX. The lock keeps every other handle from
-    reading and writing the file, so nothing that runs under it may do either.
+    False also for a file that a process keeps to itself. A missing file or parent is treated as on
+    POSIX. The lock keeps every other handle from reading and writing the file, so nothing that runs
+    under it may do either.
     """
+    handle, usable = None, True
     try:
         handle = _win32.open_file(_extended(path), _win32.READ_DATA, path, create=create)
     except (FileNotFoundError, NotADirectoryError):
-        handle = None
+        pass
+    except InUse:
+        usable = False
     if handle is None:
-        yield True
+        yield usable
         return
     try:
         held = _win32.lock(handle, path)
@@ -814,8 +825,27 @@ class _Snapshot:
             # The last name may be a link, which is the unit.
             if beyond := _beyond(parent, self._target):
                 self.found.add(os.path.join(beyond, name))
-            elif os.path.lexists(_extended(file)):
-                self.found.add(canonical(file))
+            elif known := _known_part(file):
+                self.found.add(known)
+
+
+def _known_part(path: str) -> str | None:
+    """`canonical` of the path, or of the nearest one above it that Windows opens. None if missing.
+
+    A unit at the path itself, or between the two, cannot be opened either, so `canonical` raises
+    for it and it stays.
+    """
+    while True:
+        try:
+            lstat(path)
+            return canonical(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            above = os.path.dirname(path)
+            if above == path:
+                return None
+            path = above
 
 
 def _file_path(path: str) -> str | None:
@@ -863,9 +893,11 @@ class ChoreProcess:
     """
 
     def __init__(
-        self, process: subprocess.Popen, job: int, signals: socket.socket, resources: ExitStack
-    ) -> None:
+        self, process: subprocess.Popen, job: int, signals: socket.socket,
+        notes: list[tuple[str, str]], resources: ExitStack,
+    ) -> None:  # fmt: skip
         self._process = process
+        self._notes = notes
         self._job = job
         self._signals = signals
         self._resources = resources
@@ -874,7 +906,7 @@ class ChoreProcess:
     @classmethod
     def start(
         cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
-        signals: socket.socket,
+        signals: socket.socket, notes: list[tuple[str, str]],
     ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError.
 
@@ -901,7 +933,7 @@ class ChoreProcess:
                 process.kill()
                 process.wait()
                 raise
-            return cls(process, job, signals, stack.pop_all())
+            return cls(process, job, signals, notes, stack.pop_all())
 
     def wait(self, timeout: float) -> None:
         """Return once the chore has ended. Raises subprocess.TimeoutExpired when it runs longer.
@@ -912,8 +944,10 @@ class ChoreProcess:
             raise subprocess.TimeoutExpired(self._process.args, timeout)
 
     def finish(self) -> int:
-        """The exit code of the chore, which has ended. What it left running is killed."""
-        self.kill_tree()
+        """The exit code of the chore, which has ended. What it left running is killed as by
+        `kill_tree`, but an error of the system is raised.
+        """
+        self._end_tree()
         return self._process.returncode
 
     def kill_tree(self) -> None:
@@ -921,12 +955,24 @@ class ChoreProcess:
         its files and locks free.
 
         `notes` names the others. A process that cannot end, for example one that a driver holds,
-        keeps this from returning, and a signal does not change that.
+        keeps this from returning, and a signal does not change that. An error of the system goes to
+        `notes`. The chore may then still run, until Windows has ended what was in its job.
         """
+        try:
+            self._end_tree()
+        except OSError as error:
+            problem = "The runner cannot see the end of the chore, which may still run"
+            self._notes.append(("error", f"{problem}: {error}"))
+
+    def _end_tree(self) -> None:
         try:
             self._end_all(self._job)
         finally:
             self._resources.close()
+            if self._refused:
+                names = ", ".join(f"{name} ({pid})" for pid, name in self._refused.items())
+                why = "The runner cannot see the end of these processes of the chore"
+                self._notes.append(("warning", f"{why}. They deny access: {names}"))
 
     def _end_all(self, job: int) -> None:
         """A process that is ending is not on the list of the job. So all processes of the system
@@ -962,15 +1008,6 @@ class ChoreProcess:
             with suppress(psutil.NoSuchProcess):
                 self._refused[pid] = command(psutil.Process(pid))
             return None
-
-    @property
-    def notes(self) -> list[tuple[str, str]]:
-        """The processes that `kill_tree` could not wait for, as (logger method, message)."""
-        if not self._refused:
-            return []
-        names = ", ".join(f"{name} ({pid})" for pid, name in self._refused.items())
-        why = "The runner cannot see the end of these processes of the chore. They deny access"
-        return [("warning", f"{why}: {names}")]
 
 
 def _resume(pid: int) -> None:

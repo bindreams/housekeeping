@@ -10,6 +10,7 @@ import fnmatch
 import os
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,7 +36,11 @@ class Archives:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self._real_root = Path(canonical(platform.realpath(root)))
+
+    @cached_property
+    def _real_root(self) -> Path:
+        """Not in `__init__`: an OSError belongs to the walk, where the caller expects one."""
+        return Path(canonical(platform.realpath(self.root)))
 
     def archive_of(self, link: Path) -> Path | None:
         """The archive that the symlink points into, as `root/<bucket>/<id>`. None if it names none.

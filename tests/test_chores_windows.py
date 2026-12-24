@@ -160,7 +160,15 @@ def test_termination_while_the_tree_is_killed_waits_for_the_kill(
     assert raised.value.code == 128 + first
 
 
-def test_a_kill_that_fails_leaves_no_wakeup_descriptor_no_socket_and_no_job(monkeypatch, waiting):
+def _only_error(caplog):
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    return record.getMessage()
+
+
+def test_a_kill_that_fails_is_logged_and_leaves_no_wakeup_descriptor_no_socket_and_no_job(
+    monkeypatch, waiting, caplog
+):
     """The close of its job ends the chore."""
     real, sockets, chore = socket.socketpair, [], []
 
@@ -171,12 +179,31 @@ def test_a_kill_that_fails_leaves_no_wakeup_descriptor_no_socket_and_no_job(monk
     before_wait(monkeypatch, lambda: chore.append(waiting()))
     monkeypatch.setattr(socket, "socketpair", socketpair)
     monkeypatch.setattr(_win32, "terminate_job", _refuse)
-    with pytest.raises(PermissionError) as raised:
-        run(HOLD, timeout=0)
-    assert raised.tb  # it keeps every object of the run, so nothing was closed by being freed
+    assert run(HOLD, timeout=0) == "timed out"
+    assert "may still run" in _only_error(caplog)
     assert signal.set_wakeup_fd(-1) == -1
     assert [end.fileno() for end in sockets] == [-1, -1]
     assert chore[0].has_ended(within=60)
+
+
+def test_a_tree_that_cannot_be_ended_after_the_chore_is_an_error(monkeypatch, caplog):
+    monkeypatch.setattr(_win32, "terminate_job", _refuse)
+    assert run("") == "exit code unknown"
+    assert "refused" in _only_error(caplog)
+
+
+def test_an_error_of_the_wait_kills_the_chore_and_the_next_one_runs(monkeypatch, waiting):
+    chore = []
+
+    def fail(self, timeout):
+        chore.append(waiting())
+        _refuse()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ChoreProcess, "wait", fail)
+        assert run(HOLD).startswith("cannot wait (")
+    assert chore[0].has_ended()
+    assert run("") == "ok"
 
 
 def test_a_process_that_denies_its_own_user_is_named_and_not_awaited(monkeypatch, waiting, caplog):
