@@ -1,6 +1,11 @@
+import _thread
+import errno
+import functools
 import logging
+import operator
 import os
 import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -221,12 +226,16 @@ def line():
         yield ours, theirs
 
 
+def _run(code, line, *, timeout=60):
+    return chores.run(
+        [sys.executable, "-c", code],
+        env=dict(os.environ), cwd=None, out=line[1].fileno(), timeout=timeout, logger=LOGGER,
+    )  # fmt: skip
+
+
 def _run_until_signalled(code, line):
     with cli._exit_on_termination(), pytest.raises(SystemExit) as raised:
-        chores.run(
-            [sys.executable, "-c", code],
-            env=dict(os.environ), cwd=None, out=line[1].fileno(), timeout=60, logger=LOGGER,
-        )  # fmt: skip
+        _run(code, line)
     assert raised.value.code == 128 + signal.SIGTERM
     line[1].close()
 
@@ -302,10 +311,169 @@ def test_the_exit_code_is_known_when_the_runner_started_with_sigchld_ignored(lin
     """The system then reaps each child itself, so its ID could be used again at any time."""
     previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
-        status = chores.run(
-            [sys.executable, "-c", "raise SystemExit(3)"],
-            env=dict(os.environ), cwd=None, out=line[1].fileno(), timeout=60, logger=LOGGER,
-        )  # fmt: skip
+        status = _run("raise SystemExit(3)", line)
     finally:
         signal.signal(signal.SIGCHLD, previous)
     assert status == "exit 3"
+
+
+# The wait for the end of the chore =====================================================
+
+
+@pytest.mark.parametrize(
+    ("end", "status"),
+    [
+        ("pass", "ok"),
+        ("raise SystemExit(255)", "exit 255"),
+        ("os.kill(os.getpid(), signal.SIGKILL)", "exit -9"),
+        ("os.kill(os.getpid(), signal.SIGTERM)", "exit -15"),
+    ],
+)
+def test_the_status_tells_how_the_chore_ended(line, end, status):
+    assert _run(f"import os, signal; {end}", line) == status
+
+
+def test_a_chore_that_ended_before_the_wait_has_its_exit_code(monkeypatch, line):
+    real = ChoreProcess._end_of
+
+    def end_of(pid):
+        _until(pid, psutil.STATUS_ZOMBIE)
+        return real(pid)
+
+    monkeypatch.setattr(ChoreProcess, "_end_of", staticmethod(end_of))
+    assert _run("raise SystemExit(3)", line) == "exit 3"
+
+
+def test_a_chore_that_stops_itself_reaches_the_time_limit(monkeypatch, line):
+    """A runner that takes the stop for the end reaps the chore, which here goes on and ends."""
+    pid, real = [], ChoreProcess.wait
+
+    def wait(self, timeout):
+        pid.append(_pid_of_chore(line[0]))
+        _until(pid[0], psutil.STATUS_STOPPED)
+        return real(self, timeout)
+
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    before(monkeypatch, os, "waitpid", lambda: os.kill(pid[0], signal.SIGCONT), lambda *_: pid)
+    code = f"{LEAVES_NOTHING}; import signal; os.kill(os.getpid(), signal.SIGSTOP); os._exit(5)"
+    assert _run(code, line, timeout=0) == "timed out"
+    line[1].close()
+    assert line[0].recv(1) == b""  # EOF: the chore is gone
+
+
+def _until(pid, status):
+    process = psutil.Process(pid)
+    while process.status() != status:
+        pass
+
+
+def test_a_signal_wakes_the_wait_that_it_precedes(monkeypatch, line):
+    """The handler here does not end the runner. It ends the chore."""
+    woken = []
+
+    class Poll:
+        def __init__(self):
+            self._real = select.poll()
+            self.register = self._real.register
+
+        def poll(self, timeout):
+            if woken:
+                return self._real.poll(timeout)
+            # `map` calls both from C. So Python cannot run the handler before the poll.
+            signalled = functools.partial(_thread.interrupt_main, signal.SIGTERM)
+            ready = list(map(operator.call, [signalled, functools.partial(self._real.poll, 0)]))[-1]
+            woken.append(bool(ready))
+            return ready
+
+    monkeypatch.setattr(selectors.PollSelector, "_selector_cls", Poll)
+    saved = signal.signal(signal.SIGTERM, lambda *_: line[0].sendall(b"y"))
+    try:
+        assert _run("import os; os.read(1, 1)", line) == "ok"
+    finally:
+        signal.signal(signal.SIGTERM, saved)
+    assert woken == [True]
+
+
+@pytest.mark.parametrize("timeout", [1e7, 1e300])  # poll takes at most 2**31 ms, 2.1e6 s
+def test_a_time_limit_can_be_longer_than_one_poll(line, timeout):
+    assert _run("raise SystemExit(7)", line, timeout=timeout) == "exit 7"
+
+
+# Descriptors ==========================================================================
+
+
+@pytest.mark.parametrize(
+    ("code", "timeout", "status"),
+    [("pass", 60, "ok"), ("import signal; signal.pause()", 0, "timed out")],
+)
+def test_a_run_leaves_no_descriptor_open(line, code, timeout, status):
+    before = psutil.Process().num_fds()
+    assert _run(code, line, timeout=timeout) == status
+    assert psutil.Process().num_fds() == before
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        (socket, "socketpair"),
+        pytest.param(select, "kqueue", marks=pytest.mark.macos),
+        pytest.param(os, "pidfd_open", marks=pytest.mark.linux),
+    ],
+)
+def test_a_chore_without_its_descriptors_cannot_start(monkeypatch, line, owner, name):
+    def refuse(*args):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    before = psutil.Process().num_fds()
+    _RecordedPopen.instance = None
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    monkeypatch.setattr(owner, name, refuse)
+    status = _run("import signal; signal.pause()", line, timeout=0)
+    assert status.startswith("cannot start (")
+    assert psutil.Process().num_fds() == before
+    chore = _RecordedPopen.instance
+    assert chore is None or chore.returncode is not None  # reaped
+
+
+def test_a_chore_inherits_no_descriptor_but_its_output(line):
+    code = """
+import os, sys
+for fd in range(3, 256):
+    try:
+        os.fstat(fd)
+    except OSError:
+        continue
+    sys.exit(fd)
+"""
+    assert _run(code, line) == "ok"
+
+
+# A child that starts during the kill ===================================================
+
+FORKS_WHEN_TOLD = """
+import os, signal, subprocess, sys
+os.write(1, b"%d\\n" % os.getpid())
+os.read(1, 1)
+subprocess.Popen([sys.executable, "-c", "import os; os.write(1, b'c'); os.read(1, 1)"])
+signal.pause()
+"""
+
+
+def test_a_child_that_the_kill_missed_is_gone_when_run_returns(monkeypatch, line):
+    """The first killpg does what the one of macOS does when the chore forks meanwhile."""
+    real, missed = os.killpg, []
+
+    def killpg(group, signum):
+        if missed:
+            return real(group, signum)
+        missed.append(_pid_of_chore(line[0]))
+        line[0].sendall(b"y")
+        assert line[0].recv(1) == b"c"
+        os.kill(missed[0], signum)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    assert _run(FORKS_WHEN_TOLD, line, timeout=0) == "timed out"
+    assert missed
+    line[1].close()
+    line[0].setblocking(False)
+    assert line[0].recv(1) == b""  # EOF. BlockingIOError: the child still has the socket

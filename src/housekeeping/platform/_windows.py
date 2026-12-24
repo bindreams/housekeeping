@@ -11,12 +11,10 @@ import signal
 import socket
 import stat
 import subprocess
-import time
 import winreg
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
-from multiprocessing import connection
 from pathlib import Path
 from typing import Self
 
@@ -30,8 +28,10 @@ from housekeeping.platform._common import (
     SKIP,
     InUse,
     InUseUnknown,
+    SocketPair,
     call,
     command,
+    ends_within,
     log_blind,
     log_unknown_owners,
 )
@@ -838,8 +838,6 @@ def _file_path(path: str) -> str | None:
 # Chore processes -----
 
 _CREATE_SUSPENDED = 0x4
-_SocketPair = tuple[socket.socket, socket.socket]  # the reader and the writer
-_LONGEST_WAIT = 86400.0  # seconds: one wait of Windows ends at the latest after 49 days
 
 
 @functools.cache
@@ -866,7 +864,7 @@ class ChoreProcess:
     """
 
     def __init__(
-        self, process: subprocess.Popen, job: int, wakeup: _SocketPair, resources: ExitStack
+        self, process: subprocess.Popen, job: int, wakeup: SocketPair, resources: ExitStack
     ) -> None:
         self._process = process
         self._job: int | None = job
@@ -907,21 +905,10 @@ class ChoreProcess:
     def wait(self, timeout: float) -> int:
         """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
 
-        What the chore left running is killed. A signal ends the wait when its handler raises:
-        Python runs the handler only after a wait of Windows has returned, so a signal wakes it.
+        What the chore left running is killed. A signal ends the wait when its handler raises.
         """
-        deadline = time.monotonic() + timeout
-        chore = int(self._process._handle)
-        with _woken_by_signals(self._wakeup) as signals:
-            while True:
-                left = min(max(deadline - time.monotonic(), 0), _LONGEST_WAIT)
-                ready = connection.wait([chore, signals], left)
-                if chore in ready:
-                    break
-                if signals in ready:
-                    signals.recv(4096)
-                elif time.monotonic() >= deadline:
-                    raise subprocess.TimeoutExpired(self._process.args, timeout)
+        if not ends_within(timeout, int(self._process._handle), self._wakeup):
+            raise subprocess.TimeoutExpired(self._process.args, timeout)
         self.kill_tree()
         return self._process.returncode
 
@@ -987,18 +974,6 @@ def _resume(pid: int) -> None:
         psutil.Process(pid).resume()
     except psutil.Error as error:
         raise OSError(f"the new process cannot run: {error}") from error
-
-
-@contextmanager
-def _woken_by_signals(wakeup: _SocketPair) -> Iterator[socket.socket]:
-    """The reader. It has data once a signal with a handler arrived."""
-    reader, writer = wakeup
-    writer.setblocking(False)
-    previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
-    try:
-        yield reader
-    finally:
-        signal.set_wakeup_fd(previous)
 
 
 def raise_file_limit() -> list[tuple[str, str]]:

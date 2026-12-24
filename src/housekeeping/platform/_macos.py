@@ -5,10 +5,11 @@ import errno
 import fcntl
 import functools
 import os
+import select
 import stat
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import psutil
@@ -110,21 +111,6 @@ class _Statfs(ctypes.Structure):
     ]
 
 
-class _SigInfo(ctypes.Structure):
-    _fields_ = [
-        ("si_signo", ctypes.c_int),
-        ("si_errno", ctypes.c_int),
-        ("si_code", ctypes.c_int),
-        ("si_pid", ctypes.c_int32),
-        ("si_uid", ctypes.c_uint32),
-        ("si_status", ctypes.c_int),
-        ("si_addr", ctypes.c_void_p),
-        ("si_value", ctypes.c_void_p),
-        ("si_band", ctypes.c_long),
-        ("pad", ctypes.c_ulong * 7),
-    ]
-
-
 _libc = ctypes.CDLL(None, use_errno=True)
 _utimensat = _libc.utimensat
 _utimensat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(_Timespec), ctypes.c_int]
@@ -132,8 +118,7 @@ _futimens = _libc.futimens
 _futimens.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
 _statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs  # Intel macs: 64-bit inodes
 _statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Statfs)]
-_waitid = _libc.waitid  # os.waitid exists on macOS only since Python 3.13
-_waitid.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(_SigInfo), ctypes.c_int]
+_libc.proc_listpgrppids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
 
 
 def sync_file(fd: int) -> None:
@@ -354,9 +339,51 @@ def _on_disk_name(path: str) -> str | None:
 
 class ChoreProcess(ChoreSession):
     @staticmethod
-    def _has_ended(pid: int) -> bool:
-        info = _SigInfo()  # with WNOHANG, waitid leaves it as it is while the child runs
-        if _waitid(os.P_PID, pid, ctypes.byref(info), os.WEXITED | os.WNOHANG | os.WNOWAIT) != 0:
+    @contextmanager
+    def _end_of(pid: int) -> Iterator[int | None]:
+        with closing(select.kqueue()) as queue:
+            yield queue.fileno() if _watch(queue, pid) else None
+
+    def _end_group(self) -> None:
+        """Kill until a list of the group has only processes that had ended before it was made.
+
+        One killpg can miss a child that is forked meanwhile. And one that finds nobody proves
+        nothing: a process of its list can fork and end before its turn.
+        """
+        ended: set[int] = set()
+        with closing(select.kqueue()) as queue:
+            while True:
+                listed = _pids_in_group(self._process.pid)
+                watched = {pid for pid in listed if _watch(queue, pid)}
+                reached = {pid for pid in watched if not self._spared(pid)}
+                self._kill_group()
+                if not reached and listed - watched <= ended:
+                    return
+                left = {pid for pid in reached if not self._spared(pid)}
+                while left:
+                    left -= {event.ident for event in queue.control(None, len(left))}
+                ended = (listed - watched) | reached
+
+
+def _watch(queue: select.kqueue, pid: int) -> bool:
+    """Let the queue report the end of the process. False when it has ended already."""
+    end = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+    try:
+        queue.control([end], 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _pids_in_group(group: int) -> set[int]:
+    """All at one moment, also those that have ended and are not reaped. The group is not empty."""
+    size = 64
+    while True:
+        pids = (ctypes.c_int * size)()
+        count = _libc.proc_listpgrppids(group, pids, ctypes.sizeof(pids))
+        if count <= 0:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code))
-        return info.si_pid == pid
+        if count < size:
+            return set(pids[:count])
+        size *= 2

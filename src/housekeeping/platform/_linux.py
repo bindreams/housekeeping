@@ -4,6 +4,7 @@ import errno
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from multiprocessing import connection
 from pathlib import Path
 
 import psutil
@@ -189,5 +190,29 @@ def _proc_fd_paths(pid: int, proc_root: str = "/proc", denied: list[str] | None 
 
 class ChoreProcess(ChoreSession):
     @staticmethod
-    def _has_ended(pid: int) -> bool:
-        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    @contextmanager
+    def _end_of(pid: int) -> Iterator[int | None]:
+        try:
+            end = os.pidfd_open(pid)
+        except ProcessLookupError:
+            end = None
+        try:
+            yield end
+        finally:
+            if end is not None:
+                os.close(end)
+
+    def _end_group(self) -> None:
+        """One killpg reaches every process: the kernel refuses a fork to one that has a signal.
+
+        So none is missing on the list after it.
+        """
+        self._kill_group()
+        for pid in psutil.pids():
+            if self._spared(pid):
+                continue
+            with self._end_of(pid) as end:
+                # Again, because a process can come within reach late, when root gives up its rights.
+                self._kill_group()
+                if end is not None and not self._spared(pid):
+                    connection.wait([end])

@@ -1,8 +1,13 @@
-"""Types every platform shares, and the psutil reads of the in-use snapshot."""
+"""What every platform shares: types, the wait for a chore, the psutil reads of the snapshot."""
 
 import errno
 import os
-from collections.abc import Callable
+import signal
+import socket
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from multiprocessing import connection
 from pathlib import Path
 from typing import Protocol, Self
 
@@ -88,6 +93,42 @@ class Dir(Protocol):
     def __enter__(self) -> Self: ...
 
     def __exit__(self, *exc: object) -> None: ...
+
+
+SocketPair = tuple[socket.socket, socket.socket]  # the reader and the writer
+# Seconds. One wait ends at the latest after 49 days on Windows, and after 24 on POSIX.
+_LONGEST_WAIT = 86400.0
+
+
+def ends_within(timeout: float, end: int, wakeup: SocketPair) -> bool:
+    """Whether the chore ends in this time. `end` is ready once it has.
+
+    A signal ends the wait when its handler raises. Python runs the handler only after the wait of
+    the system has returned, so a signal wakes it through `wakeup`.
+    """
+    deadline = time.monotonic() + timeout
+    with _woken_by_signals(wakeup) as signals:
+        while True:
+            left = min(max(deadline - time.monotonic(), 0), _LONGEST_WAIT)
+            ready = connection.wait([end, signals], left)
+            if end in ready:
+                return True
+            if signals in ready:
+                signals.recv(4096)
+            elif time.monotonic() >= deadline:
+                return False
+
+
+@contextmanager
+def _woken_by_signals(wakeup: SocketPair) -> Iterator[socket.socket]:
+    """The reader. It has data once a signal with a handler arrived."""
+    reader, writer = wakeup
+    writer.setblocking(False)
+    previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+    try:
+        yield reader
+    finally:
+        signal.set_wakeup_fd(previous)
 
 
 def call(proc: psutil.Process, method: str, denied: list[str] | None = None):

@@ -5,17 +5,24 @@ import fcntl
 import os
 import resource
 import signal
+import socket
 import stat
 import subprocess
-import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Self
 
 import psutil
 
-from housekeeping.platform._common import DENIED_BY_PSUTIL, OWNER, SKIP, GrantFailed
+from housekeeping.platform._common import (
+    DENIED_BY_PSUTIL,
+    OWNER,
+    SKIP,
+    GrantFailed,
+    SocketPair,
+    ends_within,
+)
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
@@ -367,13 +374,20 @@ class ChoreSession:
     """A chore in a session of its own, so that one killpg reaches its whole tree.
 
     The group ID is safe to signal only until the chore is reaped: then a foreign group can get it.
-    Each platform's subclass adds _has_ended: whether a child has ended. It does not reap it.
+    Each platform's subclass adds two methods. `_end_of(pid)` is a context manager that yields a
+    descriptor that is ready once the process has ended, or None when it has ended already. It
+    raises OSError. `_end_group` kills the group, and returns when no process of it is left that
+    this user may signal.
     """
 
-    _has_ended: Callable[[int], bool]
+    _end_of: Callable[[int], AbstractContextManager[int | None]]
+    _end_group: Callable[[Self], None]
 
-    def __init__(self, process: subprocess.Popen) -> None:
+    def __init__(self, process: subprocess.Popen, wakeup: SocketPair, resources: ExitStack) -> None:
         self._process = process
+        self._end: int | None = None  # what `_end_of` yields for the chore
+        self._wakeup = wakeup
+        self._resources = resources
         self._reaping = False
 
     @classmethod
@@ -382,46 +396,76 @@ class ChoreSession:
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:  # inherited
             # The system would reap the chore by itself, and its exit code would be lost.
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        process = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
-            start_new_session=True,
-        )  # fmt: skip
-        return cls(process)
+        with ExitStack() as stack:
+            reader, writer = map(stack.enter_context, socket.socketpair())
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
+                start_new_session=True,
+            )  # fmt: skip
+            session = cls(process, (reader, writer), stack)
+            try:
+                session._end = stack.enter_context(cls._end_of(process.pid))
+            except BaseException:
+                session.kill_tree()
+                raise
+            session._resources = stack.pop_all()
+            return session
 
     def wait(self, timeout: float) -> int:
         """The exit code. Raises subprocess.TimeoutExpired when the chore runs longer.
 
-        Not Popen.wait: a signal can interrupt it after the system has reaped the chore and
-        before Popen knows.
+        A signal ends the wait when its handler raises. Not Popen.wait: a signal can interrupt it
+        after the system has reaped the chore and before Popen knows.
         """
-        end = time.monotonic() + timeout
-        pause = 0.001
-        while not self._has_ended(self._process.pid):
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(self._process.args, timeout)
-            time.sleep(min(pause, remaining))
-            pause = min(pause * 2, 0.05)
+        if self._end is not None and not ends_within(timeout, self._end, self._wakeup):
+            raise subprocess.TimeoutExpired(self._process.args, timeout)
         return self._reap()
 
     def kill_tree(self) -> None:
-        """SIGKILL the whole session, then reap the chore.
+        """Kill the whole session. Returns when no process of it is left that this user may signal.
 
-        When `wait` has begun to reap the chore, it ended by itself, and what it left goes on.
+        When `wait` has begun to reap the chore, it ended by itself, and what it left goes on. A
+        process that cannot end, for example one that a dead network drive holds, keeps this from
+        returning, and a signal does not change that.
         """
+        self._resources.close()  # first, so that `_end_group` has free descriptors
         if not self._reaping:
             try:
-                os.killpg(self._process.pid, signal.SIGKILL)
-            except PermissionError:
-                # macOS says this also when all that is left of the group is the chore, and it has
-                # ended or is about to. Signal 0 raises again when the chore is another user's.
-                with suppress(ProcessLookupError):
-                    os.kill(self._process.pid, 0)
+                self._end_group()
+            except OSError:  # without a descriptor it cannot wait, but it can kill
+                self._kill_group()
+                self._reap()
+                raise
         self._reap()
+
+    def _kill_group(self) -> None:
+        try:
+            os.killpg(self._process.pid, signal.SIGKILL)
+        except PermissionError:
+            # macOS says this also when all that is left of the group is the chore, and it has
+            # ended or is about to. Signal 0 raises again when the chore is another user's.
+            with suppress(ProcessLookupError):
+                os.kill(self._process.pid, 0)
+
+    def _spared(self, pid: int) -> bool:
+        """Whether _kill_group does not reach this process: it lives, and has left the group or is
+        another user's. False when it has ended.
+        """
+        try:
+            if os.getpgid(pid) != self._process.pid:
+                return True
+            os.kill(pid, 0)
+        except PermissionError:
+            return True
+        except ProcessLookupError:
+            pass
+        return False
 
     def _reap(self) -> int:
         self._reaping = True  # first, because a signal can end this method at any point
-        return self._process.wait()
+        code = self._process.wait()
+        self._resources.close()
+        return code
 
     @property
     def notes(self) -> list[tuple[str, str]]:
