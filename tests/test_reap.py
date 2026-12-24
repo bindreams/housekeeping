@@ -7,7 +7,7 @@ import sys
 from datetime import timedelta
 
 import pytest
-from conftest import deny_unlink
+from conftest import deny_unlink, refuse
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, evidence, inuse, platform, trash
 from housekeeping import config as config_module
@@ -74,19 +74,6 @@ def make_unit(root, name="u1"):
 
 def busy(*units):
     return frozenset(platform.canonical(str(unit)) for unit in units)
-
-
-def refuse(monkeypatch, member, error, before=lambda: None):
-    """The move of `member` fails with `error`, right after `before` ran."""
-    real = platform.move
-
-    def move(src, dst):
-        if src == member:
-            before()
-            raise error
-        return real(src, dst)
-
-    monkeypatch.setattr(platform, "move", move)
 
 
 def seen(last_used=None, *, tracked=True, unresettable=False):

@@ -13,6 +13,7 @@ from conftest import (
     deny_unlink,
     dir_type,
     long_path,
+    refuse,
     spy_on_sync,
     unlistable,
 )
@@ -839,19 +840,6 @@ def three(tmp_path):
 
 def is_whole(unit: Path) -> bool:
     return (unit / "a" / "b" / "file").read_text() == "x" and (unit / "top").read_text() == "y"
-
-
-def refuse(monkeypatch, member: Path, error: OSError, before=lambda: None) -> None:
-    """The move of `member` fails with `error`, right after `before` ran."""
-    real = platform.move
-
-    def move(src, dst):
-        if src == member:
-            before()
-            raise error
-        return real(src, dst)
-
-    monkeypatch.setattr(platform, "move", move)
 
 
 @pytest.mark.parametrize("via", ["trash", "in place"])

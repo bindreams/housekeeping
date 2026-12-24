@@ -14,6 +14,7 @@ from conftest import (
     hold_lock,
     loading,
     long_path,
+    refuse,
     run_chore,
     simulate_now,
     stamp,
@@ -30,7 +31,6 @@ from hookfixtures import (
     tool_waits_for_lock,
     without,
 )
-from test_trash import refuse
 
 from housekeeping import platform
 from housekeeping.platform import InUse

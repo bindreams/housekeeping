@@ -351,6 +351,19 @@ def before(monkeypatch, owner, name, act, when=lambda *args: True):
     return lambda: not todo
 
 
+def refuse(monkeypatch, member: Path, error: OSError, before=lambda: None) -> None:
+    """The move of `member` fails with `error`, right after `before` ran."""
+    real = platform.move
+
+    def move(src, dst):
+        if src == member:
+            before()
+            raise error
+        return real(src, dst)
+
+    monkeypatch.setattr(platform, "move", move)
+
+
 def answer_lookups(monkeypatch, name, *, exists):
     """State whether a lookup of any path with the last name `name` finds an entry."""
     real = platform.lstat

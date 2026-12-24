@@ -16,12 +16,12 @@ from conftest import (
     deny_unlink,
     fake_tool,
     home_env,
+    refuse,
     run_chore,
     simulate_now,
     stamp,
 )
 from hookfixtures import put, snapshot, without
-from test_trash import refuse
 
 from housekeeping import config as housekeeping_config
 from housekeeping import platform
