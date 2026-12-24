@@ -354,7 +354,7 @@ The release commit and D differ only in the pin lines.
 - The chore follows a symlink at the root. It compares the symlinks that point into archives with the real path of the root.
 - The chore skips a symlink at `builds-v*`, `git-v*`, `interpreter-v*`, `python-v*`, `binaries-v*`, `osv-v*`, `archive-v*`, `simple-v*` or `flat-index-v*` in the root, and logs a warning.
 - The chore skips the night when uv holds the cache lock. A long-running uv process, such as a `uvx` MCP server, blocks the cleanup for as long as it runs.
-- An archive that no pointer names goes after 14 days. Other entries go after 2 days without use.
+- An archive that no pointer and no cached environment names goes after 14 days. Other entries go after 2 days without use.
 - A cached environment goes with its build lock `<hash>.lock`. This is safe: the chore holds the uv cache lock `<root>/.lock` exclusively while it deletes.
 - A build lock `<hash>.lock` with no environment `<hash>` beside it goes after 2 days without use, in every link mode.
 - The chore keeps every archive when it finds the symlink link mode.
@@ -369,14 +369,14 @@ The release commit and D differ only in the pin lines.
 - An entry of `environments-v*` that holds `pyvenv.cfg` or `CACHEDIR.TAG` is a virtual environment, finished or not. It goes as one unit after 2 days without use.
 - `uv run --with` and `uvx` put a virtual environment into an archive, and a pointer in `environments-v*` names that archive. An archive with `pyvenv.cfg` or `CACHEDIR.TAG` at its top is such an environment. The chore reads no symlink in any other archive.
 - A cached environment keeps the archives that it links to. uv makes such links in the symlink link mode.
-  A symlink keeps an archive when it points directly into it. A symlink that reaches an archive through another symlink keeps every archive, but only when its final target is in an archive.
+  A symlink keeps an archive when it points directly into it. A symlink whose target is itself a symlink keeps every archive when its final target is in an archive.
   A symlink from an archive into the same archive keeps nothing.
 - The chore deletes no archive that night when it cannot find every pointer, and logs the reason. This is so in these cases:
   - The chore cannot read an entry of a pointer directory or of a virtual environment, or cannot look up the target of a symlink there.
-  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, for one that reaches an archive through another symlink, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
+  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, for one whose target is itself a symlink and whose final target is in an archive, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
   - A file in a pointer directory should be a pointer and is none, for example a half-written one.
 - A symlink that names no archive, and a file that is no pointer, go with their unit after 2 days without use. The chore then deletes archives again.
-  An entry that the chore cannot read keeps the archives until you make it readable or remove it. In a virtual environment in `environments-v*`, it goes with the environment after 2 days without use.
+  An entry that the chore cannot read keeps the archives until you make it readable or remove it. On macOS and Linux, such an entry in a virtual environment in `environments-v*` goes with the environment after 2 days without use. On Windows, a directory that cannot be listed also keeps its environment.
   A virtual environment in an archive does not go while one of these cases holds. The archives then stay until you remove the entry that the log names or make it readable.
   A file or symlink directly in `wheels-v*`, `sdists-v*` or `environments-v*` belongs to no unit. Neither does a directory in `environments-v*/<hash>`, or a symlink there that names no archive. The archives then stay until you remove the entry that the log names.
 - The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
@@ -412,7 +412,7 @@ The release commit and D differ only in the pin lines.
 - It is in doubt when it cannot read an entry.
 - It is in doubt when `hooks` is a symlink.
 - It is in doubt when a symlink in `hooks` points to a directory outside `hooks`.
-- It is in doubt when a symlink in `hooks` reaches an archive through another symlink. This counts only when its final target is in an archive.
+- It is in doubt when the target of a symlink in `hooks` is itself a symlink, and its final target is in an archive.
 - It is in doubt when a pointer bucket is not a real directory.
 - It is in doubt when a symlink in a pointer bucket points to no archive.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
