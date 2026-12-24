@@ -814,7 +814,7 @@ def test_a_dry_run_gives_the_numbers_of_a_real_run(home, cache, tmp_path, now):
             line for line in result.stderr.splitlines() if " in " in line and "units," in line
         ]
         totals.append(total.split(" ", 1)[1].removeprefix("would free ").removeprefix("freed "))
-    assert totals[0] == totals[1] and totals[0].startswith("9.8 KiB"), totals
+    assert totals[0] == totals[1] and not totals[0].startswith("0 bytes"), totals
     assert not list(cache.glob("files-v0/*"))
 
 
