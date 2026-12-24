@@ -1252,17 +1252,27 @@ def test_an_entry_that_may_be_an_environment_keeps_every_archive(home, cache, tm
     assert environment.exists() and orphan.exists()
 
 
+@pytest.mark.parametrize("place", ["pypi", "pypi/foo"])
+@pytest.mark.parametrize("mark", ["CACHEDIR.TAG", "pyvenv.cfg"])
 @pytest.mark.parametrize("bucket", ["wheels-v7", "sdists-v10"])
-def test_a_tag_makes_no_environment_in_another_bucket(home, cache, tmp_path, now, bucket):
+def test_a_mark_of_an_environment_hides_no_pointer_in_another_bucket(
+    home, cache, tmp_path, now, bucket, mark, place
+):
     """The cache root holds a CACHEDIR.TAG as well."""
     held = old_archive(cache, "a1", now)
     (cache / "CACHEDIR.TAG").write_text("")
-    unit = make_dir(cache / bucket / "index" / "h")
-    (unit / "CACHEDIR.TAG").write_text("")
-    write_pointer_file(unit / "p", held)
-    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    write_pointer_file(make_dir(cache / bucket / "pypi" / "foo") / "p", held)
+    stray = cache / bucket / place / mark
+    stray.write_text("x")
+    exe = uv_with_version(tmp_path).path
+    result = chore(home, cache, now, uv_exe=exe)
     [warning] = warnings_of(result)
-    assert str(unit / "CACHEDIR.TAG") in warning and held.exists()
+    assert "the archive references are unknown" in warning and str(stray) in warning
+    assert held.exists()
+    stray.unlink()
+    result = chore(home, cache, now, uv_exe=exe)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists()
 
 
 # Virtual environments in archives -----

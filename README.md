@@ -388,7 +388,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
   An entry that the chore cannot read keeps the archives until you make it readable or remove it. On macOS and Linux, such an entry in a virtual environment in `environments-v*` goes with the environment after 2 days without use. On Windows, a directory that cannot be listed also keeps its environment.
   A virtual environment in an archive does not go while one of these cases holds. The archives then stay until you remove the entry that the log names or make it readable.
   A symlink at `wheels-v*`, `sdists-v*` or `environments-v*`, or directly in one of them, belongs to no unit. Neither does a directory in `environments-v*/<hash>`, or a symlink there that names no archive. The archives then stay until you remove the entry that the log names.
-- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
+- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment directly in `environments-v*` or in an archive, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
 
 ### npm
 

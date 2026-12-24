@@ -382,9 +382,15 @@ def test_in_an_unpacked_source_distribution_only_links_count(uv, place):
     check_that_only_links_count(uv, uv / "sdists-v9" / place)
 
 
-def test_in_a_venv_only_links_count(uv):
-    pointer(uv / "sdists-v9" / "x" / "venv" / "pyvenv.cfg", "home = x")
-    check_that_only_links_count(uv, uv / "sdists-v9" / "x" / "venv")
+@pytest.mark.parametrize("bucket", ["wheels-v7", "sdists-v9", "environments-v2"])
+def test_a_stray_venv_mark_hides_no_pointer_below_it(uv, bucket):
+    """uv puts no venv there: `in_uv_cache` gets each one apart, and reads no file in it."""
+    path = pointer(uv / bucket / "pypi" / "foo" / "p")
+    mark = pointer(uv / bucket / "pypi" / "pyvenv.cfg", "home = x")
+    archives, strays = Archives(uv), []
+    assert archives.archive_of(path) == uv / "archive-v0" / "a1"
+    found = archives.walk([uv / bucket], files=True, other=strays.append)
+    assert found == {uv / "archive-v0" / "a1": [path]} and strays == [mark]
 
 
 @pytest.mark.parametrize(

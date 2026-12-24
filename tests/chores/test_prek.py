@@ -902,6 +902,14 @@ def doubt_half_written_pointer_file(root, venv, tmp_path, now):
         stamp(path, now + 2 * DAY)
 
 
+def doubt_pointer_file_beside_a_stray_venv_mark(root, venv, tmp_path, now):
+    """The mark hides no pointer, so the archive of `p` cannot go. It is no pointer itself."""
+    unit = put(uv_dir(root), "wheels-v7", "url", "pyvenv.cfg").parent
+    write_pointer_file(unit / "p", uv_dir(root) / "archive-v0" / "a3")
+    for path in (unit, *unit.rglob("*")):
+        stamp(path, now + 2 * DAY)
+
+
 def doubt_pointer_bucket_that_is_a_symlink(root, venv, tmp_path, now):
     link(uv_dir(root), "wheels-v7", put(tmp_path, "elsewhere", "f").parent)
 
@@ -921,6 +929,7 @@ def doubt_unreadable_environments_entry(root, venv, tmp_path, now):
 DOUBTS = [
     doubt_pointer_to_elsewhere,
     doubt_half_written_pointer_file,
+    doubt_pointer_file_beside_a_stray_venv_mark,
     doubt_pointer_bucket_that_is_a_symlink,
     doubt_file_in_an_archive_through_another_link,
     doubt_link_to_the_archive_bucket,
