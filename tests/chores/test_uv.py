@@ -243,12 +243,13 @@ def test_uv_installs_offline_from_the_archive_that_the_chore_kept(
     home, cache, work, find_links, now
 ):
     make_venv(cache, find_links, work / "v", "foo", cwd=work)
+    [archive] = pointers_below(bucket(cache, "wheels"), cache).values()
     orphan = make_dir(bucket(cache, "archive") / "orphan")
-    stamp(orphan, now - 30 * DAY)
+    for each in (archive, orphan):  # old enough to go, unless a pointer names it
+        stamp(each, now - 30 * DAY)
     result = chore(home, cache, now)
     assert result.returncode == 0 and "references are unknown" not in result.stderr
     assert not orphan.exists()  # so the chore did clean the archives
-    [archive] = pointers_below(bucket(cache, "wheels"), cache).values()
     module = archive / "foo" / "__init__.py"
     module.unlink()  # the venv may share the file
     module.write_text("VALUE = 7\n")  # the wheel itself has 1
