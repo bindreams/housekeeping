@@ -23,7 +23,7 @@ DENIED_BY_PSUTIL = (psutil.AccessDenied, SystemError)
 
 
 class Note(NamedTuple):
-    """Something to log once the caller has a log for it."""
+    """Something for the caller to log."""
 
     level: int  # of `logging`
     message: str

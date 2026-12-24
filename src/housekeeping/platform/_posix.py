@@ -361,9 +361,9 @@ class ChoreSession:
     _end_of: Callable[[int], AbstractContextManager[int | None]]
 
     def __init__(
-        self, process: subprocess.Popen, signals: socket.socket, notes: list[Note]
+        self, process: subprocess.Popen, signals: socket.socket, note: Callable[[Note], None]
     ) -> None:
-        self._notes = notes
+        self._note = note
         self._process = process
         self._end: int | None = None  # what `_end_of` yields for the chore
         self._signals = signals
@@ -372,7 +372,7 @@ class ChoreSession:
     @classmethod
     def start(
         cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
-        signals: socket.socket, notes: list[Note],
+        signals: socket.socket, note: Callable[[Note], None],
     ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError."""
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:  # inherited
@@ -382,7 +382,7 @@ class ChoreSession:
             argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=cwd, env=env,
             start_new_session=True,
         )  # fmt: skip
-        session = cls(process, signals, notes)
+        session = cls(process, signals, note)
         try:
             session._end = session._resources.enter_context(cls._end_of(process.pid))
         except BaseException:
@@ -406,7 +406,7 @@ class ChoreSession:
     def kill_tree(self) -> None:
         """Kill every process of the group and reap the chore. The others may still be ending.
 
-        An error of the system goes to `notes`. The chore may then still run, and is not reaped.
+        An error of the system goes to `note`. The chore may then still run, and is not reaped.
         Not killed: a process that this user may not signal, and what it starts. A process that
         changes its group during the kill may be missed. A chore whose first process cannot end, for
         example because a dead network drive holds it, or is another user's while a child is not,
@@ -417,7 +417,7 @@ class ChoreSession:
             self.finish()
         except OSError as error:
             problem = "The runner cannot kill the chore, which may still run"
-            self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
+            self._note(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _kill(self) -> None:
         self._kill_group()  # one is enough on Linux, where a fork fails that a signal interrupts

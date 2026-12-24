@@ -891,10 +891,10 @@ class ChoreProcess:
 
     def __init__(
         self, process: subprocess.Popen, job: int, signals: socket.socket,
-        notes: list[Note], resources: ExitStack,
+        note: Callable[[Note], None], resources: ExitStack,
     ) -> None:  # fmt: skip
         self._process = process
-        self._notes = notes
+        self._note = note
         self._job = job
         self._signals = signals
         self._resources = resources
@@ -903,7 +903,7 @@ class ChoreProcess:
     @classmethod
     def start(
         cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
-        signals: socket.socket, notes: list[Note],
+        signals: socket.socket, note: Callable[[Note], None],
     ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError.
 
@@ -930,7 +930,7 @@ class ChoreProcess:
                 process.kill()
                 process.wait()
                 raise
-            return cls(process, job, signals, notes, stack.pop_all())
+            return cls(process, job, signals, note, stack.pop_all())
 
     def wait(self, timeout: float) -> None:
         """Return once the chore has ended. Raises subprocess.TimeoutExpired when it runs longer.
@@ -951,25 +951,22 @@ class ChoreProcess:
         """Kill the tree. Returns when every process of it that this user may open has ended, with
         its files and locks free.
 
-        `notes` names the others. A process that cannot end, for example one that a driver holds,
-        keeps this from returning, and a signal does not change that. An error of the system goes to
-        `notes`. The chore may then still run, until Windows has ended what was in its job.
+        `note` gets the names of the others. A process that cannot end, for example one that a
+        driver holds, keeps this from returning, and a signal does not change that. An error of the
+        system goes to `note`. The chore may then still run, until Windows has ended what was in its
+        job.
         """
         try:
             self._end_tree()
         except OSError as error:
             problem = "The runner cannot see the end of the chore, which may still run"
-            self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
+            self._note(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _end_tree(self) -> None:
         try:
             self._end_all(self._job)
         finally:
             self._resources.close()
-            if self._refused:
-                names = ", ".join(f"{name} ({pid})" for pid, name in self._refused.items())
-                why = "The runner cannot see the end of these processes of the chore"
-                self._notes.append(Note(logging.WARNING, f"{why}. They deny access: {names}"))
 
     def _end_all(self, job: int) -> None:
         """A process that is ending is not on the list of the job. So all processes of the system
@@ -998,12 +995,16 @@ class ChoreProcess:
             looked = True
 
     def _opened(self, pid: int, job: int, handles: ExitStack) -> int | None:
-        """A handle on a process from the list of the job. One that refuses is kept for `notes`."""
+        """A handle on a process from the list of the job. `note` gets one that refuses."""
         try:
             return handles.enter_context(_win32.process_in_job(pid, job))
         except PermissionError:
             with suppress(psutil.NoSuchProcess):
-                self._refused[pid] = command(psutil.Process(pid))
+                name = command(psutil.Process(pid))
+                if self._refused.get(pid) != name:  # it is on the list of each round
+                    self._refused[pid] = name
+                    problem = "The runner cannot see the end of a process that denies access"
+                    self._note(Note(logging.WARNING, f"{problem}: {name} ({pid})"))
             return None
 
 

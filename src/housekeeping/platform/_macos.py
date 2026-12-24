@@ -373,14 +373,14 @@ class ChoreProcess(ChoreSession):
             yield queue.fileno() if _watch(queue, pid) else None
 
     def _kill(self) -> None:
-        """`notes` names the processes that did not end within the limit."""
+        """`note` gets the names of the processes that did not end within the limit."""
         self._resources.close()  # first, so that the kill has free descriptors
         try:
             self._kill_until_ended()
         except OSError as error:
             self._kill_group()
             problem = "The runner killed the chore, but cannot see whether a child process is left"
-            self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
+            self._note(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _kill_until_ended(self) -> None:
         """Kill until a list of the group has only processes that had ended before it was made, as
@@ -389,7 +389,7 @@ class ChoreProcess(ChoreSession):
         One killpg can miss a child that is forked meanwhile. And one that finds nobody proves
         nothing: a process of its list can fork and end before its turn.
 
-        After the limit, no round waits. One that has not ended by then is named in `notes` and
+        After the limit, no round waits. One that has not ended by then is named to `note` and
         no longer looked at, so the rounds end once a list has nobody new.
         """
         deadline = time.monotonic() + _END_LIMIT
@@ -416,7 +416,7 @@ class ChoreProcess(ChoreSession):
         if stuck:
             pids = ", ".join(map(str, sorted(stuck)))
             problem = "These processes of the chore did not end after the kill"
-            self._notes.append(Note(logging.ERROR, f"{problem}: {pids}"))
+            self._note(Note(logging.ERROR, f"{problem}: {pids}"))
 
     def _spared(self, pid: int) -> bool:
         """Whether _kill_group does not reach this process: it lives, and has left the group or is

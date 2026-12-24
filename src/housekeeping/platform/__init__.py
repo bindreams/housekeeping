@@ -43,8 +43,8 @@ exit code. Otherwise kill_tree kills the group. Only one of the two is called, a
 `wait` may a signal handler raise. On POSIX, a killed process may still be ending when kill_tree
 returns, and what an ended chore leaves running goes on after `finish`. On Windows, both return when
 the tree has ended, and it also ends with the runner, however that ends.
-`notes`, a list that `start` takes: it gets a `Note` for what to log about the end, also when `start`
-raises.
+`note`, a function that `start` takes: it gets each `Note` about the end at once, because the wait
+for the end has no limit. Also when `start` raises. It must not raise.
 TERMINATION_SIGNALS: the signals that the runner turns into an exit.
 readlink(path): os.readlink, for any path that lstat accepts, in the platform's plain spelling.
 EINVAL for what is no link, and another OSError for a link whose target cannot be known.

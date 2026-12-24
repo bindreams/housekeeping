@@ -66,7 +66,8 @@ def run(
 
     The time limit is a failure bound on a process that might never exit.
     On expiry, on a termination signal, or on any exception while waiting, the chore is killed with
-    its child processes, and reaped. `logger` gets the errors and warnings of the kill.
+    its child processes, and reaped. The wait for its end has no limit, so `logger` gets the
+    reason and each problem of the kill at once.
     """
     global _held, _first
     _first = None
@@ -87,37 +88,35 @@ def _run(
     timeout: float,
     logger: logging.Logger,
 ) -> str:
-    notes: list[Note] = []
+    def log(note: Note) -> None:
+        logger.log(note.level, note.message)
+
     with ExitStack() as stack:
-        stack.callback(_log, logger, notes)
         try:
             signals = stack.enter_context(woken_by_signals())
-            process = ChoreProcess.start(
-                argv, env=env, cwd=cwd, out=out, signals=signals, notes=notes
-            )
+            process = ChoreProcess.start(argv, env=env, cwd=cwd, out=out, signals=signals, note=log)
         except OSError as error:
             return f"cannot start ({error})"
         try:
             _wait(process, timeout)
         except BaseException as error:
             # An interrupt or a termination must not leave the chore running after the runner ends.
-            process.kill_tree()
+            status = None
             if isinstance(error, subprocess.TimeoutExpired):
-                return "timed out"
-            if isinstance(error, OSError):
-                return f"cannot wait ({error})"
-            raise
+                status = "timed out"
+            elif isinstance(error, OSError):
+                status = f"cannot wait ({error})"
+            logger.info(f"The runner kills the chore: {status or 'the runner ends'}")
+            process.kill_tree()
+            if status is None:
+                raise
+            return status
         try:
             code = process.finish()
         except OSError as error:
-            notes.append(Note(logging.ERROR, f"The runner cannot see how the chore ended: {error}"))
+            logger.error(f"The runner cannot see how the chore ended: {error}")
             return "exit code unknown"
     return "ok" if code == 0 else f"exit {code}"
-
-
-def _log(logger: logging.Logger, notes: list[Note]) -> None:
-    for note in notes:
-        logger.log(note.level, note.message)
 
 
 def _wait(process: ChoreProcess, timeout: float) -> None:

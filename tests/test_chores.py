@@ -601,6 +601,53 @@ def test_what_the_kill_after_a_failed_start_cannot_see_is_logged(monkeypatch, li
     assert "a child process is left" in _only_error(caplog)
 
 
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [(OSError("boom"), "cannot wait (boom)"), (KeyboardInterrupt(), "the runner ends")],
+)
+def test_the_log_says_why_the_runner_kills_a_chore(monkeypatch, line, caplog, error, reason):
+    def wait(self, timeout):
+        raise error
+
+    caplog.set_level(logging.INFO, logger=LOGGER.name)
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    with suppress(KeyboardInterrupt):
+        assert _run("import signal; signal.pause()", line) == reason
+    assert caplog.messages == [f"The runner kills the chore: {reason}"]
+
+
+@pytest.mark.parametrize(
+    "names_the_chore",
+    [pytest.param(True, marks=pytest.mark.macos), pytest.param(False, marks=pytest.mark.linux)],
+)
+def test_the_log_is_complete_before_the_runner_waits_for_a_chore_that_does_not_end(
+    monkeypatch, line, caplog, names_the_chore
+):
+    """The kill does not reach the chore, which ends once the log has been read."""
+    chore, logged = [], []
+
+    def wait(self, timeout):
+        chore.append(_pid_of_chore(line[0]))
+        raise subprocess.TimeoutExpired("chore", timeout)
+
+    def read_the_log():
+        logged.extend(caplog.messages)
+        line[0].sendall(b"y")
+
+    caplog.set_level(logging.INFO, logger=LOGGER.name)
+    monkeypatch.setattr(ChoreProcess, "wait", wait)
+    monkeypatch.setattr(os, "killpg", lambda group, signum: None)
+    if names_the_chore:
+        monkeypatch.setattr(sys.modules[ChoreProcess.__module__], "_END_LIMIT", 0.0)
+    before(monkeypatch, ChoreProcess, "finish", read_the_log)
+    assert _run(LEAVES_NOTHING + "; os.read(1, 1)", line) == "timed out"
+    expected = ["The runner kills the chore: timed out"]
+    if names_the_chore:
+        expected.append(f"These processes of the chore did not end after the kill: {chore[0]}")
+    assert logged == expected
+    assert caplog.messages == expected
+
+
 # Descriptors ==========================================================================
 
 
