@@ -367,12 +367,17 @@ The release commit and D differ only in the pin lines.
 - Put `UV_LINK_MODE` into the scheduler file. Also put `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `UV_CONFIG_FILE` there, each one that you set.
   The scheduler does not read the shell profile, and the chore reads these variables from its own environment.
 - An entry of `environments-v*` that holds `pyvenv.cfg` or `CACHEDIR.TAG` is a virtual environment, finished or not. It goes as one unit after 2 days without use.
-  The chore reads no file in it, but a symlink from it into an archive keeps that archive.
+- `uv run --with` and `uvx` put a virtual environment into an archive, and a pointer in `environments-v*` names that archive. An archive with `pyvenv.cfg` or `CACHEDIR.TAG` at its top is such an environment. The chore reads no symlink in any other archive.
+- A cached environment keeps the archives that it links to. uv makes such links in the symlink link mode.
+  A symlink keeps an archive when it points directly into it. A symlink that reaches an archive through another symlink keeps every archive, but only when its final target is in an archive.
+  A symlink from an archive into the same archive keeps nothing.
 - The chore deletes no archive that night when it cannot find every pointer, and logs the reason. This is so in these cases:
-  - The chore cannot read an entry of a pointer directory.
-  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
+  - The chore cannot read an entry of a pointer directory or of a virtual environment, or cannot look up the target of a symlink there.
+  - A symlink in a pointer directory names no archive. In a virtual environment, this counts only for a symlink to a directory outside that environment, for one that reaches an archive through another symlink, and on Windows also for a symlink that the chore cannot compare with the cache, such as one to a network share.
   - A file in a pointer directory should be a pointer and is none, for example a half-written one.
-- Such a file or symlink goes with its unit after 2 days without use, and the chore then deletes archives again.
+- A symlink that names no archive, and a file that is no pointer, go with their unit after 2 days without use. The chore then deletes archives again.
+  An entry that the chore cannot read keeps the archives until you make it readable or remove it. In a virtual environment in `environments-v*`, it goes with the environment after 2 days without use.
+  A virtual environment in an archive does not go while one of these cases holds. The archives then stay until you remove the entry that the log names or make it readable.
   A file or symlink directly in `wheels-v*`, `sdists-v*` or `environments-v*` belongs to no unit. Neither does a directory in `environments-v*/<hash>`, or a symlink there that names no archive. The archives then stay until you remove the entry that the log names.
 - The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a virtual environment, or in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
 
@@ -407,6 +412,7 @@ The release commit and D differ only in the pin lines.
 - It is in doubt when it cannot read an entry.
 - It is in doubt when `hooks` is a symlink.
 - It is in doubt when a symlink in `hooks` points to a directory outside `hooks`.
+- It is in doubt when a symlink in `hooks` reaches an archive through another symlink. This counts only when its final target is in an archive.
 - It is in doubt when a pointer bucket is not a real directory.
 - It is in doubt when a symlink in a pointer bucket points to no archive.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.

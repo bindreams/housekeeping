@@ -1149,6 +1149,24 @@ def test_a_link_from_an_environment_to_a_directory_outside_keeps_every_archive_u
     assert not orphan.exists()
 
 
+@pytest.mark.posix  # mode bits: on Windows, the handle that denies a read denies the delete too
+def test_an_unreadable_directory_keeps_the_archives_until_its_environment_goes(
+    home, cache, tmp_path, now
+):
+    environment = make_environment(cache, tmp_path)
+    orphan = old_archive(cache, "a1", now)
+    make_dir(environment / "lib" / "hidden").chmod(0)
+    exe = uv_with_version(tmp_path).path
+    for night in (now, now + 3 * DAY):
+        assert environment.exists()
+        result = chore(home, cache, night, uv_exe=exe)
+        assert result.returncode == 1 and "references are unknown" in result.stderr
+        assert orphan.exists()
+    assert not environment.exists()
+    result = chore(home, cache, now + 4 * DAY, uv_exe=exe)
+    assert result.returncode == 0 and not orphan.exists()
+
+
 @pytest.mark.parametrize("bucket", ["environments-v2", "archive-v0"])
 def test_a_link_from_an_environment_that_reaches_an_archive_through_another_keeps_every_archive(
     home, cache, tmp_path, now, bucket
