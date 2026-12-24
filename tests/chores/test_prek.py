@@ -234,7 +234,6 @@ def test_prek_pointer_keeps_its_archive_and_prek_recovers(home, tmp_path, now):
 def pausing_project(home, tmp_path):
     """A `make_pausing_project` and the environment that runs prek on it."""
     env = tool_env(tmp_path, home)
-    env |= {"HK_READY": str(tmp_path / "ready"), "HK_RELEASE": str(tmp_path / "release")}
     return env, make_pausing_project(env, tmp_path / "project")
 
 
@@ -260,7 +259,6 @@ def test_prek_waits_while_the_chore_holds_the_cache_lock(home, tmp_path):
 
 
 @pytest.mark.prek
-@pytest.mark.posix  # paused_in_hook uses FIFOs and killpg
 def test_running_prek_keeps_the_chore_out(home, tmp_path, now):
     """prek holds a shared flock on `<cache>/.lock` while it runs, and the chore's exclusive
     flock of the same file finds it busy."""

@@ -2,14 +2,15 @@
 
 import json
 import os
-import queue
 import select
-import signal
+import shlex
+import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from conftest import hold_lock, home_env
@@ -113,22 +114,58 @@ def seed_state(home: Path, chore: str, units, at: float) -> None:
     path.write_text(json.dumps(state))
 
 
-def output_of(child: subprocess.Popen) -> queue.SimpleQueue:
-    """The stdout of `child` in chunks, then b"" at its end.
+def output_of(child: subprocess.Popen) -> socket.socket:
+    """The stdout of `child` as a socket, which ends where the output does.
 
-    A thread reads the pipe, because `select` on Windows takes no pipe.
+    A thread copies it, because `select` on Windows takes no pipe.
     """
-    chunks = queue.SimpleQueue()
+    ours, theirs = socket.socketpair()
 
-    def read():
-        with child.stdout as pipe:
+    def copy():
+        with child.stdout as pipe, theirs, suppress(ConnectionError):  # the test closed its end
             while chunk := pipe.read1(4096):
-                chunks.put(chunk)
-        chunks.put(b"")
+                theirs.sendall(chunk)
 
     # A daemon: a process that the tool leaves behind can hold the pipe open.
-    threading.Thread(target=read, daemon=True).start()
-    return chunks
+    threading.Thread(target=copy, daemon=True).start()
+    return ours
+
+
+@contextmanager
+def started(argv, env, cwd):
+    """Run the tool. Give it and its output as a socket. A failure in the block kills it."""
+    child = subprocess.Popen(
+        argv,
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    with output_of(child) as out:
+        try:
+            yield child, out
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+
+
+def finish(child: subprocess.Popen, out: socket.socket, output: bytes) -> str:
+    """Wait until the tool of `started` ends, which must pass. Return `output` and the rest of it.
+
+    The test fails after FAILURE_BOUND without output or an end.
+    """
+    out.settimeout(FAILURE_BOUND)
+    try:
+        while chunk := out.recv(4096):
+            output += chunk
+        child.wait(timeout=FAILURE_BOUND)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise AssertionError(f"the tool did not end in {FAILURE_BOUND} s: {output!r}") from None
+    text = output.decode(errors="replace")
+    assert child.returncode == 0, text
+    return text
 
 
 def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
@@ -139,72 +176,60 @@ def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
     once the lock was free.
     """
     output = b""
-    with hold_lock(lock):
-        child = subprocess.Popen(
-            argv,
-            env=env,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        chunks = output_of(child)
-        try:
+    with ExitStack() as held:
+        held.enter_context(hold_lock(lock))
+        with started(argv, env, cwd) as (child, out):
+            out.settimeout(FAILURE_BOUND)
             while message.encode() not in output:
                 try:
-                    chunk = chunks.get(timeout=FAILURE_BOUND)
-                except queue.Empty:
+                    chunk = out.recv(4096)
+                except TimeoutError:
                     raise AssertionError(
                         f"no {message!r} in {FAILURE_BOUND} s: {output!r}"
                     ) from None
                 assert chunk, f"the tool ended without {message!r}: {output!r}"
                 output += chunk
-        except BaseException:
-            child.kill()
-            raise
-    try:
-        while chunk := chunks.get(timeout=FAILURE_BOUND):
-            output += chunk
-        child.wait(timeout=FAILURE_BOUND)
-    except (queue.Empty, subprocess.TimeoutExpired):
-        child.kill()
-        raise AssertionError(
-            f"{argv} did not end in {FAILURE_BOUND} s after the lock was free: {output!r}"
-        ) from None
-    assert child.returncode == 0, output.decode(errors="replace")
-    return output.decode(errors="replace")
+            held.close()
+            return finish(child, out, output)
 
 
-PAUSING_CONFIG = """\
+# The hook connects to the test, and goes on when the test closes the connection.
+PAUSE = """\
+import os, socket
+with socket.create_connection(("127.0.0.1", int(os.environ["PAUSE_PORT"]))) as line:
+    line.recv(1)
+"""
+
+
+def make_pausing_project(env, directory: Path) -> Path:
+    """A project whose hook runs PAUSE. No network."""
+    make_repo(env, directory)
+    (directory / "pause.py").write_text(PAUSE)
+    entry = json.dumps(f"{shlex.quote(Path(sys.executable).as_posix())} pause.py")
+    config = f"""\
 repos:
   - repo: local
     hooks:
       - id: pause
         name: pause
-        entry: sh -c 'echo > "$HK_READY"; read line < "$HK_RELEASE"'
+        entry: {entry}
         language: system
         pass_filenames: false
         always_run: true
 """
-
-
-def make_pausing_project(env, directory: Path) -> Path:
-    """A project whose hook writes a line to the FIFO `$HK_READY`, then waits for a line from
-    the FIFO `$HK_RELEASE`. No network."""
-    make_repo(env, directory)
-    (directory / ".pre-commit-config.yaml").write_text(PAUSING_CONFIG)
+    (directory / ".pre-commit-config.yaml").write_text(config)
     git(env, directory, "add", ".")
     git(env, directory, "commit", "-q", "-m", "init")
     return directory
 
 
-def hook_started(ready: int) -> bool:
-    """Whether the `make_pausing_project` hook wrote to `$HK_READY`, whose read end is `ready`."""
+def hook_started(ready: socket.socket) -> bool:
+    """Whether the hook of `paused_in_hook` has connected to `ready`."""
     readable, _, _ = select.select([ready], [], [], 0)
     return bool(readable)
 
 
-def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: int) -> None:
+def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: socket.socket) -> None:
     """Wait until `/proc/locks` shows `child` blocked on a flock of `lock`. Linux only.
 
     Fail when the hook of `paused_in_hook` starts or the child ends first, or after FAILURE_BOUND.
@@ -235,60 +260,29 @@ def paused_in_hook(argv, env, cwd, *, before_hook=None):
     """Run the tool on a `make_pausing_project` until its hook starts. The block runs while
     the hook waits. Then the hook goes on, and the tool must pass.
 
-    The test holds both ends of each FIFO, so no open blocks and no read sees an end of file.
-    `before_hook(child, ready)` runs once the tool has started, with the read end of
-    `$HK_READY`, and brings its own bound. The test fails after FAILURE_BOUND of silence from
-    the tool before its hook starts, and when the tool runs FAILURE_BOUND in all after release.
+    `before_hook(child, ready)` runs once the tool has started, with the socket to which the hook
+    will connect, and brings its own bound. The test fails after FAILURE_BOUND of silence from
+    the tool.
 
-    On a failure the tool and its hook, one process group, are killed while the FIFO ends are
-    still open: a hook that opened a FIFO after the test closed its end would block forever.
+    On a failure the tool is killed. Its hook ends as well, because every socket is closed.
     """
-    for name in ("HK_READY", "HK_RELEASE"):
-        os.mkfifo(env[name])
-    fds = [
-        os.open(env[name], mode | os.O_NONBLOCK)
-        for name in ("HK_READY", "HK_RELEASE")
-        for mode in (os.O_RDONLY, os.O_WRONLY)  # a FIFO opens for writing once it has a reader
-    ]
-    ready, release = fds[0], fds[3]
-    child = subprocess.Popen(
-        argv,
-        env=env,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
     output = b""
-    try:
-        if before_hook:
-            before_hook(child, ready)
-        out = child.stdout.fileno()
-        while True:
-            readable, _, _ = select.select([ready, out], [], [], FAILURE_BOUND)
-            assert readable, f"the hook did not start in {FAILURE_BOUND} s: {output!r}"
-            if ready in readable:
-                break
-            chunk = os.read(out, 4096)
-            assert chunk, f"the tool ended before its hook started: {output!r}"
-            output += chunk
-        yield
-        os.write(release, b"\n")
-        rest, _ = child.communicate(timeout=FAILURE_BOUND)
-    except BaseException:
-        if child.returncode is None:  # once reaped, the group id may name another group
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # the whole group has ended
-        child.wait()
-        raise
-    finally:
-        child.stdout.close()
-        for fd in fds:
-            os.close(fd)
-    assert child.returncode == 0, (output + rest).decode(errors="replace")
+    with socket.create_server(("127.0.0.1", 0)) as ready:
+        env = {**env, "PAUSE_PORT": str(ready.getsockname()[1])}
+        with started(argv, env, cwd) as (child, out):
+            if before_hook:
+                before_hook(child, ready)
+            while True:
+                readable, _, _ = select.select([ready, out], [], [], FAILURE_BOUND)
+                assert readable, f"the hook did not start in {FAILURE_BOUND} s: {output!r}"
+                if ready in readable:
+                    break
+                chunk = out.recv(4096)
+                assert chunk, f"the tool ended before its hook started: {output!r}"
+                output += chunk
+            with ready.accept()[0]:
+                yield
+            finish(child, out, output)
 
 
 # Trees -----
