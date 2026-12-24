@@ -1299,7 +1299,7 @@ FIRST = ["record", "sibling-dirs", "housekeeping"]
 
 
 def new_process(monkeypatch):
-    monkeypatch.setattr(sibling_dirs, "_durable", set())
+    monkeypatch.setattr(sibling_dirs, "_durable", {})
 
 
 def test_each_directory_is_synced_once_for_many_units(tmp_path, syncs):
@@ -1307,7 +1307,7 @@ def test_each_directory_is_synced_once_for_many_units(tmp_path, syncs):
         remove(make_tree(tmp_path / "cache" / name), make_config())
     assert syncs == FIRST
     remove(make_tree(tmp_path / "other" / "unit"), make_config())
-    assert syncs == [*FIRST, "record", "sibling-dirs"]
+    assert syncs == [*FIRST, *FIRST]
 
 
 def test_records_of_earlier_runs_are_synced_together(tmp_path, monkeypatch, syncs):
@@ -1318,7 +1318,7 @@ def test_records_of_earlier_runs_are_synced_together(tmp_path, monkeypatch, sync
     syncs.clear()
     for name in "abc":
         remove(make_tree(tmp_path / name / "unit"), make_config())
-    assert syncs == ["sibling-dirs", "housekeeping"]
+    assert syncs == FIRST[1:]
 
 
 def test_a_record_that_another_run_makes_later_is_synced(tmp_path, monkeypatch, syncs):
@@ -1328,7 +1328,26 @@ def test_a_record_that_another_run_makes_later_is_synced(tmp_path, monkeypatch, 
         remove(make_tree(tmp_path / "b" / "unit"), make_config())
     syncs.clear()
     remove(make_tree(tmp_path / "b" / "unit"), make_config())
-    assert syncs == ["sibling-dirs"]
+    assert syncs == FIRST[1:]
+
+
+@pytest.mark.parametrize("lost", ["record", "directory"])
+@pytest.mark.parametrize("next_unit", ["same parent", "new parent"])
+def test_a_record_that_another_run_wrote_again_is_not_taken_as_synced(
+    tmp_path, syncs, lost, next_unit
+):
+    """The user deletes what this run synced, and another run has not synced it yet."""
+    remove(make_tree(tmp_path / "a" / "unit"), make_config())
+    [record] = records()
+    content = record.read_bytes()
+    # Moved, not deleted: the new file then has another inode for certain.
+    (record if lost == "record" else record.parent).rename(tmp_path / "deleted")
+    record.parent.mkdir(exist_ok=True)
+    record.write_bytes(content)
+    syncs.clear()
+    known = next_unit == "same parent"
+    remove(make_tree(tmp_path / ("a" if known else "b") / "unit"), make_config())
+    assert syncs == (FIRST[1:] if known else FIRST)
 
 
 @pytest.mark.parametrize("damage", ["record deleted", "record changed", "directory deleted"])
@@ -1344,7 +1363,7 @@ def test_a_lost_record_is_written_and_synced_again(unit, syncs, damage):
     syncs.clear()
     remove(unit, make_config())
     assert record.read_bytes() == os.fsencode(unit.parent)
-    assert syncs == (FIRST if damage == "directory deleted" else FIRST[:2])
+    assert syncs == FIRST
 
 
 def test_a_sync_that_failed_is_done_again(unit, monkeypatch, syncs):

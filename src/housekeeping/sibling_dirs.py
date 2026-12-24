@@ -11,6 +11,7 @@ A record is <state>/sibling-dirs/<sha256 of the path>, and holds the path.
 import hashlib
 import os
 import re
+from contextlib import suppress
 from pathlib import Path
 
 from housekeeping import platform
@@ -20,42 +21,38 @@ from housekeeping.state import write_atomically
 _RECORD_NAME = re.compile(r"[0-9a-f]{64}")
 
 
-# The records, and their directory, whose names this process has synced. On macOS each sync
-# flushes the whole drive, and a chore can delete tens of thousands of units in place.
-_durable: set[Path] = set()
+_Identity = tuple[int, int, int]
+
+# The records whose names this process has synced. On macOS each sync flushes the whole drive, and a
+# chore can delete tens of thousands of units in place. A record that the user deleted and another
+# run wrote again has another identity: its name, and that of the directory, may not be synced.
+_durable: dict[Path, _Identity] = {}
 
 
 def remember(parent: Path) -> None:
     """Record the directory, given by its real path. On return the record survives a power loss."""
     path = os.fsencode(parent)
-    directory = _directory()
-    record = directory / _name(path)
+    record = _directory() / _name(path)
     try:
         recorded(record)
     except OSError:  # missing, or damaged, which would hide the sibling from every purge
-        _durable.discard(record)
-        if _make(directory):
-            _durable.discard(directory)
         write_atomically(record, path)
-    if directory not in _durable:
+    seen = {record: _identity(record)}  # before the sync, which covers nothing that comes later
+    if _durable.get(record) == seen[record]:
+        return
+    if not _durable:
         # Runs before this one can have left records that they did not sync. One sync is for all.
-        found = records()
-        _sync(directory)
-        _sync(state_dir())
-        _durable.update([directory, *found])
-    elif record not in _durable:
-        _sync(directory)
-        _durable.add(record)
+        for other in records():
+            with suppress(FileNotFoundError):  # the user deleted it just now
+                seen[other] = _identity(other)
+    _sync(record.parent)
+    _sync(state_dir())
+    _durable.update(seen)
 
 
-def _make(directory: Path) -> bool:
-    """Whether the directory was missing, for example because the user deleted it during the run."""
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        directory.mkdir()
-    except FileExistsError:
-        return False
-    return True
+def _identity(record: Path) -> _Identity:
+    info = record.stat()  # the time too, because a new file can get the inode of a deleted one
+    return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
 def _sync(directory: Path) -> None:
