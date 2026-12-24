@@ -1143,6 +1143,30 @@ def claimed_in_vain(via, unit, base, config, monkeypatch) -> Path:
     return entry
 
 
+@pytest.mark.parametrize("run", ["remove", "purge"])
+def test_a_delete_in_a_directory_that_another_process_holds_is_no_error(
+    unit, base, monkeypatch, capsys, via, config, run
+):
+    if run == "purge":
+        claimed_in_vain(via, unit, base, config, monkeypatch)
+
+    def refused(path, **options):
+        raise InUse(errno.EBUSY, "held by another process", str(path))
+
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        hold = lambda: patch.setattr(platform, "open_dir", refused)
+        before(patch, trash, "_delete", hold)
+        if run == "remove":
+            assert remove(unit, config).removed == (0,)
+        else:
+            assert purge(config) == []
+    assert "held by another process" in capsys.readouterr().err
+    assert not unit.exists() and len(left(via, unit, base)) == 1
+    assert purge(config) == []
+    assert left(via, unit, base) == []
+
+
 def test_a_leftover_is_claimed_once(unit, base, monkeypatch, via, config):
     """A rename on every run would change the times of the directory around it for good."""
     entry = claimed_in_vain(via, unit, base, config, monkeypatch)

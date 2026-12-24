@@ -311,6 +311,8 @@ def _delete(top: Path, *, grantable: bool) -> None:
         root = platform.open_dir(top.parent, grantable=grantable)
     except FileNotFoundError:
         return
+    except InUse:
+        raise
     except OSError as error:
         raise Leftover(error.errno, f"{top.parent}: {error.strerror}") from error
     stack: list[_Open] = []
