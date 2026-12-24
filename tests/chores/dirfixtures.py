@@ -1,5 +1,4 @@
-"""Helpers for the directory-only chore tests: huggingface, bazelisk, diffoci, cargo-xwin and
-vscode-cpptools."""
+"""Helpers for the directory-only chore tests: bazelisk, diffoci, cargo-xwin and vscode-cpptools."""
 
 import importlib.util
 import json

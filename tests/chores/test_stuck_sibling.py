@@ -43,7 +43,6 @@ CASES = {
     "pre-commit": Case(("repoabc", "patch1.patch")),
     "npm": Case(("content-v2/sha512/aa/bb/x", "index-v5/aa/bb/x", "tmp/x")),
     "brew": Case(("downloads/x",), asks_tool=True),
-    "huggingface": Case(("hub/models--org--x", "xet/x")),
     "bazelisk": Case(("downloads/sha256/x", "downloads/metadata/x", "downloads/_tmp/x")),
     "diffoci": Case(("blobs", "diffoci.db")),
     "cargo-xwin": Case(("xwin",)),

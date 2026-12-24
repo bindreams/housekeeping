@@ -37,11 +37,6 @@ CASES = {
     "rustup-key": case("rustup", key=ROOT),
     "rustup-env": case("rustup", env={"RUSTUP_HOME": "$FILE"}),
     "cargo": case("cargo", env={"CARGO_HOME": "$FILE"}),
-    "huggingface-key": case("huggingface", key=ROOT),
-    "huggingface-home": case("huggingface", env={"HF_HOME": "$FILE"}),
-    "huggingface-hub": case("huggingface", env={"HF_HUB_CACHE": "$FILE"}),
-    "huggingface-xet": case("huggingface", env={"HF_XET_CACHE": "$FILE"}),
-    "huggingface-hub-below-key": case("huggingface", "root/hub", key={"root": "$PARENT"}),
     "bazelisk-key": case("bazelisk", key=ROOT),
     "bazelisk-env": case("bazelisk", env={"BAZELISK_HOME": "$FILE"}),
     "diffoci-key": case("diffoci", key=ROOT),
@@ -76,95 +71,3 @@ def test_a_root_that_is_a_regular_file_is_an_error(name, home, now, tmp_path):
     assert result.returncode == 1, result.stderr
     assert f"{file} is not a directory" in result.stderr
     assert file.read_text() == "x"
-
-
-# A bad root skips only itself --------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Apart:
-    """One root is a regular file. Another root has an idle unit that the chore deletes.
-
-    `bad` and `good` are relative to the temp directory. In `key` and `env`, `$BAD` is the file,
-    `$BAD_PARENT` its directory and `$GOOD_ROOT` the directory `good_root`.
-    """
-
-    chore: str
-    bad: str  # the regular file
-    good: str  # a file in the idle unit, which is its directory
-    key: dict[str, str] = field(default_factory=dict)
-    env: dict[str, str] = field(default_factory=dict)
-    good_root: str = ""
-
-
-def apart(chore, bad, good, *, key=None, env=None, good_root=""):
-    return Apart(chore, bad, good, key or {}, env or {}, good_root)
-
-
-APART = {
-    "huggingface-hub-is-file": apart(
-        "huggingface",
-        "hub-file",
-        "home/.cache/huggingface/xet/old/chunk",
-        env={"HF_HUB_CACHE": "$BAD"},
-    ),
-    "huggingface-xet-is-file": apart(
-        "huggingface",
-        "xet-file",
-        "home/.cache/huggingface/hub/models--org--old/blob",
-        env={"HF_XET_CACHE": "$BAD"},
-    ),
-    "huggingface-hub-below-key-is-file": apart(
-        "huggingface",
-        "root/hub",
-        "root/xet/old/chunk",
-        key={"root": "$BAD_PARENT"},
-    ),
-    "huggingface-home-is-file-hub-set-apart": apart(
-        "huggingface",
-        "home-file",
-        "other/hub/models--org--old/blob",
-        env={"HF_HOME": "$BAD", "HF_HUB_CACHE": "$GOOD_ROOT"},
-        good_root="other/hub",
-    ),
-    "huggingface-home-is-file-xet-set-apart": apart(
-        "huggingface",
-        "home-file",
-        "other/xet/old/chunk",
-        env={"HF_HOME": "$BAD", "HF_XET_CACHE": "$GOOD_ROOT"},
-        good_root="other/xet",
-    ),
-}
-
-
-@pytest.mark.parametrize("name", APART)
-def test_a_bad_root_skips_only_itself(name, home, now, tmp_path):
-    """The error is reported on each night, and the idle units of the other roots go."""
-    case = APART[name]
-    bad = tmp_path / case.bad
-    bad.parent.mkdir(parents=True, exist_ok=True)
-    bad.write_text("x")
-    unit = tmp_path / case.good
-    unit.parent.mkdir(parents=True, exist_ok=True)
-    unit.write_text("x")
-    unit = unit.parent  # the unit is the directory of the file
-    good_root = tmp_path / case.good_root
-
-    def fill(text: str) -> str:
-        return (
-            text.replace("$BAD_PARENT", str(bad.parent))
-            .replace("$BAD", str(bad))
-            .replace("$GOOD_ROOT", str(good_root))
-        )
-
-    config = {"chores": {case.chore: {key: fill(value) for key, value in case.key.items()}}}
-    env = {key: fill(value) for key, value in case.env.items()}
-    for night in (now, now + 3 * 86400):
-        result = run_chore(case.chore, home, config, {**simulate_now(night), **env})
-        assert "Traceback" not in result.stderr, result.stderr
-        assert result.returncode == 1, result.stderr
-        assert f"{bad.resolve()} is not a directory" in result.stderr
-        assert bad.read_text() == "x"
-        if night == now:
-            assert unit.exists()
-    assert not unit.exists()

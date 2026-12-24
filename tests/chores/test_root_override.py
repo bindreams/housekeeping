@@ -18,7 +18,6 @@ CACHE = {"darwin": "Library/Caches", "win32": "AppData/Local"}.get(sys.platform,
 VSCODE = f"{CACHE}/Microsoft" if sys.platform == "win32" else CACHE
 
 CASES = {
-    "huggingface": Case(".cache/huggingface", ("hub/models--org--x", "xet/x")),
     "bazelisk": Case(f"{CACHE}/bazelisk", ("downloads/sha256/x",), "BAZELISK_HOME"),
     "diffoci": Case(f"{CACHE}/diffoci", ("blobs",), "DIFFOCI_LOCAL_CACHE"),
     "cargo-xwin": Case(f"{CACHE}/cargo-xwin", ("xwin",), "XWIN_CACHE_DIR"),

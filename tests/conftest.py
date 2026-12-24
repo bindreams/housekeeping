@@ -40,7 +40,7 @@ else:
 ENDING_SIGNALS = (signal.SIGINT, signal.SIGBREAK if WINDOWS else signal.SIGHUP, signal.SIGTERM)
 _PREFIXES = (
     "XDG_", "UV_", "BAZELISK_", "npm_config_", "NPM_CONFIG_", "HOMEBREW_", "RUSTUP_",
-    "CARGO_", "HF_", "DOCKER_", "PRE_COMMIT", "PREK_", "GIT_", "HOUSEKEEPING_", "NODE_", "FNM_",
+    "CARGO_", "DOCKER_", "PRE_COMMIT", "PREK_", "GIT_", "HOUSEKEEPING_", "NODE_", "FNM_",
 )  # fmt: skip
 _NAMES = ("VIRTUAL_ENV", "CONDA_PREFIX", "RUSTC_BOOTSTRAP")
 # A PATH with the system's own programs only, so without the rustup proxies in ~/.cargo/bin.

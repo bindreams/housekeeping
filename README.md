@@ -172,7 +172,7 @@ This limit applies to every cleaner that works by age, for example `tmpreaper`.
 The scheduler does not read your shell profile.
 A cache path that only a profile variable sets must go into the `root` key of the chore in the config file.
 The Configuration section describes that file.
-Examples are `HF_HOME` and `RUSTUP_HOME`.
+Examples are `PREK_HOME` and `RUSTUP_HOME`.
 Some variables must also go into the scheduler file.
 The cargo chore runs through the rustup proxy, so it needs `CARGO_HOME` and `RUSTUP_HOME` there.
 The brew chore needs `HOMEBREW_CACHE` there, because brew reads that variable itself.
@@ -339,7 +339,6 @@ The release commit and D differ only in the pin lines.
 | `cargo` | The cargo download cache, with `cargo clean gc`. cargo decides what it deletes. | `executable`: the cargo binary. |
 | `brew` | The entries of `<brew --cache>/downloads`. It never runs `brew cleanup`, and it never touches anything outside `downloads`. | `executable`: the brew binary. |
 | `rustup` | The idle toolchains in `<root>/toolchains`, each with its file in `update-hashes`. | `root`: the rustup home, default `$RUSTUP_HOME`, else `~/.rustup`. `executable`: the rustup binary. |
-| `huggingface` | The Hugging Face cache: the `models--*`, `datasets--*` and `spaces--*` directories in `hub`, and the entries of `xet`. It never touches `xet/logs` or other files in `HF_HOME`, such as `token`. | `root`: the `HF_HOME` directory. The hub is `root/hub` and the xet cache is `root/xet`. Default: `$HF_HUB_CACHE` (else `$HUGGINGFACE_HUB_CACHE`, else `HF_HOME/hub`) for the hub, `$HF_XET_CACHE` (else `HF_HOME/xet`) for the xet cache, and `HF_HOME` is `$HF_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/huggingface`. |
 | `bazelisk` | The entries two levels below `<root>/downloads`: the Bazel binaries, the digest files and the partial downloads. | `root`: the Bazelisk home, default `$BAZELISK_HOME_<OS>`, else `$BAZELISK_HOME` (each also from `~/.bazeliskrc`), else `<cache>/bazelisk`. |
 | `diffoci` | The diffoci local cache. All entries of the root are one unit. The root stays. | `root`: the cache directory, default `$DIFFOCI_LOCAL_CACHE`, else `<cache>/diffoci`. |
 | `cargo-xwin` | The entries of the cargo-xwin cache: `xwin`, `windows-msvc-sysroot`, `cmake` and the tool symlinks. | `root`: the cache directory, default `$XWIN_CACHE_DIR`, else `<cache>/cargo-xwin`. |
@@ -506,22 +505,6 @@ The release commit and D differ only in the pin lines.
 - The chore follows a symlink at `root`. It skips a symlink at `toolchains` or `update-hashes`, and logs a warning.
   With a symlinked `update-hashes`, it keeps every toolchain.
 - The scheduler does not read the shell profile. Set `root` when only the profile sets `RUSTUP_HOME`.
-
-### huggingface
-
-- Each `models--*`, `datasets--*` and `spaces--*` entry of `hub` is one unit. Each entry of `xet` is one unit, except `logs`.
-  A unit goes after 2 days without use. huggingface_hub downloads the data again when you need it.
-- The chore never touches `xet/logs`. It never touches `token`, `stored_tokens`, `assets` or other files in `HF_HOME`.
-- huggingface_hub 2.2.0 finds `HF_HOME` in this order: `$HF_HOME`, else `$XDG_CACHE_HOME/huggingface`, else `~/.cache/huggingface`.
-  It uses `~/.cache` on macOS too. It expands `~` and `$VAR` in the value.
-  A value that is empty or not absolute is an error, because the cache would be relative to the working directory.
-- Without `root`, the hub is `$HF_HUB_CACHE`, else `$HUGGINGFACE_HUB_CACHE`, else `HF_HOME/hub`.
-  huggingface_hub expands `~` and `$VAR` in it.
-  The xet cache is `$HF_XET_CACHE`, else `HF_HOME/xet`. huggingface_hub does not expand it, so the chore does not either.
-  An empty or relative value is an error. The chore does not read `HF_HOME` when both are set.
-- With `root`, the hub is `root/hub` and the xet cache is `root/xet`. No variable counts.
-- The scheduler does not read the shell profile, so the chore does not see a variable that only the profile sets. Set `root` for `HF_HOME`.
-- The chore follows a symlink at `HF_HOME`, at the hub and at the xet cache. A symlink that is a unit is removed. The chore does not follow it.
 
 ### bazelisk
 
