@@ -454,6 +454,13 @@ def test_relative_root_is_an_error(home, tmp_path, now, variable):
     assert unit.exists()
 
 
+@pytest.mark.parametrize("value", [".", "~x"])
+def test_a_prek_home_that_is_not_absolute_is_one_error(home, now, value):
+    result = chore(home, now, env={"PREK_HOME": value})
+    assert result.returncode == 1 and "Traceback" not in result.stderr
+    assert f"PREK_HOME must be an absolute path, not {value!r}" in result.stderr
+
+
 @pytest.mark.parametrize("value", ["", "relative"])
 def test_empty_and_relative_xdg_cache_home_are_ignored(home, tmp_path, now, value):
     stale = put(home / DEFAULT, "repos", "x")

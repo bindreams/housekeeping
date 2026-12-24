@@ -84,7 +84,7 @@ def default_root(ctx: Context, platform: str = sys.platform) -> Path | None:
     given = os.environ.get("PREK_HOME")
     if given:
         parts = Path(given).parts
-        path = Path.home().joinpath(*parts[1:]) if parts[0] == "~" else Path(given)
+        path = Path.home().joinpath(*parts[1:]) if parts[:1] == ("~",) else Path(given)
         if not path.is_absolute():
             ctx.fail(f"prek: PREK_HOME must be an absolute path, not {given!r}.")
             return None
