@@ -14,13 +14,13 @@ import pytest
 from conftest import (
     WINDOWS,
     Answer,
-    fake_tool,
     home_env,
     program,
     run_chore,
     simulate_now,
     stamp,
 )
+from toolfixtures import naming_tool
 
 DAY = 86400
 # Where npm keeps its cache by default, below the home.
@@ -340,7 +340,7 @@ def test_executable_override_used(home, tmp_path, now):
     decoy = put(default, "index-v5", "aa", "bb", "decoy")
     cache = tmp_path / "from-fake"
     stale = put(cache / "_cacache", "index-v5", "aa", "bb", "stale")
-    fake = fake_tool(tmp_path / "bin" / "npm", {}, otherwise=Answer(f"{cache}\n"))
+    fake = naming_tool(tmp_path / "bin" / "npm", "npm", cache)
     result = nights(home, now, exe=fake.path)
     assert result.returncode == 0, result.stderr
     assert not stale.exists() and decoy.exists()
@@ -512,7 +512,7 @@ def test_symlinked_npm_cache_or_cacache_from_npm_is_followed(home, tmp_path, now
         link = cache / "_cacache"
         cache.mkdir()
         link.symlink_to(real)
-    fake = fake_tool(tmp_path / "bin" / "npm", {}, otherwise=Answer(f"{cache}\n"))
+    fake = naming_tool(tmp_path / "bin" / "npm", "npm", cache)
     result = nights(home, now, exe=fake.path)
     assert result.returncode == 0, result.stderr
     assert not stale.exists()
@@ -527,7 +527,7 @@ def test_missing_root_is_no_error(home, tmp_path, now):
 def test_root_key_runs_no_npm(home, tmp_path, now):
     cache = tmp_path / "_cacache"
     stale = put(cache, "index-v5", "aa", "bb", "rest")
-    fake = fake_tool(tmp_path / "bin" / "npm", {}, otherwise=Answer(code=3))
+    fake = naming_tool(tmp_path / "bin" / "npm", "npm", Answer(code=3))
     result = nights(home, now, root=cache, exe=fake.path)
     assert result.returncode == 0, result.stderr
     assert not stale.exists()
@@ -544,8 +544,7 @@ def test_missing_failing_and_odd_npm_are_errors(home, tmp_path, now):
     }
     bad = [tmp_path / "nope"]
     bad += [
-        fake_tool(tmp_path / name / "npm", {}, otherwise=answer).path
-        for name, answer in answers.items()
+        naming_tool(tmp_path / name / "npm", "npm", answer).path for name, answer in answers.items()
     ]
     for exe in bad:
         for at in (now, now + 3 * DAY):

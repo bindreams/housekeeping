@@ -24,6 +24,7 @@ from conftest import (
     stamp,
     unlistable,
 )
+from toolfixtures import naming_tool
 from uvfixtures import UV_VERSION, make_git_package, make_sdist, make_wheel
 
 from housekeeping import config, platform, references
@@ -49,15 +50,6 @@ def now():
 def uv_with_version(tmp_path, version=UV_VERSION, code=0):
     """A uv that answers `--version` only: all that the chore asks when `root` is set."""
     answers = {("--version",): Answer(f"{version}\n", code=code)}
-    return fake_tool(tmp_path / "bin" / "uv", answers)
-
-
-def reporting_uv(tmp_path, cache_dir):
-    """A uv that also reports `cache_dir` as its cache directory."""
-    answers = {
-        ("--version",): Answer(f"{UV_VERSION}\n"),
-        ("cache", "dir"): Answer(f"{cache_dir}\n"),
-    }
     return fake_tool(tmp_path / "bin" / "uv", answers)
 
 
@@ -257,6 +249,7 @@ def test_default_root_ignores_private_uv_cache_dir(home, tmp_path, now):
             ["uv", "--no-config", "cache", "dir"], check=True, capture_output=True, text=True
         ).stdout.strip()
     )
+    assert default.is_relative_to(home)  # else the test writes into a real cache
     private = tmp_path / "private"
     stale = make_dir(default / "builds-v0" / "x")
     other = make_dir(private / "builds-v0" / "y")
@@ -448,7 +441,7 @@ def test_cache_root_that_is_a_regular_file_is_an_error(home, tmp_path, now):
 def test_reported_cache_root_that_is_a_regular_file_is_an_error(home, tmp_path, now):
     root = tmp_path / "cache-file"
     root.write_text("x")
-    exe = reporting_uv(tmp_path, root).path
+    exe = naming_tool(tmp_path / "bin" / "uv", "uv", root).path
     env = chore_env(home, now)
     result = run_chore("uv", home, {"chores": {"uv": {"executable": str(exe)}}}, env)
     assert result.returncode == 1 and root.read_text() == "x"
@@ -461,7 +454,7 @@ def test_uv_cache_dir_output_must_be_an_absolute_path(home, tmp_path, monkeypatc
     cwd = make_dir(tmp_path / "cwd" / "builds-v0" / "x").parent.parent
     make_dir(cwd / "relative" / "cache" / "builds-v0" / "y")
     monkeypatch.chdir(cwd)
-    exe = reporting_uv(tmp_path, printed).path
+    exe = naming_tool(tmp_path / "bin" / "uv", "uv", printed).path
     for at in (now, now + 3 * DAY):
         env = chore_env(home, at)
         result = run_chore("uv", home, {"chores": {"uv": {"executable": str(exe)}}}, env)
@@ -950,7 +943,7 @@ def test_reported_symlinked_root_is_followed(home, tmp_path, now):
     root = tmp_path / "cache"
     unit = make_dir(real / "builds-v0" / "x")
     root.symlink_to(real)
-    exe = reporting_uv(tmp_path, root).path
+    exe = naming_tool(tmp_path / "bin" / "uv", "uv", root).path
     for at in (now, now + 3 * DAY):
         env = chore_env(home, at)
         result = run_chore("uv", home, {"chores": {"uv": {"executable": str(exe)}}}, env)
@@ -1371,7 +1364,7 @@ def test_user_file_that_uv_treats_as_absent_is_skipped(
 
 def _run_default_root(home, tmp_path, now, env, reported):
     """Two nights with a uv that reports `reported`. Return the environment of each `cache dir`."""
-    fake = reporting_uv(tmp_path, reported)
+    fake = naming_tool(tmp_path / "bin" / "uv", "uv", reported)
     for at in (now, now + 3 * DAY):
         result = run_chore(
             "uv", home, {"chores": {"uv": {"executable": str(fake.path)}}}, chore_env(home, at, env)

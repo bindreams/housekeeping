@@ -1,21 +1,10 @@
 from dataclasses import dataclass, field
 
 import pytest
-from conftest import Answer, fake_tool, run_chore, simulate_now
-from uvfixtures import UV_VERSION
+from conftest import run_chore, simulate_now
+from toolfixtures import naming_tool
 
 pytest_plugins = ["dirplugin"]  # the fixtures home and now
-
-
-def naming_tool(path, chore, root):
-    """The fake tool of a chore, which names `root` as the place of its cache."""
-    named = Answer(f"{root}\n")
-    if chore == "npm":
-        return fake_tool(path, {}, otherwise=named)  # its call names a random folder
-    if chore == "brew":
-        return fake_tool(path, {("--cache",): named})
-    answers = {("--version",): Answer(f"{UV_VERSION}\n"), ("cache", "dir"): named}
-    return fake_tool(path, answers)
 
 
 @dataclass(frozen=True)

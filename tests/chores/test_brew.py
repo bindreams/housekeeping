@@ -2,8 +2,9 @@ import os
 import time
 
 import pytest
-from conftest import Answer, fake_tool, run_chore, simulate_now
+from conftest import Answer, run_chore, simulate_now
 from hookfixtures import put, snapshot, without
+from toolfixtures import naming_tool
 
 DAY = 86400
 
@@ -17,11 +18,6 @@ def home(isolated_env):
 def now():
     """A time just after every file that the test creates."""
     return time.time() + 60
-
-
-def brew_naming(tmp_path, cache):
-    """A brew whose `--cache` prints `cache`."""
-    return fake_tool(tmp_path / "bin" / "brew", {("--cache",): Answer(f"{cache}\n")})
 
 
 def chore(home, at, exe, env=None):
@@ -48,7 +44,7 @@ def test_brew_old_downloads_reaped(home, tmp_path, now):
         put(cache, "api", "formula.json"),
         put(cache, "Cask", "x"),
     ]
-    exe = brew_naming(tmp_path, cache).path
+    exe = naming_tool(tmp_path / "bin" / "brew", "brew", cache).path
     early = chore(home, now + 13 * DAY, exe)
     assert early.returncode == 0, early.stderr
     assert len(list(downloads.iterdir())) == 3
@@ -65,7 +61,7 @@ def test_brew_old_server_mtime_fresh_download_kept(home, tmp_path, now):
     cache, downloads = cache_with_downloads(tmp_path)
     for path in downloads.iterdir():
         os.utime(path, (now - 100 * DAY, now - 100 * DAY), follow_symlinks=False)
-    exe = brew_naming(tmp_path, cache).path
+    exe = naming_tool(tmp_path / "bin" / "brew", "brew", cache).path
     early = chore(home, now + 13 * DAY, exe)
     assert early.returncode == 0, early.stderr
     assert len(list(downloads.iterdir())) == 3
@@ -77,7 +73,7 @@ def test_brew_old_server_mtime_fresh_download_kept(home, tmp_path, now):
 @pytest.mark.posix
 def test_brew_never_calls_cleanup(home, tmp_path, now):
     cache, _ = cache_with_downloads(tmp_path)
-    fake = brew_naming(tmp_path, cache)
+    fake = naming_tool(tmp_path / "bin" / "brew", "brew", cache)
     result = chore(home, now + 15 * DAY, fake.path)
     assert result.returncode == 0, result.stderr
     assert [call.args for call in fake.calls] == [("--cache",)]
@@ -88,7 +84,7 @@ def test_brew_cache_comes_from_brew_with_the_environment(home, tmp_path, now):
     """brew reads HOMEBREW_CACHE itself, so the chore must pass its environment on."""
     other = tmp_path / "other"
     stale = put(other, "downloads", "aaa--foo")
-    fake = brew_naming(tmp_path, other)
+    fake = naming_tool(tmp_path / "bin" / "brew", "brew", other)
     result = chore(home, now + 15 * DAY, fake.path, {"HOMEBREW_CACHE": str(other)})
     assert result.returncode == 0, result.stderr
     assert [call.env.get("HOMEBREW_CACHE") for call in fake.calls] == [str(other)]
@@ -100,7 +96,7 @@ def test_brew_symlink_in_downloads_is_removed_not_followed(home, tmp_path, now):
     cache, downloads = cache_with_downloads(tmp_path)
     target = put(tmp_path, "elsewhere", "file")
     (downloads / "ddd--link").symlink_to(target)
-    result = chore(home, now + 15 * DAY, brew_naming(tmp_path, cache).path)
+    result = chore(home, now + 15 * DAY, naming_tool(tmp_path / "bin" / "brew", "brew", cache).path)
     assert result.returncode == 0, result.stderr
     assert not os.path.lexists(downloads / "ddd--link")
     assert target.exists()
@@ -114,7 +110,7 @@ def test_brew_symlinked_downloads_skipped_and_warned_once(home, tmp_path, now):
     cache.mkdir()
     link = cache / "downloads"
     link.symlink_to(real)
-    result = chore(home, now + 15 * DAY, brew_naming(tmp_path, cache).path)
+    result = chore(home, now + 15 * DAY, naming_tool(tmp_path / "bin" / "brew", "brew", cache).path)
     assert result.returncode == 0, result.stderr
     assert stale.exists()
     assert result.stderr.count(f"{link} is a symlink") == 1
@@ -128,7 +124,7 @@ def test_brew_symlinked_cache_is_followed_and_downloads_below_it_is_still_skippe
     stale = put(real, "downloads", "aaa--foo")
     cache = tmp_path / "Homebrew"
     cache.symlink_to(real)
-    exe = brew_naming(tmp_path, cache).path
+    exe = naming_tool(tmp_path / "bin" / "brew", "brew", cache).path
     result = chore(home, now + 15 * DAY, exe)
     assert result.returncode == 0, result.stderr
     assert not stale.exists()
@@ -150,7 +146,7 @@ def test_brew_missing_cache_or_downloads_is_no_error(home, tmp_path, now, what):
     cache = tmp_path / "Homebrew"
     if what == "no-downloads":
         put(cache, "other")
-    result = chore(home, now + 15 * DAY, brew_naming(tmp_path, cache).path)
+    result = chore(home, now + 15 * DAY, naming_tool(tmp_path / "bin" / "brew", "brew", cache).path)
     assert result.returncode == 0, result.stderr
     assert not (cache / "downloads").exists()
 
@@ -165,7 +161,7 @@ def test_brew_failing_odd_and_missing_tool_are_errors(home, tmp_path, now):
     }
     bad = [tmp_path / "nope"]
     bad += [
-        fake_tool(tmp_path / name / "brew", {("--cache",): answer}).path
+        naming_tool(tmp_path / name / "brew", "brew", answer).path
         for name, answer in answers.items()
     ]
     for exe in bad:
@@ -179,7 +175,7 @@ def test_brew_dry_run_changes_nothing(home, tmp_path, now):
     """The snapshot comes first. It covers the cache, the home and the unit times."""
     cache, _ = cache_with_downloads(tmp_path)
     put(cache, "foo--1.0")
-    fake = brew_naming(tmp_path, cache)
+    fake = naming_tool(tmp_path / "bin" / "brew", "brew", cache)
     before = (snapshot(cache), without(home, snapshot(home), ".config"))
     result = chore(home, now + 15 * DAY, fake.path, {"HOUSEKEEPING_DRY_RUN": "1"})
     assert result.returncode == 0, result.stderr

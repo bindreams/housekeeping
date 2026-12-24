@@ -168,7 +168,9 @@ def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
         child.wait(timeout=FAILURE_BOUND)
     except (queue.Empty, subprocess.TimeoutExpired):
         child.kill()
-        raise
+        raise AssertionError(
+            f"{argv} did not end in {FAILURE_BOUND} s after the lock was free: {output!r}"
+        ) from None
     assert child.returncode == 0, output.decode(errors="replace")
     return output.decode(errors="replace")
 

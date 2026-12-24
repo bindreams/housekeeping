@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import purge_in_vain, run_chore, siblings_in, simulate_now, stuck_sibling
 from dirfixtures import DAY, chore, make_dir, make_file, state_units
-from test_root_is_file import naming_tool
+from toolfixtures import naming_tool
 
 from housekeeping import sibling_dirs
 from housekeeping.config import Config
