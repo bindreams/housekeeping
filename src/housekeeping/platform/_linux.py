@@ -11,13 +11,12 @@ from pathlib import Path
 import psutil
 
 from housekeeping.platform._common import (
-    OWNER,
+    DENIES_ACCESS,
+    BlindSpots,
+    Denials,
     InUseUnknown,
     argument_paths,
     call,
-    command,
-    log_blind,
-    log_unknown_owners,
 )
 from housekeeping.platform._posix import (
     READ_FLAGS,
@@ -161,19 +160,17 @@ def used_paths() -> frozenset[str]:
     denies something, and one for all whose uids are denied.
     """
     found: set[str] = set()
-    unknown: list[str] = []
+    blind = BlindSpots()
     for proc, denied in processes_of_user():
         found |= _process_paths(proc, denied)
-        if OWNER in denied:
-            unknown.append(command(proc))
-        elif denied:
-            log_blind(proc, "open files", "The process denies access.")
-    log_unknown_owners(unknown)
+        cause = DENIES_ACCESS if denied.sources else None
+        blind.record(proc, denied, unseen="open files", cause=cause)
+    blind.log_unknown()
     return frozenset(found)
 
 
-def _process_paths(proc: psutil.Process, denied: list[str]) -> set[str]:
-    """Paths of one process. `denied` collects each source that the process denies."""
+def _process_paths(proc: psutil.Process, denied: Denials) -> set[str]:
+    """Paths of one process. `denied` records what the process denies."""
     found: set[str] = set()
     found.update(f.path for f in call(proc, "open_files", denied) or ())
     found.update(m.path for m in call(proc, "memory_maps", denied) or ())
@@ -184,25 +181,25 @@ def _process_paths(proc: psutil.Process, denied: list[str]) -> set[str]:
     return found | argument_paths(proc, denied, canonical)
 
 
-def _raise_if_doubt(error: OSError, path: str, denied: list[str]) -> None:
+def _raise_if_doubt(error: OSError, path: str, denied: Denials) -> None:
     """Return when `error` means the fd or process is gone or denied; else the check is unknown.
 
     A denial goes to `denied`. A gone fd or process is not open, so it is not noted.
     """
     if error.errno in _DENIED:
-        denied.append(path)
+        denied.sources = True
     elif error.errno not in _NOT_OPEN:
         raise InUseUnknown(f"Cannot read {path}: {error}") from error
 
 
-def _proc_fd_paths(pid: int, proc_root: str = "/proc", denied: list[str] | None = None) -> set[str]:
+def _proc_fd_paths(pid: int, proc_root: str = "/proc", denied: Denials | None = None) -> set[str]:
     """Targets of the fd links, for every fd.
 
     psutil `open_files` leaves out directories and, without a message, an fd whose path
     is longer than PATH_MAX (readlink gives ENAMETOOLONG). Such an fd makes the check unknown.
-    A link or directory that the kernel denies is skipped and appended to `denied`.
+    A link or directory that the kernel denies is skipped and recorded in `denied`.
     """
-    denied = [] if denied is None else denied
+    denied = Denials() if denied is None else denied
     fd_dir = os.path.join(proc_root, str(pid), "fd")
     found: set[str] = set()
     try:

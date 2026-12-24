@@ -6,7 +6,7 @@ import subprocess
 from contextlib import ExitStack
 from pathlib import Path
 
-from housekeeping.platform import ChoreProcess, woken_by_signals
+from housekeeping.platform import ChoreProcess, Note, woken_by_signals
 
 
 def find(directory: Path) -> tuple[list[Path], list[Path]]:
@@ -87,7 +87,7 @@ def _run(
     timeout: float,
     logger: logging.Logger,
 ) -> str:
-    notes: list[tuple[str, str]] = []
+    notes: list[Note] = []
     with ExitStack() as stack:
         stack.callback(_log, logger, notes)
         try:
@@ -110,14 +110,14 @@ def _run(
         try:
             code = process.finish()
         except OSError as error:
-            notes.append(("error", f"The runner cannot see how the chore ended: {error}"))
+            notes.append(Note(logging.ERROR, f"The runner cannot see how the chore ended: {error}"))
             return "exit code unknown"
     return "ok" if code == 0 else f"exit {code}"
 
 
-def _log(logger: logging.Logger, notes: list[tuple[str, str]]) -> None:
-    for level, message in notes:
-        getattr(logger, level)(message)
+def _log(logger: logging.Logger, notes: list[Note]) -> None:
+    for note in notes:
+        logger.log(note.level, note.message)
 
 
 def _wait(process: ChoreProcess, timeout: float) -> None:

@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import logging
 import os
 import resource
 import signal
@@ -18,9 +19,10 @@ import psutil
 from housekeeping import log
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
-    OWNER,
     SKIP,
+    Denials,
     GrantFailed,
+    Note,
     ends_within,
 )
 
@@ -281,7 +283,7 @@ def move_back_with(src: Path, dst: Path, chmod: Callable[[Path, int], None]) -> 
 # The in-use snapshot -----
 
 
-def _acts_as(proc: psutil.Process, uid: int, denied: list[str]) -> bool:
+def _acts_as(proc: psutil.Process, uid: int, denied: Denials) -> bool:
     """True when the real, effective or saved uid of the process is `uid`.
 
     A process with any of them can open this user's files. A denied read of the uids
@@ -290,18 +292,18 @@ def _acts_as(proc: psutil.Process, uid: int, denied: list[str]) -> bool:
     try:
         ids = proc.uids()
     except DENIED_BY_PSUTIL:
-        denied.append(OWNER)
+        denied.owner = True
         return True
     except SKIP:
         return False
     return uid in (ids.real, ids.effective, ids.saved)
 
 
-def processes_of_user() -> Iterator[tuple[psutil.Process, list[str]]]:
-    """Each process that acts as this user, with a list that collects the sources it denies."""
+def processes_of_user() -> Iterator[tuple[psutil.Process, Denials]]:
+    """Each process that acts as this user, with the record of what it denies."""
     uid = os.getuid()
     for proc in psutil.process_iter():
-        denied: list[str] = []
+        denied = Denials()
         if _acts_as(proc, uid, denied):
             yield proc, denied
 
@@ -359,7 +361,7 @@ class ChoreSession:
     _end_of: Callable[[int], AbstractContextManager[int | None]]
 
     def __init__(
-        self, process: subprocess.Popen, signals: socket.socket, notes: list[tuple[str, str]]
+        self, process: subprocess.Popen, signals: socket.socket, notes: list[Note]
     ) -> None:
         self._notes = notes
         self._process = process
@@ -370,7 +372,7 @@ class ChoreSession:
     @classmethod
     def start(
         cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
-        signals: socket.socket, notes: list[tuple[str, str]],
+        signals: socket.socket, notes: list[Note],
     ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError."""
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:  # inherited
@@ -415,7 +417,7 @@ class ChoreSession:
             self.finish()
         except OSError as error:
             problem = "The runner cannot kill the chore, which may still run"
-            self._notes.append(("error", f"{problem}: {error}"))
+            self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _kill(self) -> None:
         self._kill_group()  # one is enough on Linux, where a fork fails that a signal interrupts
@@ -430,11 +432,8 @@ class ChoreSession:
                 os.kill(self._process.pid, 0)
 
 
-def raise_file_limit() -> list[tuple[str, str]]:
-    """Deep trees in the chores need many open files. Children inherit the limit.
-
-    Returns the notes to log, as (logger method, message).
-    """
+def raise_file_limit() -> list[Note]:
+    """Deep trees in the chores need many open files. Children inherit the limit."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     target = min(hard, _FILE_LIMIT)
     if soft >= target:
@@ -442,5 +441,5 @@ def raise_file_limit() -> list[tuple[str, str]]:
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
     except (ValueError, OSError) as error:
-        return [("warning", f"cannot raise the file limit to {target}: {error}")]
+        return [Note(logging.WARNING, f"cannot raise the file limit to {target}: {error}")]
     return []

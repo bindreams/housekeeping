@@ -16,6 +16,7 @@ from housekeeping.inuse import InUseUnknown, in_use, used_paths
 
 if not WINDOWS:
     from housekeeping.platform import _linux, _lsof, _macos
+    from housekeeping.platform._common import Denials
 
 ME = 0 if WINDOWS else os.getuid()  # Windows has no uids
 NOT_ME = ME + 1
@@ -1034,9 +1035,9 @@ def test_proc_fd_that_cannot_be_read_makes_the_check_unknown(tmp_path, monkeypat
 def test_proc_fd_that_is_gone_is_not_open(tmp_path, monkeypatch, code):
     root = fake_proc_fds(tmp_path)
     readlink_fails(monkeypatch, "4", code)
-    denied: list[str] = []
+    denied = Denials()
     assert _linux._proc_fd_paths(7, str(root), denied=denied) == {"/some/dir"}
-    assert denied == []
+    assert denied == Denials()
 
 
 @pytest.mark.posix
@@ -1046,9 +1047,9 @@ def test_proc_fd_of_a_denied_process_is_skipped_like_psutil_access_denied(
 ):
     root = fake_proc_fds(tmp_path)
     readlink_fails(monkeypatch, "4", code)
-    denied: list[str] = []
+    denied = Denials()
     assert _linux._proc_fd_paths(7, str(root), denied=denied) == {"/some/dir"}
-    assert len(denied) == 1  # the caller logs the process once
+    assert denied == Denials(sources=True)
 
 
 @pytest.mark.posix
@@ -1058,9 +1059,9 @@ def test_proc_fd_directory_that_is_gone_or_denied_is_skipped(tmp_path, monkeypat
         raise OSError(code, os.strerror(code), path)
 
     monkeypatch.setattr(os, "listdir", listdir)
-    denied: list[str] = []
+    denied = Denials()
     assert _linux._proc_fd_paths(7, str(tmp_path), denied=denied) == set()
-    assert bool(denied) == (code in (errno.EACCES, errno.EPERM))
+    assert denied == Denials(sources=code in (errno.EACCES, errno.EPERM))
 
 
 @pytest.mark.posix

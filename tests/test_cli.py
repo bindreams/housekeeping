@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import select
 import signal
@@ -25,7 +26,7 @@ from conftest import (
 
 from housekeeping import cli
 from housekeeping.config import cache_dir, config_dir, state_dir
-from housekeeping.platform import ChoreProcess, try_lock
+from housekeeping.platform import ChoreProcess, Note, try_lock
 
 if WINDOWS:
     import _winapi
@@ -1038,7 +1039,7 @@ def test_other_error_notes_do_not_fail_the_run(env, monkeypatch):
 
 def _loaded_with_error_note(path):
     state = cli.RunnerState(path)
-    state.note = ("error", "some note")
+    state.note = Note(logging.ERROR, "some note")
     return state
 
 

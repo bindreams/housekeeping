@@ -3,6 +3,7 @@
 import errno
 import functools
 import itertools
+import logging
 import msvcrt
 import os
 import re
@@ -24,15 +25,16 @@ from housekeeping.names import is_own
 from housekeeping.platform import _win32
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
-    OWNER,
+    DENIES_ACCESS,
     SKIP,
+    BlindSpots,
+    Denials,
     InUse,
     InUseUnknown,
+    Note,
     call,
     command,
     ends_within,
-    log_blind,
-    log_unknown_owners,
 )
 
 __all__ = [
@@ -743,9 +745,6 @@ def _users_of(file: str | os.PathLike) -> tuple[int, ...]:
 # The in-use snapshot -----
 
 
-_SNAPSHOT_SOURCES = "working directory or arguments"
-
-
 def used_paths() -> frozenset[str]:
     """Paths that processes of this user work in or name as arguments.
 
@@ -758,20 +757,18 @@ def used_paths() -> frozenset[str]:
     except (psutil.Error, OSError) as error:
         raise InUseUnknown(f"The name of this user is not known: {error}") from error
     snapshot = _Snapshot()
-    unknown: list[str] = []
+    blind = BlindSpots()
     for proc in psutil.process_iter():
-        denied: list[str] = []
+        denied = Denials()
         if _belongs_to(proc, owner, denied):
             snapshot.add(proc, denied)
-            if OWNER in denied:
-                unknown.append(command(proc))
-            elif denied:
-                log_blind(proc, _SNAPSHOT_SOURCES, "The process denies access.")
-    log_unknown_owners(unknown)
+            cause = DENIES_ACCESS if denied.sources else None
+            blind.record(proc, denied, unseen="working directory or arguments", cause=cause)
+    blind.log_unknown()
     return frozenset(snapshot.found)
 
 
-def _belongs_to(proc: psutil.Process, owner: str, denied: list[str]) -> bool:
+def _belongs_to(proc: psutil.Process, owner: str, denied: Denials) -> bool:
     """Whether the process runs as `owner`. Both names come from psutil, so they compare as text.
 
     An owner that is not known counts as yes and goes to `denied`. A gone process counts as no.
@@ -779,7 +776,7 @@ def _belongs_to(proc: psutil.Process, owner: str, denied: list[str]) -> bool:
     try:
         return proc.username() == owner
     except (*DENIED_BY_PSUTIL, OSError):  # OSError: the account was deleted
-        denied.append(OWNER)
+        denied.owner = True
         return True
     except SKIP:
         return False
@@ -798,7 +795,7 @@ class _Snapshot:
         self._done: set[tuple[Callable[[str], None], str]] = set()
         self._target = functools.cache(_link_target)
 
-    def add(self, proc: psutil.Process, denied: list[str]) -> None:
+    def add(self, proc: psutil.Process, denied: Denials) -> None:
         self._each(self._directory, [call(proc, "cwd", denied)])
         self._each(self._argument, call(proc, "cmdline", denied) or ())
 
@@ -894,7 +891,7 @@ class ChoreProcess:
 
     def __init__(
         self, process: subprocess.Popen, job: int, signals: socket.socket,
-        notes: list[tuple[str, str]], resources: ExitStack,
+        notes: list[Note], resources: ExitStack,
     ) -> None:  # fmt: skip
         self._process = process
         self._notes = notes
@@ -906,7 +903,7 @@ class ChoreProcess:
     @classmethod
     def start(
         cls, argv: list[str], *, env: dict[str, str], cwd: Path | None, out: int,
-        signals: socket.socket, notes: list[tuple[str, str]],
+        signals: socket.socket, notes: list[Note],
     ) -> Self:  # fmt: skip
         """Start the chore with no stdin, and stdout and stderr on `out`. Raises OSError.
 
@@ -962,7 +959,7 @@ class ChoreProcess:
             self._end_tree()
         except OSError as error:
             problem = "The runner cannot see the end of the chore, which may still run"
-            self._notes.append(("error", f"{problem}: {error}"))
+            self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _end_tree(self) -> None:
         try:
@@ -972,7 +969,7 @@ class ChoreProcess:
             if self._refused:
                 names = ", ".join(f"{name} ({pid})" for pid, name in self._refused.items())
                 why = "The runner cannot see the end of these processes of the chore"
-                self._notes.append(("warning", f"{why}. They deny access: {names}"))
+                self._notes.append(Note(logging.WARNING, f"{why}. They deny access: {names}"))
 
     def _end_all(self, job: int) -> None:
         """A process that is ending is not on the list of the job. So all processes of the system
@@ -1017,6 +1014,6 @@ def _resume(pid: int) -> None:
         raise OSError(f"the new process cannot run: {error}") from error
 
 
-def raise_file_limit() -> list[tuple[str, str]]:
+def raise_file_limit() -> list[Note]:
     """Nothing to do: Windows has no such limit for a process."""
     return []

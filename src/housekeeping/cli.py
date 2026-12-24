@@ -14,15 +14,13 @@ from pathlib import Path
 
 from housekeeping import chores, mode, pins
 from housekeeping.config import Config, ConfigError, cache_dir, config_dir, load, state_dir
-from housekeeping.platform import TERMINATION_SIGNALS, raise_file_limit, try_lock
+from housekeeping.platform import TERMINATION_SIGNALS, Note, raise_file_limit, try_lock
 from housekeeping.rotate import is_due, rotate
 from housekeeping.runner_state import RunnerState
 from housekeeping.trash import purge
 
 _DEFAULT_TIMEOUT = 7200.0
 _STDERR = 2
-
-Note = tuple[str, str]  # (logger method, message), logged once the log is open
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,8 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load()
     except ConfigError as error:
-        for _, message in notes:
-            print(f"WARNING: {message}", file=sys.stderr)
+        for note in notes:
+            print(f"WARNING: {note.message}", file=sys.stderr)
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     return _run(config, notes, dry=args.dry_run or mode.dry_run(), only=args.chore)
@@ -130,8 +128,8 @@ def _locked(config: Config, notes: list[Note], *, dry: bool, only: str | None) -
     try:
         if open_error:
             logger.error(f"{open_error}. The log goes to stderr.")
-        for level, message in notes:
-            getattr(logger, level)(message)
+        for note in notes:
+            logger.log(note.level, note.message)
         encoding = getattr(handler.stream, "encoding", None) or "utf-8"
         failed = _work(config, logger, state_file, out, encoding, dry=dry, only=only)
     finally:
@@ -179,13 +177,13 @@ def _prepare_log(config: Config, path: Path, state: RunnerState) -> tuple[bool, 
             exists = False
         else:
             failed = True
-            notes.append(("error", error))
+            notes.append(Note(logging.ERROR, error))
     if not exists or state.log_started is None:
         state.log_started = now
         problem = _save(state)
         if problem:
             failed = True
-            notes.append(("error", problem))
+            notes.append(Note(logging.ERROR, problem))
     return failed, notes
 
 

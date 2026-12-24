@@ -7,18 +7,26 @@ import socket
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from multiprocessing import connection
 from pathlib import Path
-from typing import Protocol, Self
+from typing import NamedTuple, Protocol, Self
 
 import psutil
 
 from housekeeping import log
 
+DENIES_ACCESS = "The process denies access."  # a cause for BlindSpots
 SKIP = (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied)
 # psutil raises SystemError on macOS for a process whose command line it cannot read.
 DENIED_BY_PSUTIL = (psutil.AccessDenied, SystemError)
-OWNER = "owner"  # among the sources that a process denies: whose process it is
+
+
+class Note(NamedTuple):
+    """Something to log once the caller has a log for it."""
+
+    level: int  # of `logging`
+    message: str
 
 
 class InUseUnknown(Exception):
@@ -134,13 +142,21 @@ def woken_by_signals() -> Iterator[socket.socket]:
             signal.set_wakeup_fd(previous)
 
 
-def call(proc: psutil.Process, method: str, denied: list[str] | None = None):
+@dataclass
+class Denials:
+    """What one process hides from the snapshot."""
+
+    owner: bool = False  # whose process it is
+    sources: bool = False  # something that it uses
+
+
+def call(proc: psutil.Process, method: str, denied: Denials | None = None):
     """Call a psutil method. A gone process gives None. A denied one also gives None and is noted."""
     try:
         return getattr(proc, method)()
     except DENIED_BY_PSUTIL:
         if denied is not None:
-            denied.append(method)
+            denied.sources = True
         return None
     except SKIP:
         return None
@@ -153,7 +169,7 @@ def call(proc: psutil.Process, method: str, denied: list[str] | None = None):
 
 
 def argument_paths(
-    proc: psutil.Process, denied: list[str], canonical: Callable[[str], str]
+    proc: psutil.Process, denied: Denials, canonical: Callable[[str], str]
 ) -> set[str]:
     """The absolute paths on the command line that exist, in the form `canonical` gives."""
     found: set[str] = set()
@@ -178,17 +194,32 @@ def command(proc: psutil.Process) -> str:
     return "command not readable"
 
 
-def log_blind(proc: psutil.Process, unseen: str, cause: str) -> None:
-    """`unseen` names what the snapshot of this platform reads of a process."""
-    log.info(
-        f"The in-use check cannot see the {unseen} of process {proc.pid} ({command(proc)}). {cause}"
-    )
+class BlindSpots:
+    """Logs which processes a snapshot could not see whole."""
 
+    def __init__(self) -> None:
+        self._unknown: list[str] = []  # the `command` of each process whose owner is unknown
 
-def log_unknown_owners(programs: list[str]) -> None:
-    """One line for every process that denies OWNER, given the `command` of each."""
-    if programs:
-        log.info(
-            f"The in-use check cannot see whose {len(programs)} processes are, and may miss "
-            f"what they use: {', '.join(sorted(set(programs)))}"
-        )
+    def record(
+        self, proc: psutil.Process, denied: Denials, *, unseen: str, cause: str | None
+    ) -> None:
+        """Log one line for a process that has a `cause`. `unseen` names what the snapshot of this
+        platform reads of a process. One whose owner is unknown is only in the line of `log_unknown`.
+        """
+        if denied.owner:
+            self._unknown.append(command(proc))
+        elif cause:
+            log.info(
+                f"The in-use check cannot see the {unseen} of process {proc.pid} "
+                f"({command(proc)}). {cause}"
+            )
+
+    def log_unknown(self) -> None:
+        """One line for all processes whose owner is unknown. Call it after the last `record`: a
+        snapshot that InUseUnknown ended has only a part of them.
+        """
+        if self._unknown:
+            log.info(
+                f"The in-use check cannot see whose {len(self._unknown)} processes are, and may "
+                f"miss what they use: {', '.join(sorted(set(self._unknown)))}"
+            )

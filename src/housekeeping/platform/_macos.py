@@ -4,6 +4,7 @@ import ctypes
 import errno
 import fcntl
 import functools
+import logging
 import os
 import select
 import stat
@@ -18,11 +19,10 @@ from housekeeping import log
 from housekeeping.platform import _lsof
 from housekeeping.platform._common import (
     DENIED_BY_PSUTIL,
-    OWNER,
+    DENIES_ACCESS,
+    BlindSpots,
+    Note,
     argument_paths,
-    command,
-    log_blind,
-    log_unknown_owners,
 )
 from housekeeping.platform._posix import (
     READ_FLAGS,
@@ -263,18 +263,18 @@ def used_paths() -> frozenset[str]:
     """
     started = time.time()
     found, listed = _lsof.paths()
-    unknown: list[str] = []
+    blind = BlindSpots()
     for proc, denied in processes_of_user():
         found |= argument_paths(proc, denied, canonical)
         if proc.pid in listed:
             continue
-        if OWNER in denied:
-            unknown.append(command(proc))
-        elif denied:
-            log_blind(proc, "open files", "The process denies access.")
-        elif _lsof_omitted(proc, started):
-            log_blind(proc, "open files", "lsof does not list the process.")
-    log_unknown_owners(unknown)
+        cause = None
+        if denied.sources:
+            cause = DENIES_ACCESS
+        elif not denied.owner and _lsof_omitted(proc, started):
+            cause = "lsof does not list the process."
+        blind.record(proc, denied, unseen="open files", cause=cause)
+    blind.log_unknown()
     return frozenset(found)
 
 
@@ -380,7 +380,7 @@ class ChoreProcess(ChoreSession):
         except OSError as error:
             self._kill_group()
             problem = "The runner killed the chore, but cannot see whether a child process is left"
-            self._notes.append(("error", f"{problem}: {error}"))
+            self._notes.append(Note(logging.ERROR, f"{problem}: {error}"))
 
     def _kill_until_ended(self) -> None:
         """Kill until a list of the group has only processes that had ended before it was made.
@@ -415,7 +415,7 @@ class ChoreProcess(ChoreSession):
         if stuck:
             pids = ", ".join(map(str, sorted(stuck)))
             problem = "These processes of the chore did not end after the kill"
-            self._notes.append(("error", f"{problem}: {pids}"))
+            self._notes.append(Note(logging.ERROR, f"{problem}: {pids}"))
 
     def _spared(self, pid: int) -> bool:
         """Whether _kill_group does not reach this process: it lives, and has left the group or is

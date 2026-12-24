@@ -59,12 +59,12 @@ has_long_component(path): whether lstat's ENAMETOOLONG for the path means that n
 escape_literals(value): a value of the config file, with a backslash before each character that the
 expansion of variables treats as special and this platform does not.
 writable(directory): whether this user may create and delete entries in it.
-raise_file_limit(): raise the open-file limit; returns the notes to log.
+raise_file_limit(): raise the open-file limit; returns a list of each `Note` to log.
 """
 
 import sys
 
-from housekeeping.platform._common import Dir, InUse, InUseUnknown, woken_by_signals
+from housekeeping.platform._common import Dir, InUse, InUseUnknown, Note, woken_by_signals
 
 if sys.platform == "darwin":
     from housekeeping.platform._macos import (
@@ -154,6 +154,7 @@ __all__ = [
     "Dir",
     "InUse",
     "InUseUnknown",
+    "Note",
     "atime_tracked",
     "canonical",
     "escape_literals",
