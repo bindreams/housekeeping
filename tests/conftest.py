@@ -373,11 +373,38 @@ def dir_type(directory):
         return type(probe)
 
 
+# The drive letters that tests define, and those that tests need to be missing. No letter is in both,
+# so no test defines one that another worker, or another run of the suite, needs to be missing.
+_TO_DEFINE, _TO_MISS = "VUTSRQPONM", "ZYXW"
+
+
+def _stands_for_nothing(letter):
+    no_root = 1
+    return ctypes.WinDLL("kernel32").GetDriveTypeW(f"{letter}\\") == no_root
+
+
+@pytest.fixture
 def free_letter():
-    """A drive letter that stands for nothing in this session of Windows."""
-    no_root, kernel32 = 1, ctypes.WinDLL("kernel32", use_last_error=True)
-    letters = (f"{name}:" for name in "ZYXWVUTS")
-    return next(letter for letter in letters if kernel32.GetDriveTypeW(f"{letter}\\") == no_root)
+    """A drive letter for the test to define. No other test gets it before this one has ended, also
+    not in another worker or in another run of the suite: a mutex with its name says that it is taken.
+    """
+    kernel32, already_exists = ctypes.WinDLL("kernel32", use_last_error=True), 183
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    for name in _TO_DEFINE:
+        ctypes.set_last_error(0)
+        mutex = kernel32.CreateMutexW(None, False, f"housekeeping-tests-drive-{name}")
+        if not mutex:
+            raise ctypes.WinError(ctypes.get_last_error())
+        taken = ctypes.get_last_error() == already_exists
+        try:
+            if not taken and _stands_for_nothing(f"{name}:"):
+                yield f"{name}:"
+                return
+        finally:
+            kernel32.CloseHandle(mutex)
+    pytest.fail(f"Each of the drive letters {_TO_DEFINE} is in use.")
 
 
 SHARE = "\\\\localhost\\C$"  # the C: drive of this machine. Only an administrator can open it.
@@ -387,8 +414,9 @@ def names_that_say_little(path):
     """Other names for `path`, on C:, that may lead to it, though nothing here tells so."""
     assert path.drive == "C:"
     rest = str(path)[2:]
+    missing = next(f"{name}:" for name in _TO_MISS if _stands_for_nothing(f"{name}:"))
     return {
-        "missing letter": f"{free_letter()}{rest}",
+        "missing letter": f"{missing}{rest}",
         "share": f"{SHARE}{rest}",
         "missing share": f"\\\\localhost\\claude-housekeeping-no-such-share{rest}",
     }

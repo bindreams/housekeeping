@@ -26,7 +26,6 @@ from conftest import (
     child,
     dir_type,
     dll_in,
-    free_letter,
     handles,
     hold_lock,
     loading,
@@ -251,15 +250,14 @@ def rest(via, tmp_path, base):
 
 
 @pytest.fixture
-def network_drive():
+def network_drive(free_letter):
     """A drive letter for the C: drive of this machine, over the network."""
     net = lambda *args: subprocess.run(
         ["net", "use", *args], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL
     )
-    letter = free_letter()
-    net(letter, SHARE, "/persistent:no")
-    yield letter, SHARE
-    net(letter, "/delete", "/y")
+    net(free_letter, SHARE, "/persistent:no")
+    yield free_letter, SHARE
+    net(free_letter, "/delete", "/y")
 
 
 # Links =====
@@ -1630,15 +1628,15 @@ def test_a_dll_loaded_by_a_short_name_is_found(tmp_path):
 
 
 @pytest.fixture
-def second_letter():
+def second_letter(free_letter):
     """Another drive letter for the volume of C:."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    letter, target = free_letter(), ctypes.create_unicode_buffer(32768)
+    target = ctypes.create_unicode_buffer(32768)
     raw_target, exact_remove = 0x1, 0x1 | 0x2 | 0x4
     assert kernel32.QueryDosDeviceW("C:", target, len(target))
-    assert kernel32.DefineDosDeviceW(raw_target, letter, target.value)
-    yield letter
-    assert kernel32.DefineDosDeviceW(exact_remove, letter, target.value)
+    assert kernel32.DefineDosDeviceW(raw_target, free_letter, target.value)
+    yield free_letter
+    assert kernel32.DefineDosDeviceW(exact_remove, free_letter, target.value)
 
 
 def test_a_dll_loaded_by_a_second_drive_letter_is_found(tmp_path, second_letter):
@@ -2115,14 +2113,13 @@ def pipe():
 
 
 @pytest.fixture
-def letter_of_pipes():
+def letter_of_pipes(free_letter):
     """A drive letter that leads to the pipes of this machine, over the network."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    letter = free_letter()
     target, exact_remove = "\\\\localhost\\pipe", 0x2 | 0x4
-    assert kernel32.DefineDosDeviceW(0, letter, target)
-    yield letter
-    assert kernel32.DefineDosDeviceW(exact_remove, letter, target)
+    assert kernel32.DefineDosDeviceW(0, free_letter, target)
+    yield free_letter
+    assert kernel32.DefineDosDeviceW(exact_remove, free_letter, target)
 
 
 @pytest.mark.parametrize(
