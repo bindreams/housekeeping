@@ -404,19 +404,21 @@ The release commit and D differ only in the pin lines.
   It goes after 2 days without use.
 - An archive in `cache/uv/archive-v*` goes after 14 days, when no pointer, no hook venv and no cached environment names it.
 - Pointers to archives are in `cache/uv/wheels-v*`, `sdists-v*` and `environments-v*`, in every link mode. They are symlinks or, on Windows, small text files, as in the cache of the [uv chore](#uv). The chore reads both kinds on every system.
-  uv fails on every command while the archive of a pointer is missing. So the chore keeps each archive that a pointer names.
+  While the archive of a pointer is missing, uv cannot install a wheel from a local path, and cannot install a wheel from an index without the network. So the chore keeps each archive that a pointer names.
   A pointer goes with its unit after 2 days without use. Its archive can go the same night.
-- The chore treats a virtual environment in `cache/uv` as the [uv chore](#uv) does, in `environments-v*` and in an archive. The environment keeps the archives that it links to, and the chore reads no file in it.
+- A virtual environment in `cache/uv`, in `environments-v*` or in an archive, keeps the archives that it links to. The chore reads no file in it.
+  Reads of an archive do not count as a use of its pointer, as they do in the [uv chore](#uv).
 - uv makes more symlinks when its link mode is `symlink`: `UV_LINK_MODE`, or `link-mode` in a `uv.toml`.
   A hook venv in `hooks` then links into its archives. The chore keeps each archive that such a link names.
 - The chore keeps every archive for the night, and logs one warning, when it is in doubt which archives are named.
 - It is in doubt when it cannot read an entry.
 - It is in doubt when `hooks` is a symlink.
-- It is in doubt when a symlink in `hooks` points to a directory outside `hooks`.
+- It is in doubt when a symlink in `hooks` points to a directory outside `hooks` that is in no archive.
 - It is in doubt when the target of a symlink in `hooks` is itself a symlink, and its final target is in an archive.
 - It is in doubt when a pointer bucket is not a real directory.
-- It is in doubt when a symlink in a pointer bucket points to no archive, or when a file there should be a pointer and is none, for example a half-written one.
-- It is in doubt when a symlink in a virtual environment in `cache/uv` points to a directory outside that environment, or when its target is itself a symlink and its final target is in an archive.
+- It is in doubt when a symlink in a pointer bucket, outside a virtual environment, points to no archive, or when a file there should be a pointer and is none, for example a half-written one.
+  The archives then stay until the unit with that entry goes, 2 days after its last use, or until you remove the entry that the log names.
+- It is in doubt when a symlink in a virtual environment in `cache/uv` points to a directory that is outside that environment and in no archive, or when its target is itself a symlink and its final target is in an archive.
   A virtual environment in an archive does not go while such a symlink is in it. The archives then stay until you remove the symlink that the log names.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.

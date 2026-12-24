@@ -217,7 +217,7 @@ def pointer_files(root):
 def test_uv_fails_on_every_command_when_the_archive_behind_a_pointer_is_gone(
     home, tmp_path, link_mode
 ):
-    """Measured with the installed prek and uv: uv does not rebuild the archive, on any system.
+    """uv does not rebuild the archive of a wheel from a local path, which this hook installs.
 
     This is why the chore counts the pointers as references.
     """

@@ -18,9 +18,11 @@ prek runs uv with only `UV_CACHE_DIR` set (source v0.5.5 and v0.3.6), so a `UV_L
 `link-mode` in a `uv.toml` reaches it. prek makes a venv only below `<root>/hooks` (`uv venv` and
 `uv pip install` on `hooks/<language>-<random>`), and in symlink mode that venv links into
 `<root>/cache/uv/archive-v*`. The pointers in `cache/uv/wheels-v*`, `sdists-v*` and
-`environments-v*` name archives in every link mode, and uv fails on every command while the archive
-of one is missing. The chore keeps each archive that a venv link or a pointer names. It treats
-`cache/uv` as the uv chore treats its cache: see `housekeeping.references`.
+`environments-v*` name archives in every link mode. While the archive of one is missing, uv fails
+for a wheel from a local path, and offline for a wheel from an index. The chore keeps each archive
+that a venv link or a pointer names. Which archives `cache/uv` names is one rule for this chore and
+the uv chore: see `housekeeping.references`. The uv chore also counts a read of an archive as a use
+of its pointer. This one does not.
 """
 
 import fnmatch
