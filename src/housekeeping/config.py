@@ -30,6 +30,20 @@ def _xdg(variable: str, fallback: str) -> Path:
     return Path(base) / _APP
 
 
+def absolute_from_env(name: str) -> Path | None:
+    """The path in the variable, or None when it is not set or empty.
+
+    A ValueError for a relative path: the tool takes it from its own working directory, which a
+    chore cannot know.
+    """
+    value = os.environ.get(name)
+    if not value:
+        return None
+    if not Path(value).is_absolute():
+        raise ValueError(f"{name} must be an absolute path, not {value!r}.")
+    return Path(value)
+
+
 def config_dir() -> Path:
     return _xdg("XDG_CONFIG_HOME", ".config")
 

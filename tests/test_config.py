@@ -181,6 +181,29 @@ def test_cache_dir_per_platform(home, monkeypatch):
         assert config.cache_dir() == home / "xc"
 
 
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_variable_that_is_not_set_or_empty_names_no_path(monkeypatch, value):
+    monkeypatch.delenv("SOME_DIR", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SOME_DIR", value)
+    assert config.absolute_from_env("SOME_DIR") is None
+
+
+def test_a_variable_with_an_absolute_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOME_DIR", str(tmp_path))
+    assert config.absolute_from_env("SOME_DIR") == tmp_path
+
+
+@pytest.mark.parametrize(
+    "value", ["relative", ".", "~/x", pytest.param("/no-drive", marks=pytest.mark.windows)]
+)
+def test_a_variable_with_a_relative_path_is_an_error_that_names_it(monkeypatch, value):
+    monkeypatch.setenv("SOME_DIR", value)
+    with pytest.raises(ValueError) as raised:
+        config.absolute_from_env("SOME_DIR")
+    assert str(raised.value) == f"SOME_DIR must be an absolute path, not {value!r}."
+
+
 @pytest.mark.parametrize(
     "value", ["''", "${UNSET_VAR}", "rel.log", "123", "[a, b]", "{a: b}", "true"]
 )

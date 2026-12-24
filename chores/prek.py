@@ -33,6 +33,7 @@ from pathlib import Path
 import platformdirs  # a dependency of housekeeping
 
 from housekeeping import RESCUE, TRACKED, UNTRACKED, log, platform
+from housekeeping.config import absolute_from_env
 from housekeeping.file_objects import reap_file_objects
 from housekeeping.mode import dry_run
 from housekeeping.platform import try_lock
@@ -90,11 +91,12 @@ def default_root(ctx: Context, platform: str = sys.platform) -> Path | None:
             return None
         return path
     if platform == "win32":
-        local = Path(os.environ.get("LOCALAPPDATA") or platformdirs.user_data_dir())
-        if not local.is_absolute():
-            ctx.fail(f"prek: LOCALAPPDATA must be an absolute path, not {str(local)!r}.")
+        try:
+            local = absolute_from_env("LOCALAPPDATA")
+        except ValueError as error:
+            ctx.fail(f"prek: {error}")
             return None
-        return local / "prek"
+        return (local or platformdirs.user_data_path()) / "prek"
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
     return base / "prek"

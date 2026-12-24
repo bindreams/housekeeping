@@ -23,11 +23,11 @@ The extension has no environment variable for this path. Its setting `C_Cpp.inte
 is in the VS Code settings, which the chore does not read, so set `root` for that setting.
 """
 
-import os
 import sys
 from pathlib import Path
 
 from housekeeping import TRACKED
+from housekeeping.config import absolute_from_env
 from housekeeping.reap import Context, finish, reap
 from housekeeping.units import Guard, Unit, children, resolve_root
 
@@ -56,15 +56,10 @@ def default_root(platform: str = sys.platform) -> Path:
     if platform == "darwin":
         return Path.home() / "Library" / "Caches" / "vscode-cpptools"
     if platform == "win32":
-        local = os.environ.get("LOCALAPPDATA")
-        if not local or not Path(local).is_absolute():
-            raise ValueError(f"LOCALAPPDATA must be an absolute path, not {local!r}.")
-        return Path(local) / "Microsoft" / "vscode-cpptools"
-    if xdg := os.environ.get("XDG_CACHE_HOME"):
-        if not Path(xdg).is_absolute():
-            raise ValueError(f"XDG_CACHE_HOME must be an absolute path, not {xdg!r}.")
-        return Path(xdg) / "vscode-cpptools"
-    return Path.home() / ".cache" / "vscode-cpptools"
+        if local := absolute_from_env("LOCALAPPDATA"):
+            return local / "Microsoft" / "vscode-cpptools"
+        raise ValueError("LOCALAPPDATA is not defined.")
+    return (absolute_from_env("XDG_CACHE_HOME") or Path.home() / ".cache") / "vscode-cpptools"
 
 
 def cache_units(guard: Guard, root: Path) -> list[Unit]:
