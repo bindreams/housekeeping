@@ -110,7 +110,7 @@ The idle rule deletes units from the third or fourth night, because of the first
   When the unit goes, the program can fail, and the runner reports an error in each run until the program ends. Configure such a cache by its local path.
 - On Windows, a chore skips the idle rule on a network drive, because it cannot know whether the server records reads.
 - On Windows, a program that only names a unit on a network drive as an argument protects it only in the spelling on the disk of the server, with the same server name as in the path of the cache. A drive letter of another logon session, or one that `subst` made, does not protect the unit. A dry run can list such a unit as `would delete`.
-- uv and prek point to their archives with symlinks. On Windows, a cache on a network drive keeps all archives while a symlink in a directory for these symlinks leads to a local disk, to another share or to a missing drive letter. A cache on a local disk keeps them while such a symlink leads to a share or to a missing drive letter. The log has a warning that names the symlink.
+- On Windows, a uv or prek cache on a network drive keeps all archives while a symlink in a directory for pointers to archives leads to a local disk, to another share or to a missing drive letter. A cache on a local disk keeps them while such a symlink leads to a share or to a missing drive letter. The log has a warning that names the symlink.
 - On a network drive on Windows, a chore must clear the read-only attribute of a file to delete it, and sets it back at once. The same holds for every drive on Windows before build 17763 (version 1809), which is untested.
   All hard links of a file share this attribute. When the run is interrupted in between, for example by a power cut, a kill, a lost connection or the time limit of the chore, a hard link outside the deleted unit can stay writable. Its content does not change.
   After a power cut, a kill or the time limit, nothing names the file. If you keep read-only hard links to files in such a cache, check them after an interrupted run and set the attribute again:
@@ -350,21 +350,26 @@ The release commit and D differ only in the pin lines.
 - The chore needs uv 0.12.23 or newer. It reports an error for an older uv.
 - Without `root`, the chore asks uv for the cache with `uv cache dir`. It gives uv your `UV_CACHE_DIR`, which the runner passes as `HOUSEKEEPING_USER_UV_CACHE_DIR`. It never gives uv the private cache of the runner.
   The chore reports an error when `uv cache dir` prints an empty or relative path.
+- A pointer names an archive that uv still uses. On macOS and Linux, uv makes a symlink to the archive. On Windows, uv writes a small text file such as `archive-v0/<id>`. The chore reads both kinds on every system. Pointers are in `wheels-v*`, `sdists-v*` and `environments-v*`.
 - The chore follows a symlink at the root. It compares the symlinks that point into archives with the real path of the root.
 - The chore skips a symlink at `builds-v*`, `git-v*`, `interpreter-v*`, `python-v*`, `binaries-v*`, `osv-v*`, `archive-v*`, `simple-v*` or `flat-index-v*` in the root, and logs a warning.
 - The chore skips the night when uv holds the cache lock. A long-running uv process, such as a `uvx` MCP server, blocks the cleanup for as long as it runs.
-- An archive that no symlink points to goes after 14 days. Other entries go after 2 days without use.
+- An archive that no pointer names goes after 14 days. Other entries go after 2 days without use.
 - A cached environment goes with its build lock `<hash>.lock`. This is safe: the chore holds the uv cache lock `<root>/.lock` exclusively while it deletes.
 - A build lock `<hash>.lock` with no environment `<hash>` beside it goes after 2 days without use, in every link mode.
 - The chore keeps every archive when it finds the symlink link mode.
   It reads `UV_LINK_MODE`, and `link-mode` or `[pip] link-mode` in each `uv.toml` that uv reads at the user and system level.
+  On Windows, these files are `%APPDATA%\uv\uv.toml` and `%SYSTEMDRIVE%\ProgramData\uv\uv.toml`. There, uv and the chore ignore `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS`.
 - The chore cannot see a `uv.toml` or a `pyproject.toml` with `[tool.uv]` in the working directory of uv or a parent directory, such as `~/uv.toml`. It also cannot see the `--link-mode` flag.
   Such a setting can break an environment outside the cache after the cleanup.
 - The chore assumes the symlink link mode when it cannot read or parse a `uv.toml` that uv uses. It also does this for a `uv.toml` that is larger than 64 KiB. Like uv, it skips a user `uv.toml` that it has no permission to read.
-  A relative `UV_CONFIG_FILE` also causes this assumption. A relative `XDG_CONFIG_DIRS` entry causes it only before the first entry with a `uv/uv.toml` file. The chore logs a warning for each assumption.
+  A relative `UV_CONFIG_FILE` also causes this assumption, and so does a relative `APPDATA` on Windows. A relative `XDG_CONFIG_DIRS` entry causes it only before the first entry with a `uv/uv.toml` file. The chore logs a warning for each assumption.
 - Put `UV_LINK_MODE` into the scheduler file. Also put `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `UV_CONFIG_FILE` there, each one that you set.
   The scheduler does not read the shell profile, and the chore reads these variables from its own environment.
-- When the chore cannot find every symlink that points into an archive, it deletes no archive that night.
+- The chore deletes no archive that night when it cannot find every pointer, and logs the reason.
+  This is so when it cannot read an entry of a pointer directory, when a symlink there points to no archive, or when a file there should be a pointer and is none, for example a half-written one.
+  Such a file goes with its unit after 2 days without use, and the chore then deletes archives again.
+- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. It also reads no file in a directory `src` or in a virtual environment.
 
 ### npm
 
