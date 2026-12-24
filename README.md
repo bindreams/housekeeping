@@ -334,7 +334,7 @@ The release commit and D differ only in the pin lines.
 |---|---|---|
 | `uv` | The uv cache: environments, archives, built wheels, git checkouts and interpreters. It never runs `uv cache prune`. | `root`: the cache directory, default `uv cache dir`. `executable`: the uv binary. |
 | `npm` | The npm cache `_cacache`: the content files, the index files and the `tmp` entries. It never runs `npm cache verify`. | `root`: the `_cacache` directory, default `<npm config get cache>/_cacache`. `executable`: the npm binary. The chore uses it only when `root` is not set. |
-| `prek` | The prek cache: the entries of `repos`, `hooks`, `scratch` and `tools`, the entries two levels below `cache`, the archives and the idle entries two levels below `cache/uv`, and the files in `patches`. It never runs `prek`, and it never touches the logs. | `root`: the cache directory, default `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`. |
+| `prek` | The prek cache: the entries of `repos`, `hooks`, `scratch` and `tools`, the entries two levels below `cache`, the archives and the idle entries two levels below `cache/uv`, and the files in `patches`. It never runs `prek`, and it never touches the logs. | `root`: the cache directory, default `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`, or `%LOCALAPPDATA%\prek` on Windows. |
 | `pre-commit` | The pre-commit cache: the `repo*` directories with their rows in `db.db`, and the `patch*` files. It never runs `pre-commit`, and it never runs `pre-commit gc`. | `root`: the cache directory, default `$PRE_COMMIT_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/pre-commit`. |
 | `cargo` | The cargo download cache, with `cargo clean gc`. cargo decides what it deletes. | `executable`: the cargo binary. |
 | `brew` | The entries of `<brew --cache>/downloads`. It never runs `brew cleanup`, and it never touches anything outside `downloads`. | `executable`: the brew binary. |
@@ -402,19 +402,22 @@ The release commit and D differ only in the pin lines.
   A unit goes after 2 days without use.
 - `cache/uv` is the uv cache of prek. The chore cleans it only while uv does not hold `cache/uv/.lock`. Each entry two levels below `cache/uv` is one unit, except the archives.
   It goes after 2 days without use.
-- An archive in `cache/uv/archive-v*` goes after 14 days, when no symlink points to it.
-- A uv pointer is a symlink to an archive. Pointers are in `cache/uv/wheels-v*`, `sdists-v*` and `environments-v*`, in every link mode.
+- An archive in `cache/uv/archive-v*` goes after 14 days, when no pointer, no hook venv and no cached environment names it.
+- Pointers to archives are in `cache/uv/wheels-v*`, `sdists-v*` and `environments-v*`, in every link mode. They are symlinks or, on Windows, small text files, as in the cache of the [uv chore](#uv). The chore reads both kinds on every system.
   uv fails on every command while the archive of a pointer is missing. So the chore keeps each archive that a pointer names.
   A pointer goes with its unit after 2 days without use. Its archive can go the same night.
+- The chore treats a virtual environment in `cache/uv` as the [uv chore](#uv) does, in `environments-v*` and in an archive. The environment keeps the archives that it links to, and the chore reads no file in it.
 - uv makes more symlinks when its link mode is `symlink`: `UV_LINK_MODE`, or `link-mode` in a `uv.toml`.
   A hook venv in `hooks` then links into its archives. The chore keeps each archive that such a link names.
-- The chore keeps every archive for the night, and logs one warning, when it is in doubt about the symlinks.
+- The chore keeps every archive for the night, and logs one warning, when it is in doubt which archives are named.
 - It is in doubt when it cannot read an entry.
 - It is in doubt when `hooks` is a symlink.
 - It is in doubt when a symlink in `hooks` points to a directory outside `hooks`.
 - It is in doubt when the target of a symlink in `hooks` is itself a symlink, and its final target is in an archive.
 - It is in doubt when a pointer bucket is not a real directory.
-- It is in doubt when a symlink in a pointer bucket points to no archive.
+- It is in doubt when a symlink in a pointer bucket points to no archive, or when a file there should be a pointer and is none, for example a half-written one.
+- It is in doubt when a symlink in a virtual environment in `cache/uv` points to a directory outside that environment, or when its target is itself a symlink and its final target is in an archive.
+  A virtual environment in an archive does not go while such a symlink is in it. The archives then stay until you remove the symlink that the log names.
 - It is in doubt when the file system finds a link target under another name than the archive, for example in letter case.
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.
 - The chore skips the night when prek holds `<root>/.lock`. prek 0.5.12 and newer hold it while any prek command runs. Older prek holds it while it clones a repository.
@@ -422,7 +425,7 @@ The release commit and D differ only in the pin lines.
 - The chore skips a symlink at `repos`, `hooks`, `scratch`, `tools`, `cache`, `cache/uv` or `patches`, and logs a warning.
   A symlink that is a unit is removed. The chore does not follow it.
 - A `PREK_HOME` that is not an absolute path is an error, after a leading `~` is expanded.
-  The chore ignores an `XDG_CACHE_HOME` that is not absolute, as prek does.
+  The chore ignores an `XDG_CACHE_HOME` that is not absolute, as prek does. On Windows, prek and the chore ignore every `XDG_CACHE_HOME`, and a relative `LOCALAPPDATA` is an error.
 - The scheduler does not read the shell profile. Set `root` when only the profile sets `PREK_HOME`.
 
 ### pre-commit
