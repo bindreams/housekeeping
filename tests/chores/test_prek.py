@@ -144,6 +144,20 @@ def test_the_chore_finds_the_cache_that_prek_makes_without_prek_home(home, proje
     assert not cloned.exists()
 
 
+@pytest.mark.prek
+def test_prek_update_recovers_after_its_git_history_went(home, tmp_path, project, now):
+    env, work = project
+    root = Path(env["PREK_HOME"])
+    prek(env, work, "update")
+    [history] = (root / "updates").iterdir()
+    assert (history / "git" / "HEAD").exists()
+    result = nights(home, now, root=root)
+    assert result.returncode == 0, result.stderr
+    assert not history.exists()
+    prek(env, work, "update")
+    assert (history / "git" / "HEAD").exists()
+
+
 def hook_venv(root):
     (venv,) = (root / "hooks").glob("python-*")
     return venv
@@ -337,6 +351,7 @@ def test_units_are_the_children_and_the_cache_entries(home, tmp_path, now):
         put(root, "hooks", "b", "file"),
         put(root, "scratch", "c"),
         put(root, "tools", "d", "file"),
+        put(root, "updates", "0a", "file"),
         put(root, "cache", "go", "e", "file"),
         put(root, "cache", "npm", "f"),
     ]
@@ -350,7 +365,7 @@ def test_units_are_the_children_and_the_cache_entries(home, tmp_path, now):
     assert result.returncode == 0, result.stderr
     assert not any(os.path.lexists(path.parent if path.name == "file" else path) for path in gone)
     assert all(p.exists() for p in kept)
-    for name in ("repos", "hooks", "scratch", "tools", "cache"):
+    for name in ("repos", "hooks", "scratch", "tools", "updates", "cache"):
         assert (root / name).is_dir(), name
 
 
@@ -480,7 +495,9 @@ def test_missing_root_is_no_error(home, tmp_path, now):
     assert not (tmp_path / "nope").exists()
 
 
-@pytest.mark.parametrize("name", ["repos", "hooks", "scratch", "tools", "cache", "patches"])
+@pytest.mark.parametrize(
+    "name", ["repos", "hooks", "scratch", "tools", "updates", "cache", "patches"]
+)
 def test_symlinked_directory_skipped_and_warned(home, tmp_path, now, name):
     root = tmp_path / "prek"
     root.mkdir()

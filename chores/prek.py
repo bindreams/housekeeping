@@ -48,7 +48,7 @@ from housekeeping.references import (
 )
 from housekeeping.units import Guard, at_depth, children, resolve_root
 
-_BUCKETS = ("repos", "hooks", "scratch", "tools")
+_BUCKETS = ("repos", "hooks", "scratch", "tools", "updates")
 
 
 def main() -> None:
