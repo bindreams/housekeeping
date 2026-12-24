@@ -337,9 +337,9 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 
 | Chore | What it cleans | Config keys |
 |---|---|---|
-| `uv` | The uv cache: environments, archives, built wheels, git checkouts and interpreters. It never runs `uv cache prune`. | `root`: the cache directory, default `uv cache dir`. `executable`: the uv binary. |
+| `uv` | The uv cache: environments, archives, the files that archives share, built wheels, git checkouts and interpreters. It never runs `uv cache prune`. | `root`: the cache directory, default `uv cache dir`. `executable`: the uv binary. |
 | `npm` | The npm cache `_cacache`: the content files, the index files and the `tmp` entries. It never runs `npm cache verify`. | `root`: the `_cacache` directory, default `<npm config get cache>/_cacache`. `executable`: the npm binary. The chore uses it only when `root` is not set. |
-| `prek` | The prek cache: the entries of `repos`, `hooks`, `scratch` and `tools`, the entries two levels below `cache`, the archives and the idle entries two levels below `cache/uv`, and the files in `patches`. It never runs `prek`, and it never touches the logs. | `root`: the cache directory, default `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`, or `%LOCALAPPDATA%\prek` on Windows. |
+| `prek` | The prek cache: the entries of `repos`, `hooks`, `scratch`, `tools` and `updates`, the entries two levels below `cache`, the archives, the files that archives share and the idle entries two levels below `cache/uv`, and the files in `patches`. It never runs `prek`, and it never touches the logs. | `root`: the cache directory, default `$PREK_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/prek`, or `%LOCALAPPDATA%\prek` on Windows. |
 | `pre-commit` | The pre-commit cache: the `repo*` directories with their rows in `db.db`, and the `patch*` files. It never runs `pre-commit`, and it never runs `pre-commit gc`. | `root`: the cache directory, default `$PRE_COMMIT_HOME`, else `${XDG_CACHE_HOME:-~/.cache}/pre-commit`. |
 | `cargo` | The cargo download cache, with `cargo clean gc`. cargo decides what it deletes. | `executable`: the cargo binary. |
 | `brew` | The entries of `<brew --cache>/downloads`. It never runs `brew cleanup`, and it never touches anything outside `downloads`. | `executable`: the brew binary. |
@@ -359,6 +359,10 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 - The chore skips a symlink at `builds-v*`, `git-v*`, `interpreter-v*`, `python-v*`, `binaries-v*`, `osv-v*`, `archive-v*`, `simple-v*` or `flat-index-v*` in the root, and logs a warning.
 - The chore skips the night when uv holds the cache lock. A long-running uv process, such as a `uvx` MCP server, blocks the cleanup for as long as it runs.
 - An archive that no pointer and no cached environment names goes after 14 days. Other entries go after 2 days without use.
+- uv 0.14.0 and newer, and an older uv with a preview feature, can keep a file of a wheel once in `files-v*`. Every archive that has the file then holds a hard link to it. The chore deletes such a file when it has no other hard link. This is in the night that deletes its last archive, or in a later night when something else still has a hard link to it, such as a virtual environment or an archive that waits in the trash.
+  A file with more hard links counts as freed only when its last hard link goes.
+  Where the file system has no hard links, each archive has its own copy. The chore then deletes every file in `files-v*`, and uv makes it again when it needs it.
+  The chore skips a symlink at `files-v*` and logs a warning. It keeps an entry in `files-v*` that uv does not make, and names it in the log.
 - A cached environment goes with its build lock `<hash>.lock`. This is safe: the chore holds the uv cache lock `<root>/.lock` exclusively while it deletes.
 - A build lock `<hash>.lock` with no environment `<hash>` beside it goes after 2 days without use, in every link mode.
 - The chore keeps every archive when it finds the symlink link mode.
@@ -388,7 +392,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
   An entry that the chore cannot read keeps the archives until you make it readable or remove it. On macOS and Linux, such an entry in a virtual environment in `environments-v*` goes with the environment after 2 days without use. On Windows, a directory that cannot be listed also keeps its environment.
   A virtual environment in an archive does not go while one of these cases holds. The archives then stay until you remove the entry that the log names or make it readable.
   A symlink at `wheels-v*`, `sdists-v*` or `environments-v*`, or directly in one of them, belongs to no unit. Neither does a directory in `environments-v*/<hash>`, or a symlink there that names no archive, or a pointer there with a different name than its archive. The archives then stay until you remove the entry that the log names.
-- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. In a virtual environment, it reads only the files directly in an entry of `environments-v*`, except `pyvenv.cfg` and `CACHEDIR.TAG`. Such a file counts when it is a valid pointer. The chore reads no file in the directory `src` into which uv unpacks a source distribution in `sdists-v*`. A package with the name `src` is not affected.
+- The chore does not read a file with a leading dot in its name, or with the extension `lock`, `whl`, `http`, `rev` or `msgpack`. In a virtual environment, it reads only the files directly in an entry of `environments-v*`, except `pyvenv.cfg` and `CACHEDIR.TAG`. Such a file counts when it is a valid pointer. The chore does not enter the directory `src` into which uv unpacks a source distribution in `sdists-v*`, so a symlink in it neither keeps an archive nor stops the cleaning. A package with the name `src` is not affected.
 
 ### npm
 
@@ -419,9 +423,9 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 
 - The chore never runs prek. Every prek command truncates `prek.log`, the log of your last real run.
   The chore never touches `prek.log` or a `_logs` directory.
-- Each entry of `repos`, `hooks`, `scratch` and `tools` is one unit. Each entry two levels below `cache` is one unit, except in `cache/uv`.
+- Each entry of `repos`, `hooks`, `scratch`, `tools` and `updates` is one unit. `updates` holds the Git history that `prek update` reads, one directory for each repository. prek fetches a missing one again. Each entry two levels below `cache` is one unit, except in `cache/uv`.
   A unit goes after 2 days without use.
-- `cache/uv` is the uv cache of prek. The chore cleans it only while uv does not hold `cache/uv/.lock`. Each entry two levels below `cache/uv` is one unit, except the archives.
+- `cache/uv` is the uv cache of prek. The chore cleans it only while uv does not hold `cache/uv/.lock`. Each entry two levels below `cache/uv` is one unit, except the archives and the files in `files-v*`. The chore cleans `files-v*` by the rule of the [uv chore](#uv).
   It goes after 2 days without use.
 - An archive in `cache/uv/archive-v*` goes after 14 days, when no pointer, no hook venv and no cached environment names it.
 - Pointers to archives are in `cache/uv/wheels-v*`, `sdists-v*` and `environments-v*`, in every link mode. They are symlinks or, on Windows, small text files, as in the cache of the [uv chore](#uv). The chore reads both kinds on every system.
@@ -447,7 +451,7 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 - A file in `patches` goes 90 days after its creation. It can hold your unstaged changes.
 - The chore skips the night when prek holds `<root>/.lock`. prek 0.5.12 and newer hold it while any prek command runs. Older prek holds it while it clones a repository.
 - The chore follows a symlink at the root. A symlink in a hook venv that points into the archives counts as a reference, by the real path or by the path through the symlinked root.
-- The chore skips a symlink at `repos`, `hooks`, `scratch`, `tools`, `cache`, `cache/uv` or `patches`, and logs a warning.
+- The chore skips a symlink at `repos`, `hooks`, `scratch`, `tools`, `updates`, `cache`, `cache/uv` or `patches`, and logs a warning.
   A symlink that is a unit is removed. The chore does not follow it.
 - A `PREK_HOME` that is not an absolute path is an error, after a leading `~` is expanded.
   The chore ignores an `XDG_CACHE_HOME` that is not absolute, as prek does. On Windows, prek and the chore ignore every `XDG_CACHE_HOME`, and a relative `LOCALAPPDATA` is an error.
