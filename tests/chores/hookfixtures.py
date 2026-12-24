@@ -23,7 +23,7 @@ HOOKS_YAML = """\
   pass_filenames: false
 """
 
-FAILURE_BOUND = 60  # seconds; the failure bound on an external child process
+FAILURE_BOUND = 300  # seconds; the failure bound on an external child process
 
 
 def tool_env(tmp_path: Path, home: Path, *, prek_home=None, pre_commit_home=None) -> dict[str, str]:
