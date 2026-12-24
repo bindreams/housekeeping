@@ -18,7 +18,7 @@ def home(isolated_env):
 def write_config(home: Path, text: str) -> None:
     path = home / ".config" / "housekeeping" / "config.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
 
 def test_defaults_without_file(home):

@@ -273,7 +273,7 @@ def test_relative_home_is_an_error(home, now):
 
 def rc(home, text):
     path = home / ".bazeliskrc"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 
