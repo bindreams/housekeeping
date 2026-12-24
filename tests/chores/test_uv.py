@@ -1537,6 +1537,19 @@ def test_a_pointer_file_directly_in_a_pointer_bucket_keeps_its_archive(
     assert held.exists() and not orphan.exists()
 
 
+@pytest.mark.parametrize("mark", ["pyvenv.cfg", "CACHEDIR.TAG"])
+def test_a_stray_mark_beside_pointer_files_hides_none(home, cache, tmp_path, now, mark):
+    """It makes the group look like an environment, in which no other file is a pointer."""
+    held, orphan = old_archive(cache, "a1", now), old_archive(cache, "a2", now)
+    group = make_dir(cache / "environments-v2" / "g")
+    write_pointer_file(group / "h", held)
+    (group / mark).write_text("x")
+    (group / "notes").write_text("no pointer")
+    result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert result.returncode == 0 and warnings_of(result) == [], result.stderr
+    assert held.exists() and not orphan.exists()
+
+
 @in_each_bucket
 def test_a_stray_link_directly_in_a_pointer_bucket_keeps_the_archives_until_somebody_removes_it(
     home, cache, tmp_path, now, bucket

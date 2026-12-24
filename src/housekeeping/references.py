@@ -19,7 +19,8 @@ import os
 import re
 import stat
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import suppress
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -247,16 +248,32 @@ class Archives:
 
         `buckets` are the directories that hold pointers. `environments` are the virtual
         environments directly in them, without those in `gone`. `archives` lists all archives. It
-        is called only if the walk gets that far. No file in an environment is a pointer, and its
-        links to other places are no doubt, except as `outside` says. The same holds for an
-        environment that is an archive. Raises as `walk`, `is_environment` and `check_names` do.
+        is called only if the walk gets that far. The links of an environment to other places are
+        no doubt, except as `outside` says. No file in it should be a pointer, but one directly in
+        it counts if it is: a stray mark makes a group of pointers look like an environment. An
+        environment that is an archive holds no pointer file. Raises as `walk`, `is_environment`
+        and `check_names` do.
         """
         found = self.walk(buckets, into=into, files=True, gone={*gone, *environments})
+        for environment in environments:
+            for path, archive in self._pointer_files_in(environment):
+                found.setdefault(archive, []).append(path)
         archived = [archive for archive in archives() if is_environment(archive)]
         for environment in [*environments, *archived]:
             self.walk([environment], into=found, other=self.outside(environment))
         self.check_names(found, archives())
         return found
+
+    def _pointer_files_in(self, environment: Path) -> Iterator[tuple[Path, Path]]:
+        """Each valid pointer file directly in the environment, with its archive."""
+        with platform.scandir(environment) as scan:
+            paths = sorted(Path(entry.path) for entry in scan if not entry.is_symlink())
+        for path in paths:
+            if path.name in _ENVIRONMENT_MARKS:
+                continue
+            with suppress(Doubt):
+                if (archive := self._named_in(path)) is not None:
+                    yield path, archive
 
     def check_names(self, found: Iterable[Path], listed: Iterable[Path]) -> None:
         """Raise `Doubt` for a found archive that exists but is not in `listed`.
