@@ -74,12 +74,16 @@ def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) ->
     """List the uv cache at `root`, without the environments and groups in `gone`.
 
     What cannot be read does not end the listing. When it can hide a pointer, it is the `doubt`,
-    which `Archives.in_uv_cache` raises. `errors` gets the failure to list a bucket.
+    which `Archives.in_uv_cache` raises. `errors` gets each failure to read.
     """
     found = UvCache()
 
     def doubt(reason: Doubt | OSError) -> None:
         found.doubt = found.doubt or reason
+
+    def unreadable(error: OSError) -> None:
+        errors.add(str(error), error.filename)
+        doubt(error)
 
     try:
         with platform.scandir(root) as scan:
@@ -87,7 +91,7 @@ def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) ->
     except (FileNotFoundError, NotADirectoryError):
         return found
     except OSError as error:
-        doubt(error)
+        unreadable(error)
         return found
     for entry in entries:
         path = root / entry.name
@@ -99,7 +103,7 @@ def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) ->
         except FileNotFoundError:
             continue
         except OSError as error:
-            doubt(error)
+            unreadable(error)
             continue
         if stat.S_ISLNK(mode):
             if holds_pointers:
@@ -128,7 +132,7 @@ def list_uv_cache(root: Path, *, errors: Errors, gone: Collection[Path] = ()) ->
             except FileNotFoundError:
                 continue
             except OSError as error:
-                doubt(error)
+                unreadable(error)
     return found
 
 

@@ -1562,6 +1562,20 @@ def test_unreadable_directory_in_environments_bucket_means_references_unknown(
     assert orphan.exists() and result.returncode == 1
 
 
+@pytest.mark.posix  # mode bits: a directory that can be listed but not searched
+def test_each_unreadable_environment_is_an_error_also_beside_another_doubt(
+    home, cache, tmp_path, now
+):
+    orphan = make_dir(cache / "archive-v0" / "a1")
+    (cache / "wheels-v7").symlink_to(make_dir(tmp_path / "elsewhere"))
+    first, second = (make_dir(cache / "environments-v2" / name) for name in ("x", "y"))
+    with unlistable(first, 0o600), unlistable(second, 0o600):
+        result = chore(home, cache, now, uv_exe=uv_with_version(tmp_path).path)
+    assert orphan.exists() and result.returncode == 1
+    errors = [line for line in result.stderr.splitlines() if "ERROR" in line]
+    assert all(any(str(path) in line for line in errors) for path in (first, second)), errors
+
+
 class LstatFails:
     """A scandir entry whose lstat fails, as on a file system that reports EIO."""
 
