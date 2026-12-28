@@ -3,8 +3,8 @@ name = "housekeeping"
 version = "0.1.0"
 description = "Nightly cleanup of stale recoverable caches."
 readme = "README.md"
-license = "GPL-3.0-only AND Apache-2.0"
-license-files = ["LICENSE", "LICENSES/*"]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "ruamel.yaml",
@@ -14,15 +14,18 @@ dependencies = [
     "platformdirs",
 ]
 
-[project.scripts]
-housekeeping = "housekeeping.cli:main"
+[tool.uv.workspace]
+members = ["runner"]
+
+[tool.uv.sources]
+housekeeping-runner = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "housekeeping-runner"]
 parallel = ["pytest-xdist"]
 
 [tool.pytest.ini_options]
@@ -43,5 +46,6 @@ markers = [
 ]
 
 [tool.ruff]
+src = ["src", "runner/src"]
 line-length = 100
 extend-exclude = [".tmp"]

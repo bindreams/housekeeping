@@ -17,8 +17,8 @@ import psutil
 import pytest
 from conftest import before
 
-from housekeeping import chores, cli
 from housekeeping.platform import ChoreProcess
+from housekeeping_runner import chores, cli
 
 pytestmark = pytest.mark.posix  # sessions, killpg and signal.pause
 LOGGER = logging.getLogger(__name__)
@@ -449,7 +449,7 @@ def test_a_time_limit_can_be_longer_than_one_poll(line, timeout):
 ANSWERS = "import os; os.write(1, os.read(1, 1))"
 RUNNER_THAT_MAY_NOT_KILL = f"""
 import logging, os, sys
-from housekeeping import chores
+from housekeeping_runner import chores
 from housekeeping.platform import ChoreProcess
 
 def refuse(self):
