@@ -5,7 +5,8 @@ description = "The runner of housekeeping: starts the chores every night."
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = ["housekeeping"]
+# PyPI's `housekeeping` (1.0 and later) is another project, which pip must not take. uv uses the workspace.
+dependencies = ["housekeeping<1"]
 
 [project.scripts]
 housekeeping = "housekeeping_runner.cli:main"

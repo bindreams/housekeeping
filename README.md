@@ -139,6 +139,7 @@ This limit applies to every cleaner that works by age, for example `tmpreaper`.
    ```
 
    Use `@v<version>` in place of `@release` to pin a version.
+   Install the runner only with uv. pip and pipx do not find its library, because the package named `housekeeping` on PyPI is another project.
    The runner keeps a private uv cache in `<cache>/housekeeping/uv`.
    `<cache>` is `${XDG_CACHE_HOME:-~/Library/Caches}` on macOS, `${XDG_CACHE_HOME:-~/.cache}` on Linux and `%LOCALAPPDATA%` on Windows.
    The runner sets `UV_CACHE_DIR` to the private cache for the chores.
