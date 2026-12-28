@@ -328,10 +328,17 @@ def test_termination_while_the_chore_starts_kills_it(monkeypatch, started, point
 def test_a_chore_runs_nothing_before_it_is_in_its_job(monkeypatch, started):
     """A child that it starts earlier would not be in the job."""
     seen = []
-    note = lambda: seen.append(psutil.Process(started[-1].pid).status())
-    _replace_popen(monkeypatch, after=note)
+
+    def wait_until_stopped():
+        """Windows shows a new process as running until its first thread reaches the stop."""
+        process = psutil.Process(started[-1].pid)
+        while process.status() != psutil.STATUS_STOPPED:
+            assert started[-1].poll() is None, "it ran to its end"
+        seen.append(started[-1])
+
+    _replace_popen(monkeypatch, after=wait_until_stopped)
     assert run("") == "ok"
-    assert seen == [psutil.STATUS_STOPPED]
+    assert seen == started
 
 
 def _refuse(*args):

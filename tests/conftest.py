@@ -1,5 +1,6 @@
 import errno
 import io
+import itertools
 import json
 import os
 import shutil
@@ -639,8 +640,10 @@ def purge_in_vain():
             patch.setattr(trash, "_delete", refuse)
             return purge(config)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    limit = max(int(fd) for fd in os.listdir("/dev/fd")) + 20
-    assert limit <= _STUCK_DEPTH
+    # The test can inherit files with high numbers, so what counts is the free numbers below the limit.
+    taken = {int(fd) for fd in os.listdir("/dev/fd")}
+    free = (number for number in itertools.count() if number not in taken)
+    limit = next(itertools.islice(free, _STUCK_DEPTH // 5, None))
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
     try:
         return purge(config)
