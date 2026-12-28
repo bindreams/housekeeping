@@ -1,9 +1,12 @@
+import errno
 import json
 import os
 
 import pytest
+from conftest import WINDOWS
 
-from housekeeping.state import State
+from housekeeping import platform
+from housekeeping.state import State, write_atomically
 from housekeeping.units import Group
 
 
@@ -146,6 +149,19 @@ def test_save_drops_the_time_of_an_unseen_unit_whose_path_is_gone(tmp_path):
     assert State.load(path(tmp_path)).last_used(unit) is None
 
 
+@pytest.mark.windows
+def test_a_key_without_a_drive_is_no_path(tmp_path, monkeypatch):
+    """Windows would look for it on the current drive. `os.path.isabs` allows it on Python 3.12."""
+    monkeypatch.chdir(tmp_path)
+    name = str(tmp_path)[len(tmp_path.drive) :]
+    state = State(path(tmp_path))
+    state.record(name, 5.0)
+    state.save()
+    State.load(path(tmp_path)).save()
+    assert State.load(path(tmp_path)).last_used(name) is None
+
+
+@pytest.mark.posix
 def test_save_keeps_the_time_of_an_unseen_unit_whose_path_cannot_be_checked(tmp_path):
     parent = tmp_path / "cache"
     unit = parent / "a"
@@ -159,6 +175,20 @@ def test_save_keeps_the_time_of_an_unseen_unit_whose_path_cannot_be_checked(tmp_
         state.save()
     finally:
         parent.chmod(0o755)
+    assert State.load(path(tmp_path)).last_used(unit) == 5.0
+
+
+def test_save_keeps_the_time_of_an_unseen_unit_that_lstat_may_not_see(tmp_path, monkeypatch):
+    unit = tmp_path / "cache" / "a"
+    state = State(path(tmp_path))
+    state.record(unit, 5.0)
+
+    def denied(path):
+        raise PermissionError(errno.EACCES, "denied", str(path))
+
+    monkeypatch.setattr(platform, "lstat", denied)
+    state.save()
+    State.load(path(tmp_path)).save()
     assert State.load(path(tmp_path)).last_used(unit) == 5.0
 
 
@@ -179,18 +209,16 @@ def test_save_drops_the_time_of_an_unseen_unit_below_a_file(tmp_path):
 
 
 def test_save_survives_keys_that_cannot_name_a_path(tmp_path):
-    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    name_max = 255 if WINDOWS else os.pathconf(tmp_path, "PC_NAME_MAX")
+    top = tmp_path.anchor
     keys = {
-        "nul": "/a\x00b",
-        "surrogate": "/a\ud800b",
+        "nul": f"{top}a\x00b",
+        "surrogate": f"{top}a\ud800b",
         "relative": "a/b",
         "empty": "",
-        "long component": "/" + "a" * (name_max + 1),  # no path has it
+        "long component": top + "a" * (name_max + 1),  # no path has it
         "long component, deep": f"{tmp_path}/{'a' * (name_max + 1)}/b",
         "long component, multibyte": f"{tmp_path}/{'\u00e9' * name_max}",  # 2 bytes each
-        # Short components over PATH_MAX: lstat says ENAMETOOLONG, which says nothing about the
-        # path (a chdir makes it reachable), so the entry stays.
-        "too long": "/" + "/".join(["a"] * 3000),
     }
     path(tmp_path).parent.mkdir()
     path(tmp_path).write_text(
@@ -198,4 +226,23 @@ def test_save_survives_keys_that_cannot_name_a_path(tmp_path):
     )
     State.load(path(tmp_path)).save()
     kept = json.loads(path(tmp_path).read_text())["units"]
-    assert set(kept) == {keys["too long"]}
+    assert kept == {}
+
+
+@pytest.mark.posix
+def test_save_keeps_a_key_over_path_max(tmp_path):
+    """lstat says ENAMETOOLONG, which says nothing about the path: a chdir makes it reachable."""
+    unit = "/" + "/".join(["a"] * 3000)
+    path(tmp_path).parent.mkdir()
+    path(tmp_path).write_text(json.dumps({"version": 1, "units": {unit: 5.0}, "extras": {}}))
+    State.load(path(tmp_path)).save()
+    assert json.loads(path(tmp_path).read_text())["units"] == {unit: 5.0}
+
+
+def test_a_file_whose_name_has_the_longest_length_can_be_written(tmp_path):
+    file = tmp_path / ("n" * 250 + ".json")
+    write_atomically(file, b"1")
+    write_atomically(file, b"2")
+    assert [
+        (entry.name, entry.read_bytes()) for entry in tmp_path.iterdir() if entry.is_file()
+    ] == [(file.name, b"2")]

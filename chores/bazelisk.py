@@ -12,7 +12,8 @@ Config key: `root` (the Bazelisk home). Default: `BAZELISK_HOME_<OS>`, else `BAZ
 else `<user cache>/bazelisk`. This is `getBazeliskHome` in bazelisk v1.29.0 (`core/core.go`),
 with `~` and `$VAR` expanded as it does (go-homedir v1.1.0 `Expand`, Go 1.25 `os.ExpandEnv`).
 `<user cache>` is Go's `os.UserCacheDir`: `~/Library/Caches` on macOS, and on Linux
-`$XDG_CACHE_HOME` (an error when relative), else `~/.cache`.
+`$XDG_CACHE_HOME` (an error when relative), else `~/.cache`. On Windows it is `%LOCALAPPDATA%` (an
+error when empty, and here also when relative).
 
 Bazelisk looks each variable up in the environment, then in the workspace `.bazeliskrc`, then in
 `~/.bazeliskrc` (`config/config.go`). The chore reads `~/.bazeliskrc` through `read_foreign` and
@@ -59,7 +60,7 @@ _GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006
 
 def default_root(platform: str = sys.platform) -> Path:
     """The Bazelisk home. A ValueError names the variable that Bazelisk would fail on."""
-    goos = "darwin" if platform == "darwin" else "linux"
+    goos = {"darwin": "darwin", "win32": "windows"}.get(platform, "linux")
     rc: dict[str, str] | None = None
     for name in (f"BAZELISK_HOME_{goos.upper()}", "BAZELISK_HOME"):
         value = os.environ.get(name)
@@ -68,7 +69,7 @@ def default_root(platform: str = sys.platform) -> Path:
             value = rc.get(name)
         if value:
             expanded = go_expand_env(go_expand_home(value, name))
-            if not os.path.isabs(expanded):
+            if not Path(expanded).is_absolute():
                 raise ValueError(f"{name} must be an absolute path, not {value!r}.")
             return Path(expanded)
     return user_cache_dir(platform) / "bazelisk"  # Bazelisk fails where Go does
@@ -86,12 +87,15 @@ def parse_rc() -> dict[str, str]:
 
 
 def go_expand_home(path: str, name: str) -> str:
-    """go-homedir `Expand`: only a leading `~` or `~/` counts, and the result is cleaned."""
+    """go-homedir `Expand`: only a leading `~` or `~/` counts, and the result is cleaned.
+
+    It takes `HOME` first on every platform. `Path.home()` never does on Windows.
+    """
     if not path.startswith("~"):
         return path
     if len(path) > 1 and path[1] not in "/\\":
         raise ValueError(f"{name} cannot expand a user-specific home directory: {path!r}.")
-    return os.path.normpath(str(Path.home()) + path[1:])
+    return os.path.normpath((os.environ.get("HOME") or str(Path.home())) + path[1:])
 
 
 _SPECIAL = "*#$@!?-0123456789"

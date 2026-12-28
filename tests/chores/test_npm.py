@@ -5,16 +5,26 @@ import os
 import shutil
 import stat
 import subprocess
-import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import run_chore, simulate_now, stamp
+from conftest import (
+    WINDOWS,
+    Answer,
+    home_env,
+    program,
+    run_chore,
+    simulate_now,
+    stamp,
+)
+from toolfixtures import naming_tool
 
 DAY = 86400
+# Where npm keeps its cache by default, below the home.
+DEFAULT_CACHE = Path("AppData/Local/npm-cache" if WINDOWS else ".npm")
 
 
 @pytest.fixture
@@ -56,22 +66,6 @@ def put(root, *parts):
     return path
 
 
-def fake_npm(tmp_path, output, code=0):
-    """A script that records its arguments in `npm-args`, one line each, and prints `output`."""
-    script = tmp_path / "bin" / "npm"
-    script.parent.mkdir(exist_ok=True)
-    script.write_text(
-        textwrap.dedent(f"""\
-        #!/bin/sh
-        printf '%s\\n' "$@" >> '{tmp_path}/npm-args'
-        echo '{output}'
-        exit {code}
-        """)
-    )
-    script.chmod(0o755)
-    return script
-
-
 def snapshot(root):
     """Every path below root with its mode, size and mtime, and the atime of each file.
 
@@ -105,13 +99,20 @@ def files_below(root):
 # Real npm -----
 
 
+def real_npm():
+    """The npm on PATH. On Windows it is `npm.cmd`, which a bare `npm` does not start."""
+    found = shutil.which("npm")
+    assert found, "The npm tests need the real npm on PATH."
+    return found
+
+
 def npm(home, cache, logs, *args, cwd, check=True, offline=True):
     """The real npm with a fake HOME, a private cache and private logs, and no network.
 
     `offline=False` allows the network. The test then passes `--registry` for its own server.
     """
     env = {
-        "HOME": str(home),
+        **home_env(home),
         "PATH": os.environ["PATH"],
         "npm_config_cache": str(cache),
         "npm_config_logs_dir": str(logs),
@@ -121,7 +122,7 @@ def npm(home, cache, logs, *args, cwd, check=True, offline=True):
         "npm_config_fund": "false",
     }
     return subprocess.run(
-        ["npm", *args],
+        [real_npm(), *args],
         env=env,
         cwd=cwd,
         check=check,
@@ -335,24 +336,49 @@ def test_content_gone_but_index_kept_registry_install_fails_once(home, tmp_path,
 
 
 def test_executable_override_used(home, tmp_path, now):
-    default = home / ".npm" / "_cacache"
+    default = home / DEFAULT_CACHE / "_cacache"
     decoy = put(default, "index-v5", "aa", "bb", "decoy")
     cache = tmp_path / "from-fake"
     stale = put(cache / "_cacache", "index-v5", "aa", "bb", "stale")
-    exe = fake_npm(tmp_path, cache)
-    result = nights(home, now, exe=exe)
+    fake = naming_tool(tmp_path / "bin" / "npm", "npm", cache)
+    # npm takes the names in any case, so a second spelling could win.
+    user = {"NPM_CONFIG_LOGS_DIR": "from-the-user", "NPM_CONFIG_UPDATE_NOTIFIER": "true"}
+    result = nights(home, now, exe=fake.path, env=user)
     assert result.returncode == 0, result.stderr
     assert not stale.exists() and decoy.exists()
-    args = (tmp_path / "npm-args").read_text().splitlines()
-    assert args[:3] == ["config", "get", "cache"], args
-    # The update notifier would write a stamp beside the cache and use the network.
-    assert "--no-update-notifier" in args, args
+    assert len(fake.calls) == 2
+    for call in fake.calls:
+        settings = [(name.lower(), value) for name, value in call.env.items()]
+        # The update notifier would write a stamp beside the cache and use the network.
+        assert [v for n, v in settings if n == "npm_config_update_notifier"] == ["false"]
+        [logs] = [value for name, value in settings if name == "npm_config_logs_dir"]
+        assert Path(logs).name.startswith("housekeeping-npm-")
+
+
+@pytest.mark.npm
+def test_an_ampersand_in_the_temp_directory_is_no_command(home, tmp_path, now):
+    """On Windows, npm is a batch file, and cmd.exe parses its command line."""
+    stale = put(home / DEFAULT_CACHE / "_cacache", "index-v5", "aa", "bb", "stale")
+    temp = tmp_path / "a&b"
+    temp.mkdir()
+    result = nights(home, now, env={"TEMP": str(temp), "TMP": str(temp), "TMPDIR": str(temp)})
+    assert result.returncode == 0, result.stderr
+    assert not stale.exists()
+
+
+# Writes the logs directory that it got to `record`, then runs the real npm.
+WRAPPER = """\
+import os, subprocess, sys
+from pathlib import Path
+Path({record!a}).write_text(os.environ["npm_config_logs_dir"], encoding="utf-8")
+sys.exit(subprocess.run([{npm!a}, *sys.argv[1:]]).returncode)
+"""
 
 
 @pytest.mark.npm
 def test_user_logs_untouched_and_npm_logs_private(home, tmp_path, now):
     """The wrapper runs the real npm, and notes the logs directory that it got."""
-    user_logs = home / ".npm" / "_logs"
+    user_logs = home / DEFAULT_CACHE / "_logs"
     user_logs.mkdir(parents=True)
     for index in range(10):  # npm deletes the oldest logs beyond 10
         (user_logs / f"2020-01-0{index}T00_00_00_000Z-debug-0.log").write_text("old")
@@ -360,30 +386,12 @@ def test_user_logs_untouched_and_npm_logs_private(home, tmp_path, now):
     record.mkdir()
     private = tmp_path / "tmpdir"
     private.mkdir()
-    wrapper = tmp_path / "bin" / "npm"
-    wrapper.parent.mkdir()
-    real = shutil.which("npm")
-    wrapper.write_text(
-        textwrap.dedent(f"""\
-        #!/bin/sh
-        printf '%s\\n' "$@" > '{record}/args'
-        "{real}" "$@"
-        status=$?
-        for arg in "$@"; do
-          case "$arg" in
-            --logs-dir=*) ls -A "${{arg#--logs-dir=}}" > '{record}/logs' ;;
-          esac
-        done
-        exit $status
-        """)
-    )
-    wrapper.chmod(0o755)
+    source = WRAPPER.format(record=str(record / "logs"), npm=real_npm())
+    wrapper = program(tmp_path / "bin" / "npm", source)
     before = without(home, snapshot(home), ".config", ".local")
     result = nights(home, now, exe=wrapper, env={"TMPDIR": str(private)})
     assert result.returncode == 0, result.stderr
-    args = (record / "args").read_text().splitlines()
-    (logs_arg,) = [a for a in args if a.startswith("--logs-dir=")]
-    logs_dir = Path(logs_arg.removeprefix("--logs-dir="))
+    logs_dir = Path((record / "logs").read_text(encoding="utf-8"))
     assert logs_dir.parent == private
     assert not logs_dir.exists()
     assert without(home, snapshot(home), ".config", ".local") == before
@@ -394,12 +402,12 @@ def test_user_logs_untouched_and_npm_logs_private(home, tmp_path, now):
 @pytest.mark.parametrize("where", ["home-default", "env-cache"])
 def test_root_default_from_npm(home, tmp_path, now, where):
     if where == "home-default":
-        cache, env = home / ".npm", None
+        cache, env = home / DEFAULT_CACHE, None
         other = tmp_path / "other"
     else:
         cache = tmp_path / "env-cache"
         env = {"npm_config_cache": str(cache)}
-        other = home / ".npm"
+        other = home / DEFAULT_CACHE
     stale = put(cache / "_cacache", "content-v2", "sha512", "aa", "bb", "rest")
     decoy = put(other / "_cacache", "content-v2", "sha512", "aa", "bb", "rest")
     result = nights(home, now, env=env)
@@ -415,9 +423,9 @@ def test_npm_dry_run_changes_nothing(home, tmp_path, tarball, now):
     runs in it. Only the dry run runs npm, with the default settings.
 
     The snapshot cannot always show a write by npm: the update-notifier stamp write races the
-    exit of npm. `test_executable_override_used` guards the flag that turns the notifier off.
+    exit of npm. `test_executable_override_used` guards the setting that turns the notifier off.
     """
-    cache = home / ".npm"
+    cache = home / DEFAULT_CACHE
     npm(home, cache, tmp_path / "seed-logs", "cache", "add", str(tarball), cwd=tmp_path)
     assert any(p.parts[0] == "content-v2" for p in files_below(cache / "_cacache"))
     before = without(home, snapshot(home), ".config", ".local")  # the runner owns both
@@ -517,7 +525,8 @@ def test_symlinked_npm_cache_or_cacache_from_npm_is_followed(home, tmp_path, now
         link = cache / "_cacache"
         cache.mkdir()
         link.symlink_to(real)
-    result = nights(home, now, exe=fake_npm(tmp_path, cache))
+    fake = naming_tool(tmp_path / "bin" / "npm", "npm", cache)
+    result = nights(home, now, exe=fake.path)
     assert result.returncode == 0, result.stderr
     assert not stale.exists()
     assert f"{link} resolves to {real}" in result.stderr
@@ -531,21 +540,24 @@ def test_missing_root_is_no_error(home, tmp_path, now):
 def test_root_key_runs_no_npm(home, tmp_path, now):
     cache = tmp_path / "_cacache"
     stale = put(cache, "index-v5", "aa", "bb", "rest")
-    exe = fake_npm(tmp_path, tmp_path / "unused", code=3)
-    result = nights(home, now, root=cache, exe=exe)
+    fake = naming_tool(tmp_path / "bin" / "npm", "npm", Answer(code=3))
+    result = nights(home, now, root=cache, exe=fake.path)
     assert result.returncode == 0, result.stderr
     assert not stale.exists()
-    assert not (tmp_path / "npm-args").exists()
+    assert fake.calls == []
 
 
 def test_missing_failing_and_odd_npm_are_errors(home, tmp_path, now):
-    cache = home / ".npm" / "_cacache"
+    cache = home / DEFAULT_CACHE / "_cacache"
     unit = put(cache, "index-v5", "aa", "bb", "rest")
-    bad = [
-        tmp_path / "nope",
-        fake_npm(tmp_path, "", code=3),
-        fake_npm(tmp_path, "", code=0),
-        fake_npm(tmp_path, "relative/path", code=0),
+    answers = {
+        "failing": Answer(code=3),
+        "silent": Answer("\n"),
+        "relative": Answer("relative/path\n"),
+    }
+    bad = [tmp_path / "nope"]
+    bad += [
+        naming_tool(tmp_path / name / "npm", "npm", answer).path for name, answer in answers.items()
     ]
     for exe in bad:
         for at in (now, now + 3 * DAY):

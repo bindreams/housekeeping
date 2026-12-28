@@ -12,20 +12,36 @@ import platformdirs
 from ruamel.yaml import YAML
 from ruamel.yaml.error import MarkedYAMLError, YAMLError
 
+from housekeeping.platform import escape_literals
+
 _APP = "housekeeping"
 _DEFAULT_COUNT = 5
 _DEFAULT_SIZE = 10 * 1024 * 1024
 
 
 class ConfigError(ValueError):
-    """The config file is not valid."""
+    """The config file or the home directory cannot be used."""
 
 
 def _xdg(variable: str, fallback: str) -> Path:
     base = os.environ.get(variable)
-    if not base or not os.path.isabs(base):  # the XDG spec: ignore a relative value
+    if not base or not Path(base).is_absolute():  # the XDG spec: ignore a relative value
         base = str(Path.home() / fallback)
     return Path(base) / _APP
+
+
+def absolute_from_env(name: str) -> Path | None:
+    """The path in the variable, or None when it is not set or empty.
+
+    A ValueError for a relative path: the tool takes it from its own working directory, which a
+    chore cannot know.
+    """
+    value = os.environ.get(name)
+    if not value:
+        return None
+    if not Path(value).is_absolute():
+        raise ValueError(f"{name} must be an absolute path, not {value!r}.")
+    return Path(value)
 
 
 def config_dir() -> Path:
@@ -42,7 +58,7 @@ def cache_dir() -> Path:
 
 def expand(value: str) -> str:
     """Expand ${VAR} and ${VAR:-default}, then a leading ~."""
-    return os.path.expanduser(expandvars.expandvars(value))
+    return os.path.expanduser(expandvars.expandvars(escape_literals(value)))
 
 
 def _expand_at(value: str, where: str) -> str:
@@ -69,7 +85,7 @@ def _expand_deep(value: Any, where: str) -> Any:
 
 def _absolute_path(value: Any, where: str) -> Path:
     path = _expand_at(value, where) if isinstance(value, str) else ""
-    if not path or not os.path.isabs(path):
+    if not Path(path).is_absolute():
         raise ConfigError(f"'{where}' must be an absolute path, not {value!r}.")
     return Path(path)
 
@@ -171,7 +187,19 @@ def _age(value: Any) -> float | None:
     return _positive("age", value, humanfriendly.parse_timespan, float)
 
 
+def _check_home() -> None:
+    """The caches, the state and the trash of a relative home would be below the working directory.
+
+    `expanduser` leaves the `~` when nothing names a home.
+    """
+    home = os.path.expanduser("~")
+    if not Path(home).is_absolute():
+        raise ConfigError(f"the home directory must be an absolute path, not {home!r}.")
+
+
 def load() -> Config:
+    """The config of a run. The runner and each chore call it before anything else."""
+    _check_home()
     data = _read(config_dir() / "config.yaml")
     log = _section(data, "log")
     rotate = _section(log, "rotate")

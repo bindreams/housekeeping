@@ -56,14 +56,18 @@ def cache_dir(exe: Path) -> Path:
     Every npm command writes a debug log and deletes the oldest ones beyond 10. The logs of
     this command go to a private directory, so the user's logs stay as they are. Every npm
     command also starts the update notifier, which writes a stamp file beside the cache and
-    uses the network, so the command turns it off.
+    uses the network, so it is turned off here.
+
+    npm gets both settings from its environment: on Windows it is a batch file, and cmd.exe would
+    parse a path on its command line, where a `&` ends the command.
     """
     with tempfile.TemporaryDirectory(prefix="housekeeping-npm-") as logs:
-        result = run_tool(
-            exe, "config", "get", "cache", f"--logs-dir={logs}", "--no-update-notifier"
-        )
+        settings = {"npm_config_logs_dir": logs, "npm_config_update_notifier": "false"}
+        # npm takes the names in any case.
+        env = {name: value for name, value in os.environ.items() if name.lower() not in settings}
+        result = run_tool(exe, "config", "get", "cache", env=env | settings)
     cache = result.stdout.strip()
-    if not cache or not os.path.isabs(cache):
+    if not Path(cache).is_absolute():
         raise ValueError(f"npm gave no absolute cache path: {cache!r}")
     return Path(cache)
 

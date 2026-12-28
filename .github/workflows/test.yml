@@ -21,13 +21,27 @@ jobs:
       matrix:
         include:
           - runner: macos-latest
-            markers: not linux
+            markers: not linux and not windows
+            workers: 0
           - runner: ubuntu-latest
-            markers: not macos
+            markers: not macos and not windows
+            workers: 0
+          - runner: windows-latest
+            markers: not macos and not linux and not posix
+            workers: 4
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 
     steps:
+      # Windows Server does not record reads by default. The idle rule would then keep every unit.
+      - name: Record access times
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          fsutil behavior set disablelastaccess 0
+          fsutil behavior query disablelastaccess
+
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
@@ -56,12 +70,16 @@ jobs:
           uvx ruff format --check
 
       # The runner user is not root. The Ubuntu run is the only run of the Linux-only code.
+      # `loadfile` keeps the tests of one file in one worker; the time limit assumes this. macOS runs
+      # with no workers, because lsof stops at the very deep paths of some tests, and then the in-use
+      # check of any other test fails.
       - name: Test
         shell: bash
         env:
           MARKERS: ${{ matrix.markers }}
+          WORKERS: ${{ matrix.workers }}
         run: |
           set -euxo pipefail
           HOUSEKEEPING_TEST_CARGO="$(rustup which cargo)"
           export HOUSEKEEPING_TEST_CARGO
-          uv run --locked pytest -m "$MARKERS"
+          uv run --locked --group parallel pytest -m "$MARKERS" -n "$WORKERS" --dist loadfile --durations=20

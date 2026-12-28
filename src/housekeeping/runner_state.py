@@ -1,9 +1,11 @@
 """The runner's own state file: <state_dir>/runner.json."""
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
+from housekeeping.platform import Note
 from housekeeping.state import VERSION, write_json
 
 
@@ -16,7 +18,7 @@ class RunnerState:
         self.path = path
         self.log_started: float | None = None  # when the current log began
         self.pins: list[str] = []  # the rev pins at the last successful prune
-        self.note: tuple[str, str] | None = None  # (level, message): why it loaded as empty
+        self.note: Note | None = None  # why it loaded as empty
 
     @classmethod
     def load(cls, path: Path) -> "RunnerState":
@@ -25,11 +27,13 @@ class RunnerState:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            state.note = ("info", f"runner state file {path} is missing, so it starts empty")
+            state.note = Note(
+                logging.INFO, f"runner state file {path} is missing, so it starts empty"
+            )
             return state
         except (OSError, ValueError, RecursionError) as error:
-            state.note = (
-                "warning",
+            state.note = Note(
+                logging.WARNING,
                 f"runner state file {path} cannot be read, so it starts empty: {error}",
             )
             return state
@@ -43,8 +47,8 @@ class RunnerState:
             and all(isinstance(pin, str) for pin in pins)
         )
         if not valid:
-            state.note = (
-                "warning",
+            state.note = Note(
+                logging.WARNING,
                 f"runner state file {path} has an invalid shape, so it starts empty",
             )
             return state

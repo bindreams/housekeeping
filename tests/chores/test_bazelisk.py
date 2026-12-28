@@ -1,8 +1,10 @@
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from conftest import unlistable
 from dirfixtures import (
     chore,
     dry_run_changes_nothing,
@@ -16,6 +18,7 @@ from dirfixtures import (
 pytest_plugins = ["dirplugin"]  # the fixtures home, now and held
 
 CHORE = "bazelisk"
+DRIVE = os.path.splitdrive(os.path.abspath("/"))[0]  # "" on POSIX. In a table, @ stands for it.
 
 
 def nights(home, now, *fresh, **kw):
@@ -102,8 +105,12 @@ def test_missing_root_is_no_error(home, root, now):
     assert "0 errors" in result.stderr
 
 
+@pytest.mark.posix
 def test_unsearchable_root_is_an_error(home, root, now):
-    """lstat of `downloads` fails with a permission error: the run reports it and exits 1."""
+    """lstat of `downloads` fails with a permission error: the run reports it and exits 1.
+
+    On Windows, a user passes through a directory without a right to it.
+    """
     (root / "downloads").mkdir(parents=True)
     root.chmod(0o600)  # no search permission
     try:
@@ -144,6 +151,23 @@ def test_default_root_on_linux(home, now, tmp_path):
     assert not xdg_old.exists()
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    local = home / "AppData" / "Local"
+    old = make_dir(local / "bazelisk" / "downloads" / "sha256" / "old")
+    nights(home, now)
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_default_root_on_windows_needs_local_app_data(monkeypatch, value):
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    with pytest.raises(ValueError, match="LocalAppData"):
+        load_chore(CHORE).default_root("win32")
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_default_root_unit(home, monkeypatch, platform):
     module = load_chore(CHORE)
@@ -153,8 +177,8 @@ def test_default_root_unit(home, monkeypatch, platform):
 
 def test_default_root_linux_follows_xdg_cache_home(home, monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert module.default_root("linux") == Path("/xdg/bazelisk")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
+    assert module.default_root("linux") == Path(os.path.abspath("/xdg/bazelisk"))
     assert module.default_root("darwin") == home / "Library" / "Caches" / "bazelisk"
     monkeypatch.setenv("XDG_CACHE_HOME", "")
     assert module.default_root("linux") == home / ".cache" / "bazelisk"
@@ -169,15 +193,38 @@ def test_default_root_rejects_a_relative_xdg_cache_home(monkeypatch):
 
 def test_bazelisk_home_variables(home, monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("BAZELISK_HOME", "/any")
-    monkeypatch.setenv("BAZELISK_HOME_DARWIN", "/mac")
-    monkeypatch.setenv("BAZELISK_HOME_LINUX", "/lin")
-    assert module.default_root("darwin") == Path("/mac")
-    assert module.default_root("linux") == Path("/lin")
+    monkeypatch.setenv("BAZELISK_HOME", os.path.abspath("/any"))
+    monkeypatch.setenv("BAZELISK_HOME_DARWIN", os.path.abspath("/mac"))
+    monkeypatch.setenv("BAZELISK_HOME_LINUX", os.path.abspath("/lin"))
+    assert module.default_root("darwin") == Path(os.path.abspath("/mac"))
+    assert module.default_root("linux") == Path(os.path.abspath("/lin"))
     monkeypatch.delenv("BAZELISK_HOME_LINUX")
-    assert module.default_root("linux") == Path("/any")
+    assert module.default_root("linux") == Path(os.path.abspath("/any"))
     monkeypatch.setenv("BAZELISK_HOME_LINUX", "")  # empty counts as not set
-    assert module.default_root("linux") == Path("/any")
+    assert module.default_root("linux") == Path(os.path.abspath("/any"))
+
+
+def test_bazelisk_home_variables_on_windows(home, monkeypatch):
+    module = load_chore(CHORE)
+    rc(home, f"BAZELISK_HOME_WINDOWS={DRIVE}/file-win\nBAZELISK_HOME_LINUX={DRIVE}/file-lin\n")
+    monkeypatch.setenv("BAZELISK_HOME", os.path.abspath("/any"))
+    monkeypatch.setenv("BAZELISK_HOME_LINUX", os.path.abspath("/lin"))
+    assert module.default_root("win32") == Path(os.path.abspath("/file-win"))
+    monkeypatch.setenv("BAZELISK_HOME_WINDOWS", os.path.abspath("/win"))
+    assert module.default_root("win32") == Path(os.path.abspath("/win"))
+    rc(home, "")
+    monkeypatch.setenv("BAZELISK_HOME_WINDOWS", "")  # empty counts as not set
+    assert module.default_root("win32") == Path(os.path.abspath("/any"))
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize(("value", "folder"), [("given", "given"), ("", "home"), (None, "home")])
+def test_a_tilde_on_windows_is_home_before_userprofile(home, monkeypatch, value, folder):
+    monkeypatch.delenv("HOME")
+    if value is not None:
+        monkeypatch.setenv("HOME", value and str(home.parent / value))
+    monkeypatch.setenv("BAZELISK_HOME", "~/x")
+    assert load_chore(CHORE).default_root() == home.parent / folder / "x"
 
 
 @pytest.mark.parametrize(
@@ -185,25 +232,29 @@ def test_bazelisk_home_variables(home, monkeypatch):
     [
         ("~/x", "{home}/x"),
         ("~", "{home}"),
-        ("/a/$KEY/b", "/a/val/b"),
-        ("/a/${KEY}x", "/a/valx"),
-        ("/a/$NOPE/b", "/a//b"),  # Go: an unset variable is empty
-        ("/a/$", "/a/$"),
-        ("/a/${}b", "/a/b"),
-        ("/a/${KEY", "/a/KEY"),  # Go eats the `${` and keeps the rest
-        ("$NOPE/x", "/x"),
-        ("/a/$1/b", "/a//b"),
-        ("/a/${KEY}/$KEY", "/a/val/val"),
+        ("@/a/$KEY/b", "@/a/val/b"),
+        ("@/a/${KEY}x", "@/a/valx"),
+        ("@/a/$NOPE/b", "@/a//b"),  # Go: an unset variable is empty
+        ("@/a/$", "@/a/$"),
+        ("@/a/${}b", "@/a/b"),
+        ("@/a/${KEY", "@/a/KEY"),  # Go eats the `${` and keeps the rest
+        pytest.param("$NOPE/x", "/x", marks=pytest.mark.posix),  # no drive
+        ("@/a/$1/b", "@/a//b"),
+        ("@/a/${KEY}/$KEY", "@/a/val/val"),
     ],
 )
 def test_bazelisk_home_is_expanded_like_bazelisk(home, monkeypatch, value, expected):
     module = load_chore(CHORE)
     monkeypatch.setenv("KEY", "val")
-    monkeypatch.setenv("BAZELISK_HOME", value)
-    assert module.default_root("linux") == Path(expected.format(home=home))
+    monkeypatch.setenv("BAZELISK_HOME", value.replace("@", DRIVE))
+    expected = expected.replace("@", DRIVE).format(home=home)
+    assert module.default_root("linux") == Path(expected)
 
 
-@pytest.mark.parametrize("value", ["relative", "~other/x", "$NOPE"])
+@pytest.mark.parametrize(
+    "value",
+    ["relative", "~other/x", "$NOPE", pytest.param("$NOPE/x", marks=pytest.mark.windows)],
+)
 def test_bazelisk_home_must_be_absolute_after_expansion(monkeypatch, value):
     module = load_chore(CHORE)
     monkeypatch.setenv("BAZELISK_HOME", value)
@@ -222,12 +273,13 @@ def test_relative_home_is_an_error(home, now):
 
 def rc(home, text):
     path = home / ".bazeliskrc"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 
 def platform_default(home):
-    return home / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "bazelisk"
+    caches = {"darwin": "Library/Caches", "win32": "AppData/Local"}
+    return home / caches.get(sys.platform, ".cache") / "bazelisk"
 
 
 def test_bazeliskrc_sets_the_home(home, root, now):
@@ -249,45 +301,49 @@ def test_environment_wins_over_bazeliskrc(home, root, now, tmp_path):
 def test_bazeliskrc_os_variable_wins_over_the_generic_environment(home, monkeypatch):
     """Bazelisk layers each variable: the file's OS variable beats the environment's generic one."""
     module = load_chore(CHORE)
-    rc(home, "BAZELISK_HOME_DARWIN=/file-mac\nBAZELISK_HOME_LINUX=/file-lin\n")
-    monkeypatch.setenv("BAZELISK_HOME", "/env")
-    assert module.default_root("darwin") == Path("/file-mac")
-    assert module.default_root("linux") == Path("/file-lin")
-    monkeypatch.setenv("BAZELISK_HOME_LINUX", "/env-lin")
-    assert module.default_root("linux") == Path("/env-lin")
-    assert module.default_root("darwin") == Path("/file-mac")
+    rc(
+        home,
+        f"BAZELISK_HOME_DARWIN={DRIVE}/file-mac\nBAZELISK_HOME_LINUX={DRIVE}/file-lin\n",
+    )
+    monkeypatch.setenv("BAZELISK_HOME", os.path.abspath("/env"))
+    assert module.default_root("darwin") == Path(os.path.abspath("/file-mac"))
+    assert module.default_root("linux") == Path(os.path.abspath("/file-lin"))
+    monkeypatch.setenv("BAZELISK_HOME_LINUX", os.path.abspath("/env-lin"))
+    assert module.default_root("linux") == Path(os.path.abspath("/env-lin"))
+    assert module.default_root("darwin") == Path(os.path.abspath("/file-mac"))
 
 
 def test_bazeliskrc_generic_variable_when_no_os_variable_is_set(home, monkeypatch):
     module = load_chore(CHORE)
-    rc(home, "BAZELISK_HOME=/file\n")
-    assert module.default_root("linux") == Path("/file")
-    monkeypatch.setenv("BAZELISK_HOME_LINUX", "/env-lin")
-    assert module.default_root("linux") == Path("/env-lin")
+    rc(home, f"BAZELISK_HOME={DRIVE}/file\n")
+    assert module.default_root("linux") == Path(os.path.abspath("/file"))
+    monkeypatch.setenv("BAZELISK_HOME_LINUX", os.path.abspath("/env-lin"))
+    assert module.default_root("linux") == Path(os.path.abspath("/env-lin"))
 
 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("BAZELISK_HOME=/a\n", "/a"),
-        ("  BAZELISK_HOME  =  /a b \t\n", "/a b"),
-        ("BAZELISK_HOME=/a\r\nOTHER=1\r\n", "/a"),
-        ("# BAZELISK_HOME=/no\nBAZELISK_HOME=/a\n", "/a"),
-        ("BAZELISK_HOME=/first\nBAZELISK_HOME=/last\n", "/last"),
-        ("junk line\nBAZELISK_HOME=/a=b\n", "/a=b"),
-        ("BAZELISK_HOME=/a\nBAZELISK_HOME=\n", None),  # an empty value counts as not set
-        (" # BAZELISK_HOME=/no\n", None),  # only a line that starts with # is a comment
+        ("BAZELISK_HOME=@/a\n", "@/a"),
+        ("  BAZELISK_HOME  =  @/a b \t\n", "@/a b"),
+        ("BAZELISK_HOME=@/a\r\nOTHER=1\r\n", "@/a"),
+        ("# BAZELISK_HOME=@/no\nBAZELISK_HOME=@/a\n", "@/a"),
+        ("BAZELISK_HOME=@/first\nBAZELISK_HOME=@/last\n", "@/last"),
+        ("junk line\nBAZELISK_HOME=@/a=b\n", "@/a=b"),
+        ("BAZELISK_HOME=@/a\nBAZELISK_HOME=\n", None),  # an empty value counts as not set
+        (" # BAZELISK_HOME=@/no\n", None),  # only a line that starts with # is a comment
         ("USE_BAZEL_VERSION=1\n", None),
         ("", None),
-        ("BAZELISK_HOME=/a\x1c\n", "/a\x1c"),  # Go TrimSpace keeps U+001C
-        ("BAZELISK_HOME=\u00a0/a\u2003\n", "/a"),
+        ("BAZELISK_HOME=@/a\x1c\n", "@/a\x1c"),  # Go TrimSpace keeps U+001C
+        ("BAZELISK_HOME=\u00a0@/a\u2003\n", "@/a"),
     ],
 )
 def test_bazeliskrc_is_parsed_like_bazelisk(home, text, expected):
     module = load_chore(CHORE)
-    rc(home, text)
+    rc(home, text.replace("@", DRIVE))
     fallback = home / ".cache" / "bazelisk"
-    assert module.default_root("linux") == (Path(expected) if expected else fallback)
+    expected = Path(expected.replace("@", DRIVE)) if expected else fallback
+    assert module.default_root("linux") == expected
 
 
 def test_bazeliskrc_value_is_expanded(home, monkeypatch):
@@ -317,15 +373,12 @@ def test_unusable_bazeliskrc_gives_one_warning_and_the_default(home, root, now, 
         path.write_text(f"BAZELISK_HOME={root}\n" + "#" * (1 << 20))
     elif kind == "unreadable":
         path.write_text(f"BAZELISK_HOME={root}\n")
-        path.chmod(0)
     else:
         path.mkdir()
     old = make_dir(root / "downloads" / "sha256" / "old")
     default = make_dir(platform_default(home) / "downloads" / "sha256" / "old")
-    try:
+    with unlistable(path) if kind == "unreadable" else nullcontext():
         result = nights(home, now)
-    finally:
-        path.chmod(0o600 if kind != "directory" else 0o700)
     assert old.exists() and not default.exists()
     lines = [line for line in result.stderr.splitlines() if str(path) in line]
     assert len(lines) == 1 and lines[0].startswith("WARNING")

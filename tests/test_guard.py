@@ -4,7 +4,9 @@ import stat
 from types import SimpleNamespace
 
 import pytest
+from conftest import unlistable
 
+from housekeeping import platform
 from housekeeping.errors import Errors
 from housekeeping.units import Guard, Unreadable, at_depth, warn_symlink
 
@@ -15,15 +17,15 @@ def make_ctx():
 
 
 def fail_lstat(monkeypatch, code, only=None):
-    """Make os.lstat fail with `code` for `only` (a path) or for every path."""
-    real = os.lstat
+    """Make platform.lstat fail with `code` for `only` (a path) or for every path."""
+    real = platform.lstat
 
-    def lstat(path, *args, **kwargs):
+    def lstat(path):
         if only is None or os.fspath(path) == os.fspath(only):
             raise OSError(code, os.strerror(code), os.fspath(path))
-        return real(path, *args, **kwargs)
+        return real(path)
 
-    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(platform, "lstat", lstat)
 
 
 def test_kind_of_a_directory_and_a_file(tmp_path):
@@ -294,12 +296,9 @@ def test_a_failure_reported_by_a_guard_and_by_at_depth_appears_once(
         fail_lstat(monkeypatch, errno.EIO, only=tmp_path / "shut")
         Guard(ctx).mode(tmp_path / "shut")
 
-    (tmp_path / "shut").chmod(0)
-    try:
+    with unlistable(tmp_path / "shut"):
         for step in (guard, walk) if guard_first else (walk, guard):
             step()
-    finally:
-        (tmp_path / "shut").chmod(0o755)
     assert len(errors) == 1
 
 

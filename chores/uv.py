@@ -13,32 +13,44 @@ The default honours the user's `UV_CACHE_DIR`, which the runner passes as `HOUSE
 The minimum supported uv is 0.12.23: from it, venv, pip install and run wait for a held cache `.lock`.
 """
 
-import errno
 import fnmatch
 import os
 import re
 import stat
+import sys
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Collection, Iterable
+from pathlib import Path, PureWindowsPath
 
-from housekeeping import TRACKED, UNTRACKED, log
-from housekeeping.errors import Errors
+import platformdirs  # a dependency of housekeeping
+
+from housekeeping import TRACKED, UNTRACKED, log, platform
 from housekeeping.evidence import Seen, last_used, look
+from housekeeping.file_objects import reap_file_objects
 from housekeeping.files import read_foreign
-from housekeeping.locks import try_lock
 from housekeeping.mode import dry_run
-from housekeeping.reap import Context, finish, reap
-from housekeeping.references import Archives, Doubt, unless_in_doubt
+from housekeeping.platform import try_lock
+from housekeeping.reap import Context, finish, reap, remove_empty, remove_if_empty
+from housekeeping.references import (
+    ARCHIVES,
+    ENVIRONMENTS,
+    FILES,
+    POINTER_BUCKETS,
+    Archives,
+    Doubt,
+    UvCache,
+    list_uv_cache,
+    unless_in_doubt,
+)
 from housekeeping.tools import ToolFailed, ToolNotFound, run_tool, tool
 from housekeeping.units import (
     Group,
     Guard,
     Unit,
-    Unreadable,
     at_depth,
     children,
+    key,
     members,
     resolve_root,
     warn_symlink,
@@ -48,9 +60,7 @@ MIN_UV = (0, 12, 23)
 _VERSION = re.compile(r"uv (\d+)\.(\d+)\.(\d+)(?: \(.*\))?")
 _FILES = {".lock", ".gitignore", "CACHEDIR.TAG"}
 _ENTRY_BUCKETS = ("builds-v*", "interpreter-v*", "python-v*", "binaries-v*", "osv-v*")
-_POINTER_BUCKETS = ("wheels-v*", "sdists-v*")  # their entries hold symlinks to archives
 _DEPTH_BUCKETS = ("simple-v*", "flat-index-v*")
-_REFERENCING = ("environments-v*", *_POINTER_BUCKETS)  # buckets that hold archive symlinks
 
 
 def main() -> None:
@@ -74,7 +84,7 @@ def main() -> None:
     root = resolve_root(root)
     if not ctx.check_roots(root):
         finish(ctx)
-    with try_lock(root / ".lock", "flock", create=not dry_run()) as free:
+    with try_lock(root / ".lock", create=not dry_run()) as free:
         if not free:
             log.info("kept: uv is in use")
             finish(ctx)
@@ -85,7 +95,7 @@ def main() -> None:
 def cache_dir(output: str) -> Path:
     """The path that `uv cache dir` printed. An empty or relative path would name the working directory."""
     text = output.strip()
-    if not os.path.isabs(text) or "\0" in text:
+    if not Path(text).is_absolute() or "\0" in text:
         raise ValueError(f"`uv cache dir` printed {text!r}, which is not an absolute path.")
     return Path(text)
 
@@ -123,10 +133,11 @@ def _load(path: Path) -> dict | None:
 def _sets_symlink(path: Path, *, user: bool = False) -> bool:
     """A file that exists but cannot be read or parsed counts as symlink mode (fail safe).
 
-    uv skips a user file that it has no permission to read, so the chore skips it too.
+    uv skips a user file that it has no permission to read, so the chore skips it too. Not on
+    Windows: `os.access` does not check the permissions there, so such a file counts as symlink mode.
     """
     if user and not os.access(path, os.R_OK):
-        return False  # uv skips a user file that it may not read; `read_foreign` would warn
+        return False  # `read_foreign` would warn
     try:
         data = _load(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -144,75 +155,98 @@ def _sets_symlink(path: Path, *, user: bool = False) -> bool:
     )
 
 
-def _system_sets_symlink() -> bool:
-    """uv reads the first regular `<XDG_CONFIG_DIRS entry>/uv/uv.toml`, else `/etc/uv/uv.toml`.
+def user_config(platform: str = sys.platform) -> Path:
+    """The user's `uv.toml`, as `user_config_dir` in uv's `crates/uv-dirs/src/lib.rs` finds it.
 
-    `os.path.isfile` tests an entry file as uv does: it follows a symlink, and a stat error means
-    no file. At `/etc/uv`, a file that is not regular gives no symlink mode in uv either.
-
-    A relative entry before that file counts as symlink mode: uv resolves it against its
-    working directory, which the chore cannot know. An empty entry is skipped, as uv skips it.
+    A ValueError is a relative place: uv resolves it against its working directory, which the
+    chore cannot know. uv ignores a relative `XDG_CONFIG_HOME`.
     """
+    if platform == "win32":
+        base = os.environ.get("APPDATA") or platformdirs.user_data_dir(roaming=True)
+        return _on_a_drive("APPDATA", base) / "uv" / "uv.toml"
+    home = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(home) if home and Path(home).is_absolute() else Path.home() / ".config"  # XDG spec
+    return base / "uv" / "uv.toml"
+
+
+def system_config(platform: str = sys.platform) -> Path | None:
+    """The system `uv.toml` that uv reads, or None: `system_config_file` in the same file of uv.
+
+    Windows: `%SYSTEMDRIVE%\\ProgramData\\uv\\uv.toml`, none without the variable. Otherwise the first
+    `<XDG_CONFIG_DIRS entry>/uv/uv.toml`, else `/etc/uv/uv.toml`.
+
+    `os.path.isfile` tests a file as uv does: it follows a symlink, and a stat error means no file.
+    At `/etc/uv`, a file that is not regular gives no symlink mode in uv either.
+
+    A ValueError is a relative place, as in `user_config`. An entry counts only when uv gets to it.
+    An empty entry is skipped, as uv skips it.
+    """
+    if platform == "win32":
+        if (drive := os.environ.get("SYSTEMDRIVE")) is None:
+            return None
+        base = _on_a_drive("SYSTEMDRIVE", f"{drive}\\")  # it holds `C:`, without a separator
+        path = base / "ProgramData" / "uv" / "uv.toml"
+        return path if os.path.isfile(path) else None
     for entry in (os.environ.get("XDG_CONFIG_DIRS") or DEFAULT_XDG_CONFIG_DIRS).split(":"):
         if not entry:
             continue
-        if not os.path.isabs(entry):
-            log.warning(
-                f"XDG_CONFIG_DIRS has the relative entry {entry!r}, so the chore assumes"
-                " the symlink link mode"
-            )
-            return True
+        if not Path(entry).is_absolute():
+            raise ValueError(f"XDG_CONFIG_DIRS has the relative entry {entry!r}")
         path = Path(entry) / "uv" / "uv.toml"
         if os.path.isfile(path):
-            return _sets_symlink(path)
+            return path
     path = SYSTEM_CONFIG_DIR / "uv" / "uv.toml"
-    return os.path.isfile(path) and _sets_symlink(path)
+    return path if os.path.isfile(path) else None
+
+
+def _on_a_drive(variable: str, value: str) -> Path:
+    if not PureWindowsPath(value).is_absolute():
+        raise ValueError(f"{variable} gives the relative path {value!r}")
+    return Path(value)
 
 
 def symlink_link_mode() -> bool:
     """True when venvs outside the cache can link into the archives.
 
     The chore reads the files in the order that uv reads them: `UV_CONFIG_FILE` alone, or the
-    user file and then the system file. A file that uv reads but the chore cannot read counts
-    as symlink mode. A project file and `--link-mode` are not seen.
+    user file and then the system file. A file that uv reads but the chore cannot read or find
+    counts as symlink mode. A project file and `--link-mode` are not seen.
     """
     if os.environ.get("UV_LINK_MODE") == "symlink":
         return True
-    if explicit := os.environ.get("UV_CONFIG_FILE"):
-        if os.path.isabs(explicit):
+    try:
+        if explicit := os.environ.get("UV_CONFIG_FILE"):
+            if not Path(explicit).is_absolute():
+                raise ValueError(f"UV_CONFIG_FILE is the relative path {explicit!r}")
             return _sets_symlink(Path(explicit))
-        log.warning(
-            f"UV_CONFIG_FILE is the relative path {explicit!r}, so the chore assumes"
-            " the symlink link mode"
-        )
+        if _sets_symlink(user_config(), user=True):
+            return True
+        system = system_config()
+    except ValueError as error:
+        log.warning(f"{error}, so the chore assumes the symlink link mode")
         return True
-    home = os.environ.get("XDG_CONFIG_HOME")
-    user = Path(home) if home and os.path.isabs(home) else Path.home() / ".config"  # XDG spec
-    return _sets_symlink(user / "uv" / "uv.toml", user=True) or _system_sets_symlink()
+    return system is not None and _sets_symlink(system)
 
 
 class Cache:
-    """The layout of one uv cache and the symlinks that point into its archives."""
+    """The layout of one uv cache and the pointers to its archives."""
 
     def __init__(self, ctx: Context, root: Path) -> None:
         self.ctx = ctx
         self.root = root
         self.links = Archives(root)
-        self.guard = Guard(ctx, raises=True)  # an unknown state is a doubt, not a missing path
         self.dirs: dict[str, list[Path]] = defaultdict(list)  # bucket pattern -> directories
+        self.listed = UvCache()
         self.tmp: list[Path] = []
-        self.doubts: list[str] = []
-        self._archives: list[Path] | None = None
+        self.build_locks: set[Path] = set()  # those that environment_units paired by name
 
     def scan_root(self) -> None:
-        patterns = ("environments-v*", "archive-v*", "git-v*", *_ENTRY_BUCKETS)
-        patterns += (*_POINTER_BUCKETS, *_DEPTH_BUCKETS)
-        failed = Errors()  # local: it keeps a failure that the run reported before
-        listed = children(self.root, errors=failed)
-        self.ctx.errors.extend(failed)
-        if failed:  # the walk cannot tell which entry it lost, and a lost bucket hides links
-            self.doubts.append(f"the listing of {self.root} failed: {failed[0]}")
-        for path in listed:
+        self.listed = list_uv_cache(self.root, errors=self.ctx.errors)
+        for link in self.listed.links:
+            warn_symlink(link)
+        guard = Guard(self.ctx)
+        patterns = (*POINTER_BUCKETS, ARCHIVES, FILES, "git-v*", *_ENTRY_BUCKETS, *_DEPTH_BUCKETS)
+        for path in children(self.root, errors=self.ctx.errors):
             name = path.name
             if name in _FILES:
                 continue
@@ -223,86 +257,58 @@ class Cache:
             if pattern is None:
                 log.info(f"unknown uv cache entry {name}")
                 continue
-            try:
-                mode = self.guard.mode(path)
-            except Unreadable:
-                if pattern in _REFERENCING:
-                    self.doubts.append(f"{path} cannot be read")
-                continue
+            mode = guard.mode(path)
             if mode is None:
                 continue
             if stat.S_ISDIR(mode):
                 self.dirs[pattern].append(path)
-            elif pattern in _REFERENCING:
-                self.doubts.append(f"{path} is not a directory")
-            elif stat.S_ISLNK(mode):
-                warn_symlink(path)
-            else:
+            elif not stat.S_ISLNK(mode):
                 log.info(f"unknown uv cache entry {name}")
-
-    def archives(self) -> list[Path]:
-        """The real directories in the `archive-v*` buckets. The buckets are listed once per run."""
-        if self._archives is None:
-            self._archives = [
-                archive
-                for bucket in self.dirs["archive-v*"]
-                for archive in children(bucket, dirs_only=True, errors=self.ctx.errors)
-            ]
-        return self._archives
-
-    def symlinks_in(self, top: Path) -> list[Path]:
-        """Every symlink below top. A directory error is raised, so no reference is missed."""
-
-        def fail(error: OSError) -> None:
-            raise error
-
-        found = []
-        for where, dirs, files in os.walk(top, followlinks=False, onerror=fail):
-            found += [Path(where, n) for n in (*dirs, *files) if os.path.islink(Path(where, n))]
-        return found
+            elif pattern not in POINTER_BUCKETS:  # there, the link is the doubt of `listed`
+                warn_symlink(path)
 
     def references(self) -> dict[Path, list[Path]] | None:
-        """Archive -> the symlinks that point to it. None if any doubt remains."""
-
-        def scan() -> dict[Path, list[Path]]:
-            if self.doubts:
-                raise Doubt(self.doubts[0])
-            refs = self.links.walk(
-                [bucket for pattern in _REFERENCING for bucket in self.dirs[pattern]]
-            )
-            self.links.check_names(refs, self.archives())
-            return refs
-
-        return unless_in_doubt(self.ctx, "uv", scan)
+        """Archive -> the pointers that name it. None if any doubt remains."""
+        return unless_in_doubt(self.ctx, "uv", lambda: self.links.in_uv_cache(self.listed))
 
     def environment_units(
         self, refs: dict[Path, list[Path]] | None, symlinks: bool
     ) -> tuple[list[Unit], list[Unit], set[Path]]:
-        """Return venvs and env groups, the link-only units, and the group directories."""
-        plain: list[Unit] = []
+        """Return venvs, env groups and lone build locks, the link units, and the group dirs."""
+        plain: list[Unit] = [*self.listed.environments]
         linked: list[Unit] = []
-        group_dirs: set[Path] = set()
-        for bucket in self.dirs["environments-v*"]:
-            for entry in children(bucket, dirs_only=True, errors=self.ctx.errors):
-                if os.path.lexists(entry / "pyvenv.cfg"):
-                    plain.append(entry)
+        for entry in self.listed.groups:
+            listed = children(entry, errors=self.ctx.errors)
+            names = {path.name for path in listed}
+            links = [path for path in listed if not path.name.endswith(".lock")]
+            # uv builds `<h>` under the lock `<h>.lock` and never removes it.
+            # A lock without its `<h>` is left from a failed build.
+            plain += [p for p in listed if p.name.endswith(".lock") and p.stem not in names]
+            # Not known: an archive may have a user that the walk cannot see.
+            known = refs is not None and not symlinks
+            for link in links:
+                lock = entry / f"{link.name}.lock"
+                beside = (lock,) if lock.name in names else ()
+                try:
+                    archive = self.links.archive_of(link)
+                except Doubt:  # a half-written file: it names no archive that could have a user
+                    self.build_locks.update(beside)
+                    plain.append(Group((link, *beside)))
                     continue
-                group_dirs.add(entry)
-                if symlinks or refs is None:
-                    continue  # an archive may have a user that the walk cannot see
-                for link in children(entry, errors=self.ctx.errors):
-                    try:
-                        archive = self.links.archive_of(link)
-                    except OSError as error:
+                except OSError as error:
+                    if known:
                         self.ctx.fail(f"{link}: {error}", link)
-                        continue
-                    if archive is None:
-                        continue
-                    if refs.get(archive) == [link]:
-                        plain.append(Group((link, archive)))
                     else:
-                        linked.append(link)
-        return plain, linked, group_dirs
+                        log.debug(f"{link}: {error}")
+                    continue
+                if archive is None or not known:
+                    continue
+                self.build_locks.update(beside)
+                if refs.get(archive) == [link]:
+                    plain.append(Group((link, archive, *beside)))
+                else:
+                    linked.append(Group((link, *beside)))
+        return plain, linked, set(self.listed.groups)
 
     def entries(self, pattern: str) -> list[Path]:
         return [
@@ -311,7 +317,7 @@ class Cache:
             for entry in children(bucket, errors=self.ctx.errors)
         ]
 
-    def deep(self, patterns: tuple[str, ...]) -> list[Path]:
+    def deep(self, patterns: Iterable[str]) -> list[Path]:
         return [
             unit
             for pattern in patterns
@@ -330,13 +336,23 @@ class Cache:
                 plain += children(bucket / part, errors=self.ctx.errors)
         for pattern in _ENTRY_BUCKETS:
             plain += self.entries(pattern)
-        return plain, linked + self.deep(_POINTER_BUCKETS), group_dirs
+        return (
+            plain,
+            linked + self.deep(p for p in POINTER_BUCKETS if p != ENVIRONMENTS),
+            group_dirs,
+        )
+
+    def shows_use(self, unit: Unit) -> list[Path]:
+        """The members of the unit whose times show a use of it."""
+        # Every member but a build lock: uv opens one only to build, so it shows no use.
+        return [path for path in members(unit) if path not in self.build_locks]
 
     def linked_evidence(self) -> Callable[[Unit], float | None]:
         """Evidence for a unit that points into archives: its own times and the archives' times.
 
-        A use of the unit shows as a read of its archive, not of the symlink. The archive is
-        looked at once per run, because a look re-arms the atime.
+        A use of the unit shows as a read of its archive, not of a symlink. The archive is looked
+        at once per run, because a look re-arms the atime. What names no archive adds nothing:
+        that it is a doubt is for `references` to say.
         """
         seen: dict[Path, Seen] = {}
 
@@ -345,15 +361,23 @@ class Cache:
                 seen[archive] = look(archive, now=self.ctx.now, reset=not dry_run())
             return seen[archive]
 
+        def named_by(path: Path) -> Collection[Path]:
+            if stat.S_ISDIR(platform.lstat(path).st_mode):
+                return self.links.walk([path], other=lambda _: None, files=True)
+            try:
+                archive = self.links.archive_of(path)
+            except Doubt:
+                return ()
+            return () if archive is None else (archive,)
+
         def evidence(unit: Unit) -> float | None:
-            (path,) = members(unit)
-            links = [path] if path.is_symlink() else self.symlinks_in(path)
-            archives = dict.fromkeys(a for link in links if (a := self.links.archive_of(link)))
-            looks = [look(path, now=self.ctx.now, reset=not dry_run())]
+            paths = self.shows_use(unit)
+            archives = dict.fromkeys(archive for path in paths for archive in named_by(path))
+            looks = [look(path, now=self.ctx.now, reset=not dry_run()) for path in paths]
             looks += [archive_look(archive) for archive in archives]
             found, tracked = last_used(looks, now=self.ctx.now)
             if not tracked:
-                log.info(f"kept {path}: atime is not tracked on this file system")
+                log.info(f"kept {key(unit)}: atime is not tracked on this file system")
                 return self.ctx.now
             return found
 
@@ -366,27 +390,24 @@ def clean(ctx: Context, root: Path) -> None:
     cache.scan_root()
     refs = cache.references()
     plain, linked, group_dirs = cache.idle_units(refs, symlinks)
-    done = reap(ctx, plain, idle=TRACKED)
+    done = reap(ctx, plain, idle=TRACKED, shows_use=cache.shows_use)
     done += reap(ctx, linked, idle=TRACKED, evidence=cache.linked_evidence())
+    emptied = {path.parent for unit in done for path in members(unit)} & group_dirs
     if not dry_run():
-        remove_empty(ctx, {members(unit)[0].parent for unit in done} & group_dirs)
+        remove_empty(ctx, emptied)
+    others = sorted(group_dirs - emptied)
+    empty = [path for path in others if not children(path, errors=ctx.errors)]
+    reap(ctx, empty, idle=TRACKED, delete=remove_if_empty, keep=leftover_inside)
     if symlinks:
         log.info("kept every archive: the uv link mode is symlink")
     elif refs is not None:
-        reap(ctx, [a for a in cache.archives() if a not in refs], age=UNTRACKED)
+        reap(ctx, [a for a in cache.listed.archives if a not in refs], age=UNTRACKED)
+    reap_file_objects(ctx, cache.listed.files)
 
 
-def remove_empty(ctx: Context, directories: set[Path]) -> None:
-    for directory in sorted(directories):
-        try:
-            directory.rmdir()
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):  # a kept unit is still inside
-                ctx.fail(f"{directory}: {error}", directory)
-            continue
-        log.info(f"deleted {directory} (empty)")
+def leftover_inside(directory: Path) -> str | None:
+    """Why a directory without units stays: `children` does not list a leftover of housekeeping."""
+    return "not empty" if os.listdir(directory) else None
 
 
 if __name__ == "__main__":

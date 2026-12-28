@@ -4,17 +4,16 @@ import errno
 import json
 import math
 import os
-import tempfile
+import secrets
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from housekeeping import log
+from housekeeping import log, platform
 from housekeeping.mode import dry_run
 from housekeeping.units import Unit, key
 
 VERSION = 1
-_DEFAULT_NAME_MAX = 255
 
 
 class State:
@@ -88,59 +87,47 @@ def _exists(name: str) -> bool:
     no path, and neither does one with a component over NAME_MAX. Any other lstat error (EACCES,
     EIO, ENAMETOOLONG for short components over PATH_MAX) says nothing about the path.
     """
-    if not os.path.isabs(name):
+    if not Path(name).is_absolute():
         return False
     try:
-        os.lstat(name)
+        platform.lstat(name)
     except (FileNotFoundError, NotADirectoryError, ValueError):
         return False
     except OSError as error:
-        if error.errno == errno.ENAMETOOLONG and _has_long_component(name):
+        if error.errno == errno.ENAMETOOLONG and platform.has_long_component(name):
             return False
     return True
 
 
-def _has_long_component(name: str) -> bool:
-    """True when a component is longer in bytes than the NAME_MAX of the nearest existing ancestor.
-
-    The caller has lstat's ENAMETOOLONG for the path. File systems that count characters, not
-    bytes, accept a long multibyte name, and lstat reports nothing for it.
-    """
-    limit = _name_max(os.path.dirname(name))
-    return any(len(os.fsencode(part)) > limit for part in name.split("/"))
-
-
-def _name_max(directory: str) -> int:
-    """NAME_MAX of the nearest existing ancestor of `directory`, or 255 when it cannot be read."""
-    while True:
-        try:
-            limit = os.pathconf(directory, "PC_NAME_MAX")
-        except OSError:
-            parent = os.path.dirname(directory)
-            if parent == directory:
-                return _DEFAULT_NAME_MAX
-            directory = parent
-        else:
-            return limit if limit > 0 else _DEFAULT_NAME_MAX
-
-
 def write_json(path: Path, data: dict[str, Any]) -> None:
     """Write the JSON file atomically. Create the parent directory."""
-    text = json.dumps(data, indent=1)
+    write_atomically(path, json.dumps(data, indent=1).encode())
+
+
+def write_atomically(path: Path, data: bytes) -> None:
+    """Write the file so that its name never leads to a part of the data, even after a power loss.
+
+    Create the parent directory. That the name itself is on the disk needs a sync of the parent.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    name = None
+    # Not the tempfile module: on Windows it tries 2**31 names in a directory that an ACL protects.
+    # Without the name of the file, which can have the longest length already.
+    name = path.with_name(f"{secrets.token_hex(8)}.tmp")
+    temp = open(name, "xb", opener=_for_this_user)  # noqa: SIM115
     try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp"
-        ) as temp:
-            name = temp.name
-            temp.write(text)
+        with temp:
+            temp.write(data)
+            temp.flush()
+            platform.sync_file(temp.fileno())
         os.replace(name, path)
     except BaseException:
-        if name is not None:
-            with suppress(FileNotFoundError):
-                os.unlink(name)
+        with suppress(FileNotFoundError):
+            os.unlink(name)
         raise
+
+
+def _for_this_user(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 def _as_time(value: Any) -> float | None:

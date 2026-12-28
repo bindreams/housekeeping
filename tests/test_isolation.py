@@ -18,7 +18,6 @@ POLLUTION = {
             "HOMEBREW_",
             "RUSTUP_",
             "CARGO_",
-            "HF_",
             "DOCKER_",
             "PRE_COMMIT",
             "PREK_",

@@ -6,6 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from housekeeping import platform
+
 KEY = "executable"
 
 
@@ -48,7 +50,7 @@ def run_tool(exe: Path, *args: str, **kw) -> subprocess.CompletedProcess[str]:
     env["PATH"] = os.pathsep.join([str(exe.parent), *filter(None, [env.get("PATH")])])
     command = [str(exe), *args]
     result = subprocess.run(
-        command,
+        platform.command_line(exe, args),
         check=False,
         capture_output=True,
         encoding="utf-8",

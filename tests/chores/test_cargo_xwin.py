@@ -107,12 +107,31 @@ def test_default_root_on_linux(home, now):
     assert not old.exists()
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    old = make_dir(home / "AppData" / "Local" / "cargo-xwin" / "xwin")
+    nights(home, now)
+    assert not old.exists()
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("value", [None, "", os.path.abspath("/other")])
+def test_default_root_on_windows_is_in_the_known_folder(tmp_path, monkeypatch, value):
+    """The dirs crate asks the system, and never reads `LOCALAPPDATA`."""
+    module = load_chore(CHORE)
+    monkeypatch.setenv("WIN_PD_OVERRIDE_LOCAL_APPDATA", str(tmp_path / "known"))
+    monkeypatch.delenv("LOCALAPPDATA")
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    assert module.default_root() == tmp_path / "known" / "cargo-xwin"
+
+
 def test_default_root_unit(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin") == home / "Library" / "Caches" / "cargo-xwin"
     assert module.default_root("linux") == home / ".cache" / "cargo-xwin"
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert module.default_root("linux") == Path("/xdg/cargo-xwin")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
+    assert module.default_root("linux") == Path(os.path.abspath("/xdg/cargo-xwin"))
     assert module.default_root("darwin") == home / "Library" / "Caches" / "cargo-xwin"
 
 
@@ -125,9 +144,9 @@ def test_dirs_crate_ignores_an_empty_or_relative_xdg_cache_home(home, monkeypatc
 
 def test_xwin_cache_dir_is_the_root(monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("XWIN_CACHE_DIR", "/given")
-    assert module.default_root("linux") == Path("/given")
-    assert module.default_root("darwin") == Path("/given")
+    monkeypatch.setenv("XWIN_CACHE_DIR", os.path.abspath("/given"))
+    assert module.default_root("linux") == Path(os.path.abspath("/given"))
+    assert module.default_root("darwin") == Path(os.path.abspath("/given"))
 
 
 @pytest.mark.parametrize("value", ["", "relative"])

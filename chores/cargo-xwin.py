@@ -18,11 +18,14 @@ Config key: `root`. Default: `$XWIN_CACHE_DIR`, else `<user cache>/cargo-xwin`. 
 `XWIN_CACHE_DIR` in `src/options.rs`), which parses the variable with clap 4.6 and takes an empty
 value as it is. `<user cache>` is `dirs::cache_dir()` of dirs 6.0.0 (dirs-dev/dirs-rs, commit
 00511bd): `~/Library/Caches` on macOS, and on Linux an absolute `$XDG_CACHE_HOME`, else `~/.cache`.
+On Windows it is the known folder LocalAppData, whatever the variable `LOCALAPPDATA` says.
 """
 
 import os
 import sys
 from pathlib import Path
+
+import platformdirs  # a dependency of housekeeping
 
 from housekeeping import TRACKED
 from housekeeping.reap import Context, finish, reap
@@ -53,13 +56,15 @@ def default_root(platform: str = sys.platform) -> Path:
     """The cache directory of cargo-xwin. A relative `XWIN_CACHE_DIR` is a ValueError."""
     given = os.environ.get("XWIN_CACHE_DIR")
     if given is not None:
-        if not os.path.isabs(given):
+        if not Path(given).is_absolute():
             raise ValueError(f"XWIN_CACHE_DIR must be an absolute path, not {given!r}.")
         return Path(given)
     if platform == "darwin":
         return Path.home() / "Library" / "Caches" / "cargo-xwin"
+    if platform == "win32":
+        return platformdirs.user_cache_path() / "cargo-xwin"
     xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
     return base / "cargo-xwin"
 
 

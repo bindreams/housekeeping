@@ -1,3 +1,4 @@
+import errno
 import os
 import runpy
 import textwrap
@@ -15,6 +16,8 @@ from dirfixtures import (
     state_units,
     two_nights,
 )
+
+from housekeeping.platform import move as real_move
 
 pytest_plugins = ["dirplugin"]  # the fixtures home, now and held
 
@@ -62,14 +65,38 @@ def test_diffoci_whole_group_unit(home, root, now):
     nights(home, now, root / "blobs" / "sha256" / "abc", env=env_of(root))
     # One fresh blob keeps every entry: the content store and the database go together.
     assert all((root / part).exists() for part in PARTS)
-    assert list(state_units(CHORE)) == [str(root / "blobs")]
+    assert list(state_units(CHORE)) == [str(root / "diffoci.db")]
 
 
 def test_diffoci_idle_group_goes_and_the_root_stays(home, root, now):
     store(root)
     nights(home, now, env=env_of(root))
     assert is_empty_dir(root)
-    assert list(state_units(CHORE)) == [str(root / "blobs")]
+    assert list(state_units(CHORE)) == [str(root / "diffoci.db")]
+
+
+@pytest.mark.parametrize("recreated", ["blobs", "ingest"])
+def test_the_database_never_stays_without_its_blobs(home, root, now, monkeypatch, recreated):
+    """The last entry cannot move, and diffoci made an earlier one again, so that stays away."""
+    store(root)
+    assert chore(CHORE, home, now, env=env_of(root)).returncode == 0
+
+    def move(src, dst):
+        if src == root / "labels":
+            make_file(root / recreated / "new")
+            raise PermissionError(errno.EACCES, "denied", str(src))
+        real_move(src, dst)
+
+    monkeypatch.setattr("housekeeping.platform.move", move)
+    monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
+    monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", str(root))
+    monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * 86400))
+    with pytest.raises(SystemExit) as stop:
+        load_chore(CHORE).main()
+    assert stop.value.code == 1
+    assert (root / recreated / "new").exists()
+    assert not (root / "blobs" / "sha256" / "abc").exists()
+    assert not (root / "diffoci.db").exists()
 
 
 def test_diffoci_idle_evidence_covers_each_entry(home, root, now):
@@ -103,7 +130,7 @@ def test_symlinked_root_is_followed_and_stays_a_link_to_an_empty_directory(
     assert root.is_symlink() and is_empty_dir(real)
     assert f"{root} resolves to {real}" in result.stderr
     assert "is a symlink, so" not in result.stderr
-    assert list(state_units(CHORE)) == [str(real / "blobs")]
+    assert list(state_units(CHORE)) == [str(real / "diffoci.db")]
 
 
 def test_a_fresh_entry_keeps_the_group_of_a_symlinked_root(home, root, now, tmp_path):
@@ -121,13 +148,17 @@ FAILING_STAT = textwrap.dedent(
     failing = os.environ["DIFFOCI_TEST_FAILING_ENTRY"]
 
 
+    def plain(path):
+        return str(path).removeprefix("\\\\\\\\?\\\\")
+
+
     class Entry:
         def __init__(self, entry):
             self.entry = entry
             self.name = entry.name
 
         def stat(self, *, follow_symlinks=True):
-            if self.entry.path == failing:
+            if plain(self.entry.path) == failing:
                 raise PermissionError(13, "Permission denied", failing)
             return self.entry.stat(follow_symlinks=follow_symlinks)
 
@@ -146,10 +177,20 @@ FAILING_STAT = textwrap.dedent(
             return self.scan.__exit__(*exc)
 
         def __iter__(self):
-            return (Entry(entry) for entry in self.scan)
+            return self
+
+        def __next__(self):
+            return Entry(next(self.scan))
 
 
-    os.scandir = lambda path=".": Scan(real(path))
+
+    def scandir(path="."):
+        if plain(path) == failing:
+            raise PermissionError(13, "Permission denied", failing)
+        return Scan(real(path))
+
+
+    os.scandir = scandir
     """
 )
 
@@ -169,7 +210,7 @@ def test_an_entry_that_cannot_be_read_keeps_the_whole_store(home, root, now, tmp
     assert chore(CHORE, home, now, env=env_of(root)).returncode == 0
     result = chore(CHORE, home, now + 3 * 86400, env=env)
     assert result.returncode == 1, result.stderr
-    assert str(root / part) in result.stderr
+    assert str(root / part) in result.stderr.replace("\\\\", "\\")  # an OSError quotes it
     assert result.stderr.count("keeps the whole store") == 1, result.stderr
     assert all((root / name).exists() for name in PARTS)
 
@@ -181,15 +222,11 @@ def test_an_entry_or_root_that_was_reported_earlier_still_keeps_the_whole_store(
     """The earlier report must not hide the failed read from the keep-whole decision."""
     store(root)
     failing = root if part is None else root / part
-    if part is None:
-        root.chmod(0o300)  # no read permission: the listing fails
-    else:
-        real = os.scandir
-        monkeypatch.setattr(os, "scandir", real)  # restores it after the test
-        monkeypatch.setenv("DIFFOCI_TEST_FAILING_ENTRY", str(failing))
-        inject = tmp_path / "inject.py"
-        inject.write_text(FAILING_STAT)
-        runpy.run_path(str(inject))  # replaces os.scandir
+    monkeypatch.setattr(os, "scandir", os.scandir)  # restores it after the test
+    monkeypatch.setenv("DIFFOCI_TEST_FAILING_ENTRY", str(failing))
+    inject = tmp_path / "inject.py"
+    inject.write_text(FAILING_STAT)
+    runpy.run_path(str(inject))  # replaces os.scandir
     monkeypatch.setattr("housekeeping.reap.used_paths", lambda: frozenset())  # no lsof
     monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", str(root))
     monkeypatch.setenv("HOUSEKEEPING_NOW", str(now + 3 * 86400))
@@ -210,11 +247,8 @@ def test_an_entry_or_root_that_was_reported_earlier_still_keeps_the_whole_store(
     monkeypatch.setattr(module, "Context", SimpleNamespace(start=start))
 
     monkeypatch.setattr(module, "children", children)
-    try:
-        with pytest.raises(SystemExit) as stop:
-            module.main()
-    finally:
-        root.chmod(0o755)
+    with pytest.raises(SystemExit) as stop:
+        module.main()
     err = capsys.readouterr().err
     assert stop.value.code == 1
     assert err.count("keeps the whole store") == 1, err
@@ -231,7 +265,7 @@ def test_missing_root_is_no_error(home, root, now):
 def test_diffoci_dry_run_changes_nothing(home, root, now):
     store(root)
     read_tree(root)
-    dry_run_changes_nothing(CHORE, home, now, [root / "blobs"], env=env_of(root))  # the group
+    dry_run_changes_nothing(CHORE, home, now, [root / "diffoci.db"], env=env_of(root))  # the group
 
 
 # The default root =====
@@ -251,18 +285,35 @@ def test_default_root_on_linux(home, now):
     assert is_empty_dir(old)
 
 
+@pytest.mark.windows
+def test_default_root_on_windows(home, now):
+    old = make_dir(home / "AppData" / "Local" / "diffoci")
+    nights(home, now)
+    assert is_empty_dir(old)
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_default_root_on_windows_needs_local_app_data(monkeypatch, value):
+    """diffoci would use /var/cache/diffoci, on the drive of its working directory."""
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    with pytest.raises(ValueError, match="LocalAppData"):
+        load_chore(CHORE).default_root("win32")
+
+
 def test_default_root_of_a_user(home, monkeypatch):
     module = load_chore(CHORE)
     assert module.default_root("darwin", 501) == home / "Library" / "Caches" / "diffoci"
     assert module.default_root("linux", 1000) == home / ".cache" / "diffoci"
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert module.default_root("linux", 1000) == Path("/xdg/diffoci")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
+    assert module.default_root("linux", 1000) == Path(os.path.abspath("/xdg/diffoci"))
     assert module.default_root("darwin", 501) == home / "Library" / "Caches" / "diffoci"
 
 
 def test_default_root_of_root_is_var_cache(monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
+    monkeypatch.setenv("XDG_CACHE_HOME", os.path.abspath("/xdg"))
     for platform in ("darwin", "linux"):
         assert module.default_root(platform, 0) == Path("/var/cache/diffoci")
 
@@ -277,9 +328,9 @@ def test_a_relative_xdg_cache_home_gives_var_cache(monkeypatch):
 
 def test_diffoci_local_cache_wins(monkeypatch):
     module = load_chore(CHORE)
-    monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", "/given")
-    assert module.default_root("linux", 0) == Path("/given")
-    assert module.default_root("darwin", 501) == Path("/given")
+    monkeypatch.setenv("DIFFOCI_LOCAL_CACHE", os.path.abspath("/given"))
+    assert module.default_root("linux", 0) == Path(os.path.abspath("/given"))
+    assert module.default_root("darwin", 501) == Path(os.path.abspath("/given"))
 
 
 @pytest.mark.parametrize("value", ["", "relative"])

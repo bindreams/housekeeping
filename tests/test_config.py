@@ -7,6 +7,7 @@ from housekeeping import config
 from housekeeping.config import Config, ConfigError, expand
 
 MIB = 1024 * 1024
+RELATIVE = ["relative", ".", pytest.param("/no-drive", marks=pytest.mark.windows)]
 
 
 @pytest.fixture
@@ -17,7 +18,7 @@ def home(isolated_env):
 def write_config(home: Path, text: str) -> None:
     path = home / ".config" / "housekeeping" / "config.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
 
 def test_defaults_without_file(home):
@@ -54,8 +55,46 @@ def test_shell_style_expansion(home, monkeypatch):
     monkeypatch.delenv("A")
     assert expand("${A:-x}") == "x"
     monkeypatch.setenv("A", "~/q")
-    assert expand("${A}") == str(home / "q")
-    assert expand("~/z") == str(home / "z")
+    assert expand("${A}") == f"{home}/q"
+    assert expand("~/z") == f"{home}/z"
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (r"\\server\share\x", r"\\server\share\x"),
+        (r"\\localhost\C$\x", r"\\localhost\C$\x"),
+        (r"C:\a\${VAR}\b", r"C:\a\D:\v\\w\b"),
+        (r"C:\a\${UNSET_VAR:-\\s\t}\b", r"C:\a\\\s\t\b"),
+        (r"${UNSET_VAR:-${UNSET_VAR:-\\s\C$\}}", "\\\\s\\C$\\"),
+        (r"C:\$Recycle.Bin\$${VAR}", r"C:\$Recycle.Bin\$D:\v\\w"),
+        ("C:\\cache\\", "C:\\cache\\"),
+        ("${VAR}$", r"D:\v\\w$"),
+    ],
+)
+def test_a_backslash_is_a_separator_on_windows(monkeypatch, value, expected):
+    monkeypatch.setenv("VAR", r"D:\v\\w")
+    assert expand(value) == expected
+
+
+@pytest.mark.windows
+def test_a_home_with_a_backslash_is_expanded(home):
+    assert expand(r"~\x") == f"{home}\\x"
+
+
+@pytest.mark.windows
+@pytest.mark.parametrize("quote", ["", "'"])
+def test_a_share_can_be_written_in_the_file(home, quote):
+    path = r"\\localhost\C$\trash"
+    write_config(home, f"trash-dirs:\n  - {quote}{path}{quote}\n")
+    assert config.load().trash_dirs == (Path(path),)
+
+
+@pytest.mark.posix
+def test_a_backslash_escapes_on_posix(monkeypatch):
+    monkeypatch.setenv("VAR", "v")
+    assert expand(r"/a\${VAR}/\\b/$VAR") == r"/a${VAR}/\b/v"
 
 
 def test_chore_section_expanded_deeply(home):
@@ -64,8 +103,8 @@ def test_chore_section_expanded_deeply(home):
         "chores:\n  tool:\n    dir: ~/x\n    list: [~/y, {k: '${HOME}/z'}]\n    n: 3\n",
     )
     assert config.load().chore("tool") == {
-        "dir": str(home / "x"),
-        "list": [str(home / "y"), {"k": str(home / "z")}],
+        "dir": f"{home}/x",
+        "list": [f"{home}/y", {"k": f"{home}/z"}],
         "n": 3,
     }
 
@@ -134,10 +173,35 @@ def test_log_path_expanded(home):
 def test_cache_dir_per_platform(home, monkeypatch):
     if sys.platform == "darwin":
         assert config.cache_dir() == home / "Library" / "Caches"
+    elif sys.platform == "win32":
+        assert config.cache_dir() == home / "AppData" / "Local"
     else:
         assert config.cache_dir() == home / ".cache"
         monkeypatch.setenv("XDG_CACHE_HOME", str(home / "xc"))
         assert config.cache_dir() == home / "xc"
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_variable_that_is_not_set_or_empty_names_no_path(monkeypatch, value):
+    monkeypatch.delenv("SOME_DIR", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SOME_DIR", value)
+    assert config.absolute_from_env("SOME_DIR") is None
+
+
+def test_a_variable_with_an_absolute_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOME_DIR", str(tmp_path))
+    assert config.absolute_from_env("SOME_DIR") == tmp_path
+
+
+@pytest.mark.parametrize(
+    "value", ["relative", ".", "~/x", pytest.param("/no-drive", marks=pytest.mark.windows)]
+)
+def test_a_variable_with_a_relative_path_is_an_error_that_names_it(monkeypatch, value):
+    monkeypatch.setenv("SOME_DIR", value)
+    with pytest.raises(ValueError) as raised:
+        config.absolute_from_env("SOME_DIR")
+    assert str(raised.value) == f"SOME_DIR must be an absolute path, not {value!r}."
 
 
 @pytest.mark.parametrize(
@@ -257,6 +321,7 @@ def test_directory_as_file_is_a_config_error(home):
         config.load()
 
 
+@pytest.mark.posix
 def test_unreadable_file_is_a_config_error(home):
     write_config(home, "log: {}\n")
     path = home / ".config" / "housekeeping" / "config.yaml"
@@ -292,3 +357,34 @@ def test_relative_xdg_dirs_are_ignored(home, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", "rel/state")
     assert config.config_dir() == home / ".config" / "housekeeping"
     assert config.state_dir() == home / ".local/state" / "housekeeping"
+
+
+@pytest.mark.parametrize("value", RELATIVE)
+def test_a_home_that_is_not_absolute_is_an_error(tmp_path, monkeypatch, value):
+    """Also when nothing of housekeeping is in it: a chore looks for the caches there."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "c"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "s"))
+    monkeypatch.setenv("USERPROFILE" if sys.platform == "win32" else "HOME", value)
+    with pytest.raises(ConfigError, match="home directory"):
+        config.load()
+
+
+@pytest.mark.windows  # POSIX asks the password database, which names a home here
+def test_an_unknown_home_is_an_error(monkeypatch):
+    for name in ("USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ConfigError, match="home directory"):
+        config.load()
+
+
+@pytest.mark.windows
+def test_a_path_without_a_drive_is_not_absolute(home, monkeypatch):
+    """`os.path.isabs` allows it on Python 3.12, and Windows takes it from the current drive."""
+    monkeypatch.setenv("XDG_STATE_HOME", "/no-drive")
+    assert config.state_dir() == home / ".local/state" / "housekeeping"
+    write_config(home, "trash-dirs:\n  - /no-drive\n")
+    with pytest.raises(ConfigError, match="trash-dirs"):
+        config.load()
+    write_config(home, "log:\n  path: /no-drive\n")
+    with pytest.raises(ConfigError, match=r"log\.path"):
+        config.load()

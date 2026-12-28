@@ -1,11 +1,10 @@
-"""Helpers for the directory-only chore tests: huggingface, bazelisk, diffoci, cargo-xwin and
-vscode-cpptools."""
+"""Helpers for the directory-only chore tests: bazelisk, diffoci, cargo-xwin and vscode-cpptools."""
 
 import importlib.util
 import json
 import os
 
-from conftest import CHORES, run_chore, simulate_now, stamp
+from conftest import CHORES, run_chore, set_times, simulate_now, stamp
 
 from housekeeping import config
 from housekeeping.state import VERSION
@@ -76,9 +75,7 @@ def read_tree(path):
     for top, _, files in path.walk():
         for name in files:
             info = os.lstat(top / name)
-            os.utime(
-                top / name, ns=(info.st_mtime_ns + 10**9, info.st_mtime_ns), follow_symlinks=False
-            )
+            set_times(top / name, ns=(info.st_mtime_ns + 10**9, info.st_mtime_ns))
 
 
 def snapshot(home):

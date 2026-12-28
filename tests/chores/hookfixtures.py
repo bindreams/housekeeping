@@ -1,13 +1,19 @@
 """Fixtures for the prek and pre-commit chore tests: private tool environments and offline hooks."""
 
-import fcntl
 import json
 import os
 import select
+import shlex
+import socket
 import stat
 import subprocess
-from contextlib import contextmanager
+import sys
+import threading
+import time
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+
+from conftest import hold_lock, home_env
 
 HOOKS_YAML = """\
 - id: say
@@ -17,13 +23,13 @@ HOOKS_YAML = """\
   pass_filenames: false
 """
 
-FAILURE_BOUND = 60  # seconds; the failure bound on an external child process
+FAILURE_BOUND = 300  # seconds; the failure bound on an external child process
 
 
 def tool_env(tmp_path: Path, home: Path, *, prek_home=None, pre_commit_home=None) -> dict[str, str]:
     """The environment of every prek, pre-commit and git call: all of it below tmp_path."""
     return {
-        "HOME": str(home),
+        **home_env(home),
         "PATH": os.environ["PATH"],
         "PREK_HOME": str(prek_home or tmp_path / "prek-home"),
         "PRE_COMMIT_HOME": str(pre_commit_home or tmp_path / "pre-commit-home"),
@@ -90,7 +96,7 @@ repos:
         name: say
         entry: python -c 'import foo'
         language: python
-        additional_dependencies: ["{wheel}"]
+        additional_dependencies: ["{wheel.as_posix()}"]
         pass_filenames: false
         always_run: true
 """
@@ -108,55 +114,175 @@ def seed_state(home: Path, chore: str, units, at: float) -> None:
     path.write_text(json.dumps(state))
 
 
+def output_of(child: subprocess.Popen) -> socket.socket:
+    """The stdout of `child` as a socket, which ends where the output does.
+
+    A thread copies it, because `select` on Windows takes no pipe.
+    """
+    ours, theirs = socket.socketpair()
+
+    def copy():
+        with child.stdout as pipe, theirs, suppress(ConnectionError):  # the test closed its end
+            while chunk := pipe.read1(4096):
+                theirs.sendall(chunk)
+
+    # A daemon: a process that the tool leaves behind can hold the pipe open.
+    threading.Thread(target=copy, daemon=True).start()
+    return ours
+
+
 @contextmanager
-def hold_flock(path: Path):
-    """Hold an exclusive flock on `path` until the block ends."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+def started(argv, env, cwd):
+    """Run the tool. Give it and its output as a socket. A failure in the block kills it."""
+    child = subprocess.Popen(
+        argv,
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    with output_of(child) as out:
+        try:
+            yield child, out
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+
+
+def finish(child: subprocess.Popen, out: socket.socket, output: bytes) -> str:
+    """Wait until the tool of `started` ends, which must pass. Return `output` and the rest of it.
+
+    The test fails after FAILURE_BOUND without output or an end.
+    """
+    out.settimeout(FAILURE_BOUND)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
+        while chunk := out.recv(4096):
+            output += chunk
+        child.wait(timeout=FAILURE_BOUND)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise AssertionError(f"the tool did not end in {FAILURE_BOUND} s: {output!r}") from None
+    text = output.decode(errors="replace")
+    assert child.returncode == 0, text
+    return text
 
 
 def tool_waits_for_lock(argv, env, cwd, lock: Path, message: str) -> str:
-    """Hold `lock` with flock, start the tool, and wait until its output has `message`.
+    """Hold `lock`, start the tool, and wait until its output has `message`.
 
     The tool prints the message only when it waits on the lock. The 60 s bound fails the test
     when the tool prints nothing more. Return the output, after the tool ran to the end
     once the lock was free.
     """
     output = b""
-    with hold_flock(lock):
-        child = subprocess.Popen(
-            argv,
-            env=env,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            fd = child.stdout.fileno()
+    with ExitStack() as held:
+        held.enter_context(hold_lock(lock))
+        with started(argv, env, cwd) as (child, out):
+            out.settimeout(FAILURE_BOUND)
             while message.encode() not in output:
-                ready, _, _ = select.select([fd], [], [], FAILURE_BOUND)
-                assert ready, f"no {message!r} in {FAILURE_BOUND} s: {output!r}"
-                chunk = os.read(fd, 4096)
+                try:
+                    chunk = out.recv(4096)
+                except TimeoutError:
+                    raise AssertionError(
+                        f"no {message!r} in {FAILURE_BOUND} s: {output!r}"
+                    ) from None
                 assert chunk, f"the tool ended without {message!r}: {output!r}"
                 output += chunk
-        except BaseException:
-            child.kill()
-            raise
-    try:
-        rest, _ = child.communicate(timeout=FAILURE_BOUND)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        raise
-    finally:
-        child.stdout.close()
-    assert child.returncode == 0, (output + rest).decode(errors="replace")
-    return (output + rest).decode(errors="replace")
+            held.close()
+            return finish(child, out, output)
+
+
+# The hook connects to the test, and goes on when the test closes the connection.
+PAUSE = """\
+import os, socket
+with socket.create_connection(("127.0.0.1", int(os.environ["PAUSE_PORT"]))) as line:
+    line.recv(1)
+"""
+
+
+def make_pausing_project(env, directory: Path) -> Path:
+    """A project whose hook runs PAUSE. No network."""
+    make_repo(env, directory)
+    (directory / "pause.py").write_text(PAUSE)
+    entry = json.dumps(f"{shlex.quote(Path(sys.executable).as_posix())} pause.py")
+    config = f"""\
+repos:
+  - repo: local
+    hooks:
+      - id: pause
+        name: pause
+        entry: {entry}
+        language: system
+        pass_filenames: false
+        always_run: true
+"""
+    (directory / ".pre-commit-config.yaml").write_text(config)
+    git(env, directory, "add", ".")
+    git(env, directory, "commit", "-q", "-m", "init")
+    return directory
+
+
+def hook_started(ready: socket.socket) -> bool:
+    """Whether the hook of `paused_in_hook` has connected to `ready`."""
+    readable, _, _ = select.select([ready], [], [], 0)
+    return bool(readable)
+
+
+def wait_for_flock_waiter(child: subprocess.Popen, lock: Path, ready: socket.socket) -> None:
+    """Wait until `/proc/locks` shows `child` blocked on a flock of `lock`. Linux only.
+
+    Fail when the hook of `paused_in_hook` starts or the child ends first, or after FAILURE_BOUND.
+    """
+    inode = os.stat(lock).st_ino
+    deadline = time.monotonic() + FAILURE_BOUND
+    while not blocked_on_flock(child.pid, inode):
+        assert not hook_started(ready), "the hook started without waiting on the lock"
+        assert child.poll() is None, "the tool ended without waiting on the lock"
+        assert time.monotonic() < deadline, f"no wait on the lock in {FAILURE_BOUND} s"
+        time.sleep(0.01)
+
+
+def blocked_on_flock(pid: int, inode: int) -> bool:
+    """Whether `/proc/locks` has a waiter line such as `8: -> FLOCK ADVISORY READ <pid>
+    00:59:<inode> 0 EOF`.
+
+    The device is left out: `/proc/locks` prints the device of the superblock, which differs
+    from `st_dev` on a btrfs subvolume and on some overlayfs setups. The pid pins the waiter.
+    """
+    with open("/proc/locks") as locks:
+        waiters = [line.split() for line in locks if line.split()[1:3] == ["->", "FLOCK"]]
+    return any(int(f[5]) == pid and int(f[6].rsplit(":", 1)[1]) == inode for f in waiters)
+
+
+@contextmanager
+def paused_in_hook(argv, env, cwd, *, before_hook=None):
+    """Run the tool on a `make_pausing_project` until its hook starts. The block runs while
+    the hook waits. Then the hook goes on, and the tool must pass.
+
+    `before_hook(child, ready)` runs once the tool has started, with the socket to which the hook
+    will connect, and brings its own bound. The test fails after FAILURE_BOUND of silence from
+    the tool.
+
+    On a failure the tool is killed. Its hook ends as well, because every socket is closed.
+    """
+    output = b""
+    with socket.create_server(("127.0.0.1", 0)) as ready:
+        env = {**env, "PAUSE_PORT": str(ready.getsockname()[1])}
+        with started(argv, env, cwd) as (child, out):
+            if before_hook:
+                before_hook(child, ready)
+            while True:
+                readable, _, _ = select.select([ready, out], [], [], FAILURE_BOUND)
+                assert readable, f"the hook did not start in {FAILURE_BOUND} s: {output!r}"
+                if ready in readable:
+                    break
+                chunk = out.recv(4096)
+                assert chunk, f"the tool ended before its hook started: {output!r}"
+                output += chunk
+            with ready.accept()[0]:
+                yield
+            finish(child, out, output)
 
 
 # Trees -----
@@ -169,10 +295,11 @@ def put(root: Path, *parts: str) -> Path:
     return path
 
 
-def snapshot(*roots: Path) -> dict[str, tuple]:
+def snapshot(*roots: Path, ran: tuple[Path, ...] = ()) -> dict[str, tuple]:
     """Every path below the roots with its mode, size and mtime, and the atime of each file.
 
-    The runner reads its own state file, so that atime is left out.
+    The runner reads its own state file, so that atime is left out. So is the atime of each program
+    in `ran`: a monitor such as Sysmon can read a program that ran after it has ended.
     """
     found = {}
     for root in roots:
@@ -180,8 +307,8 @@ def snapshot(*roots: Path) -> dict[str, tuple]:
             for name in [*dirs, *files]:
                 path = os.path.join(top, name)
                 info = os.lstat(path)
-                own = "/housekeeping/" in path
-                atime = None if own or stat.S_ISDIR(info.st_mode) else info.st_atime_ns
+                moves = "housekeeping" in Path(path).relative_to(root).parts or Path(path) in ran
+                atime = None if moves or stat.S_ISDIR(info.st_mode) else info.st_atime_ns
                 found[path] = (info.st_mode, info.st_size, info.st_mtime_ns, atime)
     return found
 

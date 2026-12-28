@@ -23,6 +23,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = ["pytest"]
+parallel = ["pytest-xdist"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -36,6 +37,9 @@ markers = [
     "rustup: needs the real rustup",
     "macos: needs macOS",
     "linux: needs Linux",
+    "windows: needs Windows",
+    "posix: needs what only POSIX has (mode bits, flock, /proc, process groups, shell scripts)",
+    "network: needs network access (PyPI)",
 ]
 
 [tool.ruff]
