@@ -655,9 +655,12 @@ def test_rustup_default_real(home, tmp_path, root, now):
         text=True, timeout=60,  # failure bound: a hung rustup fails the test
     )  # fmt: skip
     assert built_in.returncode == 0 or NO_DEFAULT in built_in.stderr, built_in.stderr
+    kept = built_in.stdout.split()[:1]  # `stable-<host> (default)`, or nothing
+    for name in kept:
+        toolchain(root, name)
     without_one = nights(home, now, exe, env=env)
     assert without_one.returncode == 0, without_one.stderr
-    assert names(root) == ([DEFAULT] if built_in.returncode == 0 else [])  # the others are idle
+    assert names(root) == kept  # the others are idle
 
     toolchain(root, DEFAULT)
     toolchain(root, OLD)
