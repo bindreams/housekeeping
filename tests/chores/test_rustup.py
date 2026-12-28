@@ -649,9 +649,15 @@ def test_rustup_default_real(home, tmp_path, root, now):
     toolchain(root, DEFAULT)
     toolchain(root, OLD)
 
+    # Homebrew's rustup has the default `stable` built in. Any other rustup has none here.
+    built_in = subprocess.run(
+        [exe, "default"], env=env, check=False, capture_output=True,
+        text=True, timeout=60,  # failure bound: a hung rustup fails the test
+    )  # fmt: skip
+    assert built_in.returncode == 0 or NO_DEFAULT in built_in.stderr, built_in.stderr
     without_one = nights(home, now, exe, env=env)
     assert without_one.returncode == 0, without_one.stderr
-    assert names(root) == []  # no default: both are idle
+    assert names(root) == ([DEFAULT] if built_in.returncode == 0 else [])  # the others are idle
 
     toolchain(root, DEFAULT)
     toolchain(root, OLD)

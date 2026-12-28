@@ -139,7 +139,8 @@ def test_mapped_file_exe_and_ancestors(tmp_path, held):
     paths = used_paths()
     assert in_use(unit, paths)
     assert in_use(unit / "blob", paths)
-    exe = os.path.realpath(sys.executable)
+    # A framework Python on macOS runs another file than sys.executable names.
+    exe = os.path.realpath(psutil.Process().exe())
     assert exe in paths
     assert os.path.dirname(exe) in paths
     assert Path(exe).anchor in paths
