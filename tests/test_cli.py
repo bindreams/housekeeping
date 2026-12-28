@@ -458,7 +458,7 @@ signal.signal(signal.SIGBREAK, signal.SIG_DFL)
 """
 _WINDOWS_RUN = "sys.exit(cli.main(['run']))\n"
 _SEND = """
-import ctypes, sys
+import ctypes, os, sys
 kernel32, user32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
 kernel32.GetConsoleWindow.restype = ctypes.c_void_p
 user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
@@ -467,10 +467,12 @@ assert kernel32.AttachConsole(int(sys.argv[1]))
 ignore = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(lambda event: 1)
 kernel32.SetConsoleCtrlHandler(ignore, True)  # the event comes here too
 if sys.argv[2] == "close":
-    wm_close = 0x10
-    assert user32.PostMessageW(kernel32.GetConsoleWindow(), wm_close, 0, 0)
+    wm_close, window = 0x10, kernel32.GetConsoleWindow()
+    kernel32.FreeConsole()  # Windows ends every process of a console that closes
+    assert user32.PostMessageW(window, wm_close, 0, 0)
 else:
     assert kernel32.GenerateConsoleCtrlEvent(["ctrl-c", "ctrl-break"].index(sys.argv[2]), 0)
+os._exit(0)  # the event can call `ignore` at any time, so Python must not be taken down before
 """
 
 

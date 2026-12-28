@@ -464,6 +464,7 @@ def rename(handle: int, target: str, shown: str | os.PathLike) -> None:
 
 def delete(handle: int, shown: str | os.PathLike) -> None:
     """Delete the open object once the handle closes. The handle needs DELETE, and no other right.
+    For a read-only object, newer updates of Windows also want an ACL that allows WRITE_ATTRIBUTES.
 
     Where the file system can, the name goes even if another process still has the object open.
     Where `ignores_read_only` is False, a read-only object is refused with PermissionError.

@@ -150,15 +150,23 @@ def watch_read_only(monkeypatch, outside: Path, *, directory: str | None = None)
 
 @contextmanager
 def running(program: Path | str, cwd: Path | str | None = None):
-    """Run the program, a copy of cmd.exe. Its file is mapped as soon as Popen returns.
+    """Run the program, a copy of cmd.exe, which has answered once this yields.
 
+    Its file is mapped before, but Windows opens its working directory only when it begins to run.
     Its command line does not name it, so the snapshot of used paths does not either.
     """
-    null = subprocess.DEVNULL
+    pipe, null = subprocess.PIPE, subprocess.DEVNULL
     with subprocess.Popen(
-        ["tool"], executable=program, stdin=subprocess.PIPE, stdout=null, stderr=null, cwd=cwd
-    ):
-        yield  # the exit closes stdin, and then waits: cmd.exe ends at the end of its input
+        ["tool"], executable=program, stdin=pipe, stdout=pipe, stderr=null, cwd=cwd
+    ) as process:
+        process.stdin.write(b"echo ready\r\n")
+        process.stdin.flush()
+        while (line := process.stdout.readline()).strip() != b"ready":
+            assert line, "the program ended"
+        try:
+            yield
+        finally:
+            process.communicate()  # closes stdin: cmd.exe ends at the end of its input
 
 
 @contextmanager
@@ -408,17 +416,23 @@ def test_a_read_only_entry_keeps_its_attribute_while_it_is_deleted(
     assert set(seen) == {("outside", True), ("a", True)}
 
 
-def test_a_read_only_entry_is_deleted_where_its_attribute_cannot_be_written(
+def test_a_read_only_entry_whose_attribute_cannot_be_written_goes_or_is_reported(
     tmp_path, unit, config, rest
 ):
+    """Newer updates of Windows refuse the delete: 26100.34034 does, 26100.10253 does not."""
     outside = tmp_path / "outside"
     outside.write_text("x")
     os.link(outside, unit / "a" / "hard-link")
     set_read_only(outside)
     set_read_only(unit / "a")
     with denied(outside, "WA"), denied(unit / "a", "WA"):
-        assert remove(unit, config).removed == (0,)
-        assert not unit.exists() and rest() == [] and read_only(outside)
+        try:
+            assert remove(unit, config).removed == (0,)
+        except Leftover as leftover:
+            assert "hard-link" in str(leftover) and rest() != []
+        else:
+            assert rest() == []
+        assert not unit.exists() and read_only(outside)
 
 
 # The two ways to delete a read-only entry: past the attribute, and by clearing it.
