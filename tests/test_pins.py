@@ -1,7 +1,7 @@
 import pytest
 from conftest import CHORES
 
-from housekeeping.pins import pin_of, pin_set
+from housekeeping_runner.pins import pin_of, pin_set
 
 
 def write(tmp_path, name, text):

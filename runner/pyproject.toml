@@ -1,0 +1,19 @@
+[project]
+name = "housekeeping-runner"
+version = "0.1.0"
+description = "The runner of housekeeping: starts the chores every night."
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+# PyPI's `housekeeping` (1.0 and later) is another project, which pip must not take. uv uses the workspace.
+dependencies = ["housekeeping<1"]
+
+[project.scripts]
+housekeeping = "housekeeping_runner.cli:main"
+
+[tool.uv.sources]
+housekeeping = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14"]
+build-backend = "uv_build"

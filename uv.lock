@@ -2,6 +2,12 @@ version = 1
 revision = 5
 requires-python = ">=3.12"
 
+[manifest]
+members = [
+    "housekeeping",
+    "housekeeping-runner",
+]
+
 [[package]]
 name = "colorama"
 version = "0.4.6"
@@ -43,6 +49,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "housekeeping-runner" },
     { name = "pytest" },
 ]
 parallel = [
@@ -59,8 +66,22 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest" }]
+dev = [
+    { name = "housekeeping-runner", editable = "runner" },
+    { name = "pytest" },
+]
 parallel = [{ name = "pytest-xdist" }]
+
+[[package]]
+name = "housekeeping-runner"
+version = "0.1.0"
+source = { editable = "runner" }
+dependencies = [
+    { name = "housekeeping" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "housekeeping", editable = "." }]
 
 [[package]]
 name = "humanfriendly"

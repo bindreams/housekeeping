@@ -4,7 +4,7 @@ import textwrap
 
 import pytest
 
-from housekeeping.rotate import rotate
+from housekeeping_runner.rotate import rotate
 
 
 def _files(directory, names):
@@ -52,7 +52,7 @@ _HUGE = textwrap.dedent(
     """
     import sys
     from pathlib import Path
-    from housekeeping.rotate import rotate
+    from housekeeping_runner.rotate import rotate
     sys.exit(0 if rotate(Path(sys.argv[1]), int(sys.argv[2])) is None else 1)
     """
 )

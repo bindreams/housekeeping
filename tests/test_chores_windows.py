@@ -28,8 +28,8 @@ from conftest import (
     without_debug_privilege,
 )
 
-from housekeeping import chores, cli
 from housekeeping.platform import ChoreProcess, _win32, _windows
+from housekeeping_runner import chores, cli
 
 pytestmark = pytest.mark.windows
 LOGGER = logging.getLogger(__name__)

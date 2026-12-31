@@ -135,10 +135,11 @@ This limit applies to every cleaner that works by age, for example `tmpreaper`.
 1. Install the runner:
 
    ```sh
-   uv tool install git+https://github.com/bindreams/housekeeping@release
+   uv tool install "git+https://github.com/bindreams/housekeeping@release#subdirectory=runner"
    ```
 
    Use `@v<version>` in place of `@release` to pin a version.
+   Install the runner only with uv. pip and pipx do not find its library, because the package named `housekeeping` on PyPI is another project.
    The runner keeps a private uv cache in `<cache>/housekeeping/uv`.
    `<cache>` is `${XDG_CACHE_HOME:-~/Library/Caches}` on macOS, `${XDG_CACHE_HOME:-~/.cache}` on Linux and `%LOCALAPPDATA%` on Windows.
    The runner sets `UV_CACHE_DIR` to the private cache for the chores.
@@ -199,7 +200,7 @@ To update the chores, download them again from `release`.
 To update the runner, install it again:
 
 ```sh
-uv tool install --reinstall git+https://github.com/bindreams/housekeeping@release
+uv tool install --reinstall "git+https://github.com/bindreams/housekeeping@release#subdirectory=runner"
 ```
 
 A runner that you pinned with `@v<version>` changes only when you install another version.
@@ -592,3 +593,8 @@ On Windows, `<cache>` is `%LOCALAPPDATA%` and `~` is `%USERPROFILE%`. For `cargo
 - The extension has no environment variable for the path. The VS Code setting `C_Cpp.intelliSenseCachePath` sets it, and the chore does not read VS Code settings.
   Set `root` to the same path when you use that setting.
 - The chore follows a symlink at the root. It skips a symlink at `ipch`, and logs a warning. A symlink in `ipch` is a unit. The chore removes it and does not follow it.
+
+## License
+
+The runner, in the directory `runner`, is licensed under the GNU General Public License, version 3 only (`runner/LICENSE`).
+Everything else, including the chores and the library that they use, is licensed under the Apache License 2.0 (`LICENSE`).

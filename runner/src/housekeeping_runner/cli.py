@@ -12,12 +12,13 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from housekeeping import chores, mode, pins
+from housekeeping import mode
 from housekeeping.config import Config, ConfigError, cache_dir, config_dir, load, state_dir
 from housekeeping.platform import TERMINATION_SIGNALS, Note, raise_file_limit, try_lock
-from housekeeping.rotate import is_due, rotate
-from housekeeping.runner_state import RunnerState
 from housekeeping.trash import purge
+from housekeeping_runner import chores, pins
+from housekeeping_runner.rotate import is_due, rotate
+from housekeeping_runner.runner_state import RunnerState
 
 _DEFAULT_TIMEOUT = 7200.0
 _STDERR = 2

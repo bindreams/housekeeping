@@ -27,9 +27,9 @@ from conftest import (
     without_debug_privilege,
 )
 
-from housekeeping import cli
 from housekeeping.config import cache_dir, config_dir, state_dir
 from housekeeping.platform import ChoreProcess, Note, try_lock
+from housekeeping_runner import cli
 
 if WINDOWS:
     import _winapi
@@ -248,7 +248,7 @@ def test_escaped_descendant_does_not_block_runner(env, monkeypatch):
         """,
     )
     chore("b.py", append_name("b"))
-    code = "import sys; from housekeeping import cli; sys.exit(cli.main(['run']))"
+    code = "import sys; from housekeeping_runner import cli; sys.exit(cli.main(['run']))"
     runner = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
     exited = False
     try:
@@ -275,7 +275,7 @@ _SET_SIGNALS = (
     "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
     "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
 )
-_RUN = "from housekeeping import cli\nsys.exit(cli.main(['run']))\n"
+_RUN = "from housekeeping_runner import cli\nsys.exit(cli.main(['run']))\n"
 RUNNER = _SET_SIGNALS + _RUN
 BLOCKING_CHORE = """
 import os, signal, subprocess, sys
@@ -450,7 +450,7 @@ def test_runner_started_with_a_signal_ignored_survives_it(env, monkeypatch, igno
 
 _WINDOWS_START = """
 import ctypes, os, signal, subprocess, sys
-from housekeeping import cli
+from housekeeping_runner import cli
 # A process can inherit that it ignores Ctrl-C, for example from sshd.
 ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(None, False)
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -628,7 +628,7 @@ def installed(tmp_path_factory):
     env = os.environ | {"UV_CACHE_DIR": str(directory / "uv")}
     for command in (
         [uv, "venv", "--offline", "--python", sys.executable, venv],
-        [uv, "pip", "install", "--no-deps", "--python", python, project],
+        [uv, "pip", "install", "--no-deps", "--python", python, project, project / "runner"],
     ):
         subprocess.run(command, check=True, env=env)
     others = sysconfig.get_path("purelib")
